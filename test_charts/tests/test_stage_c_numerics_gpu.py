@@ -204,9 +204,10 @@ def expected_power(x: np.ndarray, eps: np.ndarray | None, w_bfe: np.ndarray, k: 
         w_bfe = fp16_device_weights(w_bfe)[3]
     t, nf, _ = x.shape
     n_out = -(-t // k)
-    p = np.zeros((n_out, nf, B))
-    bound = np.zeros((n_out, nf, B))
-    ambiguous = np.zeros((n_out, nf, B), bool)
+    nb = w_bfe.shape[0]  # B of the weights (128 or 256)
+    p = np.zeros((n_out, nf, nb))
+    bound = np.zeros((n_out, nf, nb))
+    ambiguous = np.zeros((n_out, nf, nb), bool)
     if w_bfe.ndim == 2:
         wt = w_bfe.T.astype(np.complex128)                                       # [E][B]
     else:

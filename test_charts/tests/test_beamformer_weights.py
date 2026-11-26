@@ -321,6 +321,33 @@ class CommandLine(unittest.TestCase):
                 self.assertEqual(desc["sha256"], bw.sha256_file(npy))
                 self.assertTrue(desc["gain"]["calibrated"])
 
+    def test_num_beams_256(self):
+        """--num-beams 256 pads the 64 default directions to 256 (WP15); the first 64 beams
+        equal the 128-beam build; --num-beams 192 and more directions than B are refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            common = ["build", "--shard", "1", "--pad-zero-beams"]
+            self.assertEqual(bw.main(common + ["--output-dir", str(tmp / "w256"),
+                                               "--num-beams", "256"]), 0)
+            self.assertEqual(bw.main(common + ["--output-dir", str(tmp / "w128")]), 0)
+            w = np.load(tmp / "w256/weights_fine_shard1.npy", allow_pickle=False)
+            w128 = np.load(tmp / "w128/weights_fine_shard1.npy", allow_pickle=False)
+            self.assertEqual((w.dtype, w.shape), (np.complex64, (256, 10752, 64)))
+            np.testing.assert_array_equal(w[:128], w128)
+            self.assertTrue(np.all(w[64:] == 0))
+            desc = json.loads((tmp / "w256/weights_fine_shard1.json").read_text())
+            self.assertEqual(desc["shape"], [256, 10752, 64])
+            self.assertEqual(desc["beams"], {"defined": 64, "zero_padded": 192,
+                                             "rule": "beams [defined, 256) have all-zero weights"})
+            self.assertIsNone(desc["inputs"]["calibration_note"])  # read as "" by the loader
+            with self.assertRaises(SystemExit):  # argparse choices: 128 or 256
+                bw.main(common + ["--output-dir", str(tmp / "w192"), "--num-beams", "192"])
+            many = tmp / "dirs200.json"
+            many.write_text(json.dumps({"format": "charts_beam_directions",
+                                        "directions": [[0.001 * i, 0.0] for i in range(200)]}))
+            with self.assertRaises(SystemExit):  # 200 directions do not fit B = 128
+                bw.main(common + ["--output-dir", str(tmp / "wx"), "--directions", str(many)])
+
 
 if __name__ == "__main__":
     unittest.main()

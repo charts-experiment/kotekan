@@ -88,7 +88,7 @@ def make_frames(t_raw: int, n: int, seed: int):
 # ---------------------------------------------------------------------------- configuration
 def shard_config(work: Path, shard: int, frames, *, t_raw: int, weights: Path, fmt="int8",
                  groups=None, depth=2, export_params=True, extra=None,
-                 qparam_groups=None, intensity_groups="same"):
+                 qparam_groups=None, intensity_groups="same", num_beams=B):
     """Config dict of rawFileRead -> cudaChartsBeamformerCommand -> rawFileWrite for one
     shard. qparam_groups / intensity_groups override the host buffer sizes (rejection tests:
     a buffer sized for another G)."""
@@ -102,7 +102,7 @@ def shard_config(work: Path, shard: int, frames, *, t_raw: int, weights: Path, f
         work / f"shard{shard}.yaml", inp, f"voltage.shard{shard}", out,
         f"intensity.shard{shard}", len(frames), samples_per_data_set=t_raw,
         output_format=fmt, shard_id=shard, buffer_depth=depth, weights_file=weights,
-        output_beam_groups=size_groups)
+        output_beam_groups=size_groups, num_beams=num_beams)
     cfg = yaml.safe_load(path.read_text())
     gpu = cfg["gpu_beamformer"]
     command = next(c for c in gpu["commands"] if c["name"] == "cudaChartsBeamformerCommand")
@@ -115,7 +115,7 @@ def shard_config(work: Path, shard: int, frames, *, t_raw: int, weights: Path, f
         if qparam_groups is not None:
             g = qparam_groups
         else:
-            g = len(groups) if groups is not None else B // GROUP
+            g = len(groups) if groups is not None else num_beams // GROUP
         n_out = -(-(t_raw // 32) // 10)
         cfg["qparams_buf"] = dict(cfg["intensity_buf"], frame_size=n_out * (FF // 16) * g * 8)
         gpu["out_buffers"]["qparams"] = "qparams_buf"
@@ -204,13 +204,14 @@ def compare_selection(full, sel, groups, shard):
     d_sel, c_sel, p_sel = sel
     cols = written(groups)
     f_tiles = d_full["int8"]["parameters"]["frequency_tiles"]
+    computed_tiles = d_full["beams"]["computed"] // GROUP  # B/16 (8 or 16)
     m = {"groups": list(groups), "frames": len(c_sel), "frames_full": len(c_full),
          "codes_bit_identical": [], "params_bit_identical": [], "decode_equal": [],
          "keys_equal": [], "invalid_chunks": 0, "constant_chunks": 0}
     for (kq, q), (kp, t), (kfq, fq), (kfp, ft) in zip(c_sel, p_sel, c_full, p_full):
         m["keys_equal"].append(kq == kp == kfq == kfp)
         m["codes_bit_identical"].append(bool(np.array_equal(q, fq[:, :, cols])))
-        t4 = ft.reshape(-1, f_tiles, B // GROUP, 2)[:, :, groups, :].reshape(-1, 2)
+        t4 = ft.reshape(-1, f_tiles, computed_tiles, 2)[:, :, groups, :].reshape(-1, 2)
         m["params_bit_identical"].append(bool(np.array_equal(t.view(np.uint32),
                                                              t4.view(np.uint32))))
         a = ip.decode_int8(d_sel, (kq, q), (kp, t), shard=shard)

@@ -47,7 +47,7 @@ def record(name, payload):
 
 
 def run_product(work: Path, frames, *, mode="fine", t_raw, k=10, shard, weights_file, fmt,
-                depth=3, export_params=True, extra=None):
+                depth=3, export_params=True, extra=None, num_beams=B):
     """rawFileRead -> cudaChartsBeamformerCommand -> intensity (+ int8 params) files."""
     shutil.rmtree(work, ignore_errors=True)
     inp, out = work / "in", work / "out"
@@ -58,7 +58,8 @@ def run_product(work: Path, frames, *, mode="fine", t_raw, k=10, shard, weights_
     path = create_beamformer_yaml(
         work / "base.yaml", inp, f"voltage.shard{shard}", out, f"intensity.shard{shard}",
         len(frames), samples_per_data_set=t_raw, integration_spectra=k, input_mode=mode,
-        output_format=fmt, shard_id=shard, buffer_depth=depth, weights_file=weights_file)
+        output_format=fmt, shard_id=shard, buffer_depth=depth, weights_file=weights_file,
+        num_beams=num_beams)
     cfg = yaml.safe_load(path.read_text())
     gpu = cfg["gpu_beamformer"]
     command = next(c for c in gpu["commands"] if c["name"] == "cudaChartsBeamformerCommand")
@@ -67,7 +68,7 @@ def run_product(work: Path, frames, *, mode="fine", t_raw, k=10, shard, weights_
     command.update(extra or {})
     if fmt == "int8" and export_params:
         n_out = -(-(t_raw // 32) // k)
-        count = n_out * (FF // 16) * (B // 16)
+        count = n_out * (FF // 16) * (num_beams // 16)
         cfg["qparams_buf"] = dict(cfg["intensity_buf"], frame_size=count * 8)
         gpu["out_buffers"]["qparams"] = "qparams_buf"
         command.update(gpu_mem_quant_params=f"charts.qparams.shard{shard}",
