@@ -322,6 +322,9 @@ def create_beamformer_yaml(
     beam_l_step: float = 0.01,
     weights_file: Optional[Path] = None,
     output_beam_groups: Optional[Sequence[int]] = None,
+    upchan_gain: Optional[Sequence[float]] = None,
+    fine_output: bool = False,
+    reference_upchan: bool = False,
 ) -> Path:
     """Generates Kotekan YAML for rawFileRead -> cudaChartsBeamformerCommand -> rawFileWrite.
 
@@ -329,6 +332,13 @@ def create_beamformer_yaml(
     input_mode is kept for callers but only accepts "fine". output_beam_groups
     (int8 only) writes those 16-beam groups and sizes the intensity frames for 16*G beams;
     the int8 parameter buffer, when a caller adds one, needs G beam tiles.
+
+    Test-only options, never for production configs:
+    upchan_gain (32 values) is set at the cudaProcess scope so that the beamformer and the
+    reference command read the same values (upchan_gain_source: analytic unless all unity).
+    fine_output writes the beamformer's fp16 fine voltages (gpu_mem_fine/out_buf_fine) to
+    fine.shard{N}; reference_upchan adds cudaChartsReferenceUpchannelizer on the same raw
+    voltage array and writes its float32 Re/Im planes to fine_ref_re/fine_ref_im.shard{N}.
     """
     if input_mode != "fine":
         raise ValueError("input_mode: coarse was removed; the beamformer is always fine (U=32)")
@@ -349,6 +359,57 @@ def create_beamformer_yaml(
     if output_beam_groups is not None:
         groups = ", ".join(str(int(g)) for g in output_beam_groups)
         weights_line += f"      output_beam_groups: [{groups}]\n"
+
+    gain_lines = ""
+    if upchan_gain is not None:
+        gains = [float(g) for g in upchan_gain]
+        if len(gains) != 32:
+            raise ValueError("upchan_gain needs 32 values")
+        source = "unity" if all(g == 1.0 for g in gains) else "analytic"
+        gain_lines = (f"  upchan_gain: [{', '.join(repr(g) for g in gains)}]\n"
+                      f"  upchan_gain_source: {source}\n")
+    fine_bytes = n_time_bf * n_freq_out * num_elements * 4      # half2 / float32 plane
+    extra_buffers = extra_out = extra_bf_keys = extra_cmds = extra_copies = extra_writers = ""
+
+    def host_buffer(name: str) -> str:
+        return (f"\n{name}:\n  kotekan_buffer: standard\n  num_frames: buffer_depth\n"
+                f"  frame_size: {fine_bytes}\n  numa_node: 0\n  mlock_frames: false\n"
+                f"  use_hugepages: false\n  metadata_pool: main_pool\n")
+
+    def copy_out(gpu_mem: str, out: str) -> str:
+        return (f"    - name: cudaOutputData\n      in_buf: raw\n      gpu_mem: {gpu_mem}\n"
+                f"      out_buf: {out}\n")
+
+    def writer(stage: str, buf: str, file_name: str) -> str:
+        return (f"\n{stage}:\n  kotekan_stage: rawFileWrite\n  in_buf: {buf}\n"
+                f"  base_dir: \"{output_dir.as_posix()}\"\n  file_name: \"{file_name}\"\n"
+                f"  file_ext: bin\n  prefix_hostname: false\n  num_frames_per_file: 1\n"
+                f"  exit_after_n_files: {num_frames}\n")
+
+    if fine_output:
+        extra_buffers += host_buffer("fine_buf")
+        extra_out += "    fine: fine_buf\n"
+        extra_bf_keys += (f"      gpu_mem_fine: charts.fine.shard{shard_id}\n"
+                          f"      out_buf_fine: fine\n")
+        extra_copies += copy_out(f"charts.fine.shard{shard_id}", "fine")
+        extra_writers += writer("write_fine", "fine_buf", f"fine.shard{shard_id}")
+    if reference_upchan:
+        extra_buffers += host_buffer("fine_ref_re_buf") + host_buffer("fine_ref_im_buf")
+        extra_out += "    fine_ref_re: fine_ref_re_buf\n    fine_ref_im: fine_ref_im_buf\n"
+        extra_cmds += (
+            f"    - name: cudaChartsReferenceUpchannelizer\n"
+            f"      in_buf: raw\n"
+            f"      gpu_mem_voltage: charts.voltage.shard{shard_id}\n"
+            f"      gpu_mem_fine_reference_real: charts.fine_ref_re.shard{shard_id}\n"
+            f"      gpu_mem_fine_reference_imag: charts.fine_ref_im.shard{shard_id}\n"
+            f"      out_buf_real: fine_ref_re\n"
+            f"      out_buf_imag: fine_ref_im\n")
+        extra_copies += (copy_out(f"charts.fine_ref_re.shard{shard_id}", "fine_ref_re")
+                         + copy_out(f"charts.fine_ref_im.shard{shard_id}", "fine_ref_im"))
+        extra_writers += (writer("write_fine_ref_re", "fine_ref_re_buf",
+                                 f"fine_ref_re.shard{shard_id}")
+                          + writer("write_fine_ref_im", "fine_ref_im_buf",
+                                   f"fine_ref_im.shard{shard_id}"))
 
     content = f"""######################################################################
 # CHARTS Unified GPU Intensity Beamformer Replay Pipeline ({input_mode}, {num_beams} Beams)
@@ -384,7 +445,7 @@ intensity_buf:
   mlock_frames: false
   use_hugepages: false
   metadata_pool: main_pool
-
+{extra_buffers}
 read_voltage:
   kotekan_stage: rawFileRead
   buf: voltage_buf
@@ -398,11 +459,11 @@ gpu_beamformer:
   kotekan_stage: cudaProcess
   gpu_id: 0
   buffer_depth: {buffer_depth}
-  in_buffers:
+{gain_lines}  in_buffers:
     raw: voltage_buf
   out_buffers:
     intensity: intensity_buf
-  commands:
+{extra_out}  commands:
     - name: cudaInputData
       in_buf: raw
       gpu_mem: charts.voltage.shard{shard_id}
@@ -417,12 +478,12 @@ gpu_beamformer:
       beam_l_step: {beam_l_step}
 {weights_line}      gpu_mem_voltage: charts.voltage.shard{shard_id}
       gpu_mem_intensity: charts.intensity.shard{shard_id}
-    - name: cudaSyncOutput
+{extra_bf_keys}{extra_cmds}    - name: cudaSyncOutput
     - name: cudaOutputData
       in_buf: raw
       gpu_mem: charts.intensity.shard{shard_id}
       out_buf: intensity
-
+{extra_copies}
 write_intensity:
   kotekan_stage: rawFileWrite
   in_buf: intensity_buf
@@ -432,7 +493,7 @@ write_intensity:
   prefix_hostname: false
   num_frames_per_file: 1
   exit_after_n_files: {num_frames}
-"""
+{extra_writers}"""
     yaml_path.write_text(content, encoding="utf-8")
     return yaml_path
 
