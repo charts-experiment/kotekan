@@ -527,6 +527,33 @@ public:
             register_gpu_buffer_user({quant_params_name, true, false, true});
         }
 
+        // Test-only fine voltage output: a D2D copy of the
+        // fp16 fine voltages [T_raw/32][10752][64] (half2) into a per-slot GPU array, copied out
+        // by an ordinary cudaOutputData. The beamformer still reads the state buffer, so the
+        // computed product does not depend on this option. Never set in production.
+        fine_name = cfg.get_default<std::string>(name, "gpu_mem_fine", "");
+        const std::string fine_buf_name = cfg.get_default<std::string>(name, "out_buf_fine", "");
+        require(fine_name.empty() == fine_buf_name.empty(),
+                "gpu_mem_fine and out_buf_fine must be set together (test-only fine output)");
+        if (!fine_name.empty()) {
+            require(fine_name != voltage_name && fine_name != intensity_name
+                        && fine_name != missing_name && fine_name != exposure_name
+                        && fine_name != quant_params_name,
+                    "gpu_mem_fine must be distinct from the other GPU names");
+            fine_bytes = state->beamform_dims.n_time * state->beamform_dims.n_freq
+                         * state->beamform_dims.n_ant * sizeof(__half2);
+            auto* fine_buf = buffers.get_buffer(fine_buf_name);
+            require(fine_buf && fine_buf->frame_size == fine_bytes,
+                    fmt::format("out_buf_fine frame_size mismatch: expected {:d} bytes "
+                                "(fp16 complex [T_raw/32][10752][{:d}])",
+                                fine_bytes, state->beamform_dims.n_ant));
+            d_fine = device.get_gpu_memory_array(fine_name, inst, _gpu_buffer_depth, fine_bytes);
+            register_gpu_buffer_user({fine_name, true, false, true});
+            if (inst == 0)
+                INFO("CHARTS shard {:d} test-only fine voltage output {:s}: {:d} bytes per slot",
+                     state->shard_id, fine_name, fine_bytes);
+        }
+
         const std::string descriptor_file =
             cfg.get_default<std::string>(name, "product_descriptor_file", "");
         if (inst == 0 && !descriptor_file.empty()) {
@@ -662,6 +689,9 @@ public:
                                    state->history_initialized, state->device_fine_fp16,
                                    state->raw_n_time, local_frequency_channels,
                                    state->beamform_dims.n_ant, state->device_upchan_gain);
+        if (d_fine)
+            CHECK_CUDA_ERROR(cudaMemcpyAsync(d_fine, state->device_fine_fp16, fine_bytes,
+                                             cudaMemcpyDeviceToDevice, stream));
         launch_pfb_history_update(stream, d_voltage, state->device_history_samples,
                                   state->raw_n_time, local_frequency_channels,
                                   state->beamform_dims.n_ant);
@@ -695,6 +725,8 @@ public:
                 device.claim_gpu_memory_array_metadata(exposure_name, gpu_frame_id, meta);
             if (d_quant_params)
                 device.claim_gpu_memory_array_metadata(quant_params_name, gpu_frame_id, meta);
+            if (d_fine)
+                device.claim_gpu_memory_array_metadata(fine_name, gpu_frame_id, meta);
         }
         CHECK_CUDA_ERROR(cudaEventRecord(state->workspace_ready, stream));
         state->workspace_submitted = true;
@@ -708,6 +740,9 @@ private:
     std::string missing_name;
     std::string exposure_name;
     std::string quant_params_name;
+    std::string fine_name;
+    std::size_t fine_bytes = 0;
+    void* d_fine = nullptr;
     std::size_t mask_shard_id = 0;
     std::int64_t associated_seq = -1;
     Buffer* voltage_buf = nullptr;
