@@ -319,7 +319,7 @@ def create_beamformer_yaml(
     shard_id: int = 0,
     buffer_depth: int = 3,
     spacing_m: float = DEFAULT_SPACING_M,
-    beam_l_step: float = 0.01,
+    beam_l_step: Optional[float] = None,
     weights_file: Optional[Path] = None,
     output_beam_groups: Optional[Sequence[int]] = None,
 ) -> Path:
@@ -332,6 +332,8 @@ def create_beamformer_yaml(
     """
     if input_mode != "fine":
         raise ValueError("input_mode: coarse was removed; the beamformer is always fine (U=32)")
+    if beam_l_step is None:  # the command's default: l spans [-0.64, 0.64) at B = 128 and 256
+        beam_l_step = 0.01 * 128 / num_beams
     if num_beams not in (128, 256) or integration_spectra != 10:
         raise ValueError("the CHARTS beamformer requires num_beams 128 or 256 and "
                          "integration_spectra=10")

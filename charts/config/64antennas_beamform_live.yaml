@@ -4,7 +4,8 @@
 # Both shards (coarse 0..335 on NIC port 0, 336..671 on port 1), T_raw = 15360 (51.2 ms).
 #
 #
-# Per shard and frame the run writes (native rawFileWrite records, raw chartsMetadata first):
+# Per shard and frame the run writes, at num_beams = 128 (sizes double at 256)
+# (native rawFileWrite records, raw chartsMetadata first):
 #   intensity.shard<s>  int8 [48][10752][128]       66 060 288 B
 #   qparams.shard<s>    float32 (offset, scale) x 258048   2 064 384 B
 #   exposure.shard<s>   uint8 [48][336] valid spectra       16 128 B

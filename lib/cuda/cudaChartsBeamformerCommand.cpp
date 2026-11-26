@@ -232,7 +232,9 @@ public:
         freq_zero_hz = cfg.get_default<double>(name, "frequency_zero_hz", 300e6);
         freq_step_hz = cfg.get_default<double>(name, "frequency_step_hz", 300e3);
         const float spacing_m = cfg.get_default<float>(name, "spacing_m", 0.6F);
-        const float beam_l_step = cfg.get_default<float>(name, "beam_l_step", 0.01F);
+        // Diagnostic default grid (no weights_file): l spans [-0.64, 0.64) at B = 128 and 256.
+        const float beam_l_step = cfg.get_default<float>(
+            name, "beam_l_step", 0.01F * static_cast<float>(beam_count) / static_cast<float>(n_beams));
 
         Weights host_weights;
         const std::string weights_file = cfg.get_default<std::string>(name, "weights_file", "");

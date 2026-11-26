@@ -262,10 +262,15 @@ inline NpyWeightsInfo validate_weights_descriptor(const nlohmann::json& d,
             d["gain"].value("flagged_logical_channel_antenna_count", std::size_t{0});
     }
     // The builder writes calibration_note: null when no --calibration-note is given;
-    // json::value() only defaults a missing key, so a null must be read as "" explicitly.
-    if (d.contains("inputs") && d["inputs"].is_object() && d["inputs"].contains("calibration_note")
-        && d["inputs"]["calibration_note"].is_string())
-        info.calibration_note = d["inputs"]["calibration_note"].get<std::string>();
+    // json::value() only defaults a missing key, so a null is read as "" explicitly. Any
+    // other non-string value is a descriptor error.
+    if (d.contains("inputs") && d["inputs"].is_object() && d["inputs"].contains("calibration_note")) {
+        const auto& note = d["inputs"]["calibration_note"];
+        if (note.is_string())
+            info.calibration_note = note.get<std::string>();
+        else if (!note.is_null())
+            fail("inputs.calibration_note must be a string or null");
+    }
     return info;
 }
 
