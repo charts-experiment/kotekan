@@ -56,6 +56,8 @@ add_library(
     cudaChartsUpchannelizer.cu
     cudaChartsBeamformer.cu
     cudaChartsBeamformerCommand.cpp
+    cudaChartsReferenceUpchannelizer.cu
+    cudaChartsReferenceUpchannelizerCommand.cpp
     cudaAntennaMask.cu
     cudaAntennaMaskCommand.cpp
     cudaBiSLC.cu
