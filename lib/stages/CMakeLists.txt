@@ -70,6 +70,7 @@ add_library(
     restInspectFrame.cpp
     frbNetworkSend.cpp
     pirateNetworkSend.cpp
+    sengineNetworkSend.cpp
     pulsarNetworkProcess.cpp
     bufferMerge.cpp
     bufferCopy.cpp

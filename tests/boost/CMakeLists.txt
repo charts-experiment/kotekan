@@ -155,6 +155,14 @@ target_include_directories(test_pirateNetworkSend PRIVATE ${KOTEKAN_SOURCE_DIR}/
 target_compile_definitions(test_pirateNetworkSend
                            PRIVATE TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata")
 
+# test_sengineNetworkSend - tests for the sengineNetworkSend stage
+add_executable(test_sengineNetworkSend test_sengineNetworkSend.cpp)
+target_link_libraries(test_sengineNetworkSend PRIVATE libexternal kotekan_stages kotekan_libs
+                                                      kotekan_utils kotekan_core)
+target_include_directories(test_sengineNetworkSend PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages)
+target_compile_definitions(test_sengineNetworkSend
+                           PRIVATE TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata")
+
 # test_prometheus_metrics needs fmt and prometheusMetrics
 add_executable(test_prometheus_metrics test_prometheus_metrics.cpp)
 target_link_libraries(test_prometheus_metrics PRIVATE libexternal kotekan_libs kotekan_core)
