@@ -150,8 +150,30 @@ pirateNetworkSend::pirateNetworkSend(Config& config, const std::string& unique_n
         freq_channels[f] = freq_channel_range[0] + f;
     metadata["version"] = 2;
     metadata["freq_channels"] = freq_channels;
-    if (!metadata.contains("unix_ns_at_seq_0"))
+    // pirate reads these as integers and stops the receiver on anything else.
+    for (const char* key : {"beamset", "dt_ns_per_seq", "unix_ns_at_seq_0"})
+        if (metadata.contains(key) && !metadata[key].is_number_integer())
+            FATAL_ERROR("xengine_metadata {:s} must be an integer", key);
+    for (const char* key : {"zone_nfreq", "beam_ids"})
+        for (const auto& value : metadata.value(key, nlohmann::json::array()))
+            if (!value.is_number_integer())
+                FATAL_ERROR("xengine_metadata {:s} must hold integers", key);
+    if (metadata.contains("zone_nfreq")) {
+        int64_t total_freq = 0;
+        for (const auto& n : metadata["zone_nfreq"])
+            total_freq += n.get<int64_t>();
+        if (freq_channel_range[1] > total_freq)
+            FATAL_ERROR("freq_channel_range ends at {:d}, past the {:d} channels of zone_nfreq",
+                        freq_channel_range[1], total_freq);
+    }
+    if (!metadata.contains("unix_ns_at_seq_0")) {
+        // Without a GPS time, time0 is kotekan's start time, which differs between senders and
+        // restarts; pirate then refuses the sender and stops its receiver.
+        if (!Telescope::instance().gps_time_enabled())
+            FATAL_ERROR("The Telescope has no GPS time: configure one, or set "
+                        "xengine_metadata.unix_ns_at_seq_0");
         metadata["unix_ns_at_seq_0"] = Telescope::instance().to_time_ns(0);
+    }
 
     // pirate reads a zero-terminated string; pad with at least one zero to a multiple of 8 bytes.
     const std::string text = metadata.dump();
@@ -174,6 +196,7 @@ pirateNetworkSend::~pirateNetworkSend() {}
 
 void pirateNetworkSend::main_thread() {
     int frame_id = 0;
+    uint64_t frames_released = 0;
     // seq of the last frame sent or dropped
     int64_t last_seq = -1;
 
@@ -213,8 +236,10 @@ void pirateNetworkSend::main_thread() {
             FATAL_ERROR("{:s}", error);
         }
 
-        const float full_fraction = (float)in_buf->get_num_full_frames() / in_buf->num_frames;
-        if (drop_frames && (full_fraction > drop_threshold || !connected)) {
+        // This stage's own backlog: other consumers of the buffer must not make it drop frames.
+        const float backlog_fraction =
+            (float)(in_buf->get_frames_arrived() - frames_released) / in_buf->num_frames;
+        if (drop_frames && (backlog_fraction > drop_threshold || !connected)) {
             INFO("Dropping frame {:s}[{:d}] (seq {:d}): {:s}", in_buf->buffer_name, frame_id, seq,
                  connected ? "sending is too slow" : "not connected");
             dropped_counter.inc();
@@ -247,6 +272,7 @@ void pirateNetworkSend::main_thread() {
 
         last_seq = seq;
         in_buf->mark_frame_empty(unique_name, frame_id);
+        ++frames_released;
         frame_id = (frame_id + 1) % in_buf->num_frames;
     }
 
@@ -299,11 +325,11 @@ bool pirateNetworkSend::send_minichunk(const uint8_t* frame, const uint64_t seq)
 }
 
 void pirateNetworkSend::close_connection() {
-    if (socket_fd >= 0)
-        close(socket_fd);
-    socket_fd = -1;
     {
         std::unique_lock<std::mutex> lock(connection_state_mutex);
+        if (socket_fd >= 0)
+            close(socket_fd);
+        socket_fd = -1;
         connected = false;
     }
     connection_state_cv.notify_all();
@@ -317,6 +343,15 @@ void pirateNetworkSend::connect_to_server() {
         bool ok = fd != -1;
         if (!ok)
             ERROR("Could not create a socket: {:s}", std::strerror(errno));
+        // The timeouts also bound connect(), which otherwise blocks for minutes when the
+        // receiver host does not answer, longer than the stage's join_timeout.
+        if (ok) {
+            timeval timeout = {};
+            timeout.tv_sec = send_timeout;
+            if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0
+                || setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
+                ERROR("Could not set the socket timeouts: {:s}", std::strerror(errno));
+        }
         if (ok && !local_ip.empty()) {
             sockaddr_in local_addr = {};
             local_addr.sin_family = AF_INET;
@@ -339,12 +374,6 @@ void pirateNetworkSend::connect_to_server() {
                                          [&]() { return (bool)stop_thread; });
             continue;
         }
-
-        timeval timeout = {};
-        timeout.tv_sec = send_timeout;
-        if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0
-            || setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
-            ERROR("Could not set the socket timeouts: {:s}", std::strerror(errno));
 
         INFO("Connected to {:s}:{:d}, sending beams [{:d}, {:d}) of {:s}", server_ip, server_port,
              beam_begin, beam_end, in_buf->buffer_name);

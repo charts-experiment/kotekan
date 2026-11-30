@@ -121,8 +121,8 @@ sengineNetworkSend::sengineNetworkSend(Config& config, const std::string& unique
     local_ip = config.get_default<std::string>(unique_name, "local_ip", "");
 
     num_beams = config.get<std::ptrdiff_t>(unique_name, "num_beams");
-    if (num_beams < 1 || num_beams > UINT16_MAX + 1)
-        FATAL_ERROR("num_beams must be between 1 and {:d}, got {:d}", UINT16_MAX + 1, num_beams);
+    if (num_beams < 1 || num_beams > max_beams)
+        FATAL_ERROR("num_beams must be between 1 and {:d}, got {:d}", max_beams, num_beams);
 
     const auto subband_range =
         config.get<std::vector<std::ptrdiff_t>>(unique_name, "subband_range");
@@ -164,6 +164,11 @@ sengineNetworkSend::sengineNetworkSend(Config& config, const std::string& unique
     headers.resize(packets_per_frame * sizeof(chrtHeader));
     iovs.resize(packets_per_frame * iovs_per_packet);
 
+    // Without a GPS time, time0 is kotekan's start time and every timestamp_ns is off by the
+    // F-engine's uptime.
+    if (!Telescope::instance().gps_time_enabled())
+        FATAL_ERROR("The Telescope has no GPS time, so timestamp_ns would be wrong: configure one");
+
     server_addr = {};
     server_addr.sin_family = AF_INET;
     server_addr.sin_port = htons(server_port);
@@ -175,6 +180,7 @@ sengineNetworkSend::~sengineNetworkSend() {}
 
 void sengineNetworkSend::main_thread() {
     int frame_id = 0;
+    uint64_t frames_released = 0;
     // First sample after the last frame sent or dropped
     int64_t next_sample = 0;
 
@@ -214,8 +220,10 @@ void sengineNetworkSend::main_thread() {
             FATAL_ERROR("{:s}", error);
         }
 
-        const float full_fraction = (float)in_buf->get_num_full_frames() / in_buf->num_frames;
-        if (drop_frames && (full_fraction > drop_threshold || !connected)) {
+        // This stage's own backlog: other consumers of the buffer must not make it drop frames.
+        const float backlog_fraction =
+            (float)(in_buf->get_frames_arrived() - frames_released) / in_buf->num_frames;
+        if (drop_frames && (backlog_fraction > drop_threshold || !connected)) {
             INFO("Dropping frame {:s}[{:d}] (sample_idx {:d}): {:s}", in_buf->buffer_name, frame_id,
                  sample, connected ? "sending is too slow" : "not connected");
             dropped_counter.inc();
@@ -238,6 +246,7 @@ void sengineNetworkSend::main_thread() {
 
         next_sample = sample + samples_per_frame;
         in_buf->mark_frame_empty(unique_name, frame_id);
+        ++frames_released;
         frame_id = (frame_id + 1) % in_buf->num_frames;
     }
 
@@ -298,11 +307,11 @@ bool sengineNetworkSend::send_frame(const uint8_t* frame, const int64_t fpga_seq
 }
 
 void sengineNetworkSend::close_connection() {
-    if (socket_fd >= 0)
-        close(socket_fd);
-    socket_fd = -1;
     {
         std::unique_lock<std::mutex> lock(connection_state_mutex);
+        if (socket_fd >= 0)
+            close(socket_fd);
+        socket_fd = -1;
         connected = false;
     }
     connection_state_cv.notify_all();
@@ -316,6 +325,15 @@ void sengineNetworkSend::connect_to_server() {
         bool ok = fd != -1;
         if (!ok)
             ERROR("Could not create a socket: {:s}", std::strerror(errno));
+        // The timeouts also bound connect(), which otherwise blocks for minutes when the
+        // receiver host does not answer, longer than the stage's join_timeout.
+        if (ok) {
+            timeval timeout = {};
+            timeout.tv_sec = send_timeout;
+            if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0
+                || setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
+                ERROR("Could not set the socket timeouts: {:s}", std::strerror(errno));
+        }
         if (ok && !local_ip.empty()) {
             sockaddr_in local_addr = {};
             local_addr.sin_family = AF_INET;
@@ -338,11 +356,6 @@ void sengineNetworkSend::connect_to_server() {
                                          [&]() { return (bool)stop_thread; });
             continue;
         }
-
-        timeval timeout = {};
-        timeout.tv_sec = send_timeout;
-        if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0)
-            ERROR("Could not set the socket timeout: {:s}", std::strerror(errno));
 
         INFO("Connected to {:s}:{:d}, sending subbands [{:d}, {:d}) of {:s}", server_ip,
              server_port, subband_begin, subband_end, in_buf->buffer_name);

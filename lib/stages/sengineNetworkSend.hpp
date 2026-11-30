@@ -48,7 +48,8 @@
  * subband, and point into the frame without copying.
  *
  * `sample_idx` is the frame's `fpga_seq_num` divided by `seq_per_frb_time_sample`, plus the
- * packet's first sample in the frame. `timestamp_ns` comes from the Telescope. `sequence_num` is
+ * packet's first sample in the frame. `timestamp_ns` comes from the Telescope, which must have a
+ * GPS time. `sequence_num` is
  * `sample_idx / 3`, so it increases by one per packet and jumps over dropped frames. The beam
  * index in the frame is the `beam_id`. Each frame's `sample_idx` must be at least the previous
  * frame's plus `samples_per_frame`; anything else is a FATAL_ERROR. Frames dropped while the
@@ -64,7 +65,7 @@
  * @conf server_port              Int, default 4000. TCP port of the s-engine ingest.
  * @conf local_ip                 String, optional. Local address to send from, to choose the
  *                                interface.
- * @conf num_beams                Int. Number of beams in each frame.
+ * @conf num_beams                Int. Number of beams in each frame, at most 512.
  * @conf subband_range            Array of 2 Ints. Half-open range of the subbands (0 to 4) held by
  *                                each frame, in frame order.
  * @conf node_id                  Int, default 0. `node_id` of the packets (not used by s-engine).
@@ -74,10 +75,11 @@
  *                                connection is closed.
  * @conf reconnect_time           Int, default 5. Seconds between connection attempts.
  * @conf drop_frames              Bool, default true. Drop frames while the connection is down, and
- *                                when more than `drop_threshold` of the buffer is full, instead of
- *                                blocking.
- * @conf drop_threshold           Float, default 0.6. Fraction of full frames above which frames
- *                                are dropped.
+ *                                when this stage is more than `drop_threshold` of the buffer
+ *                                behind, instead of blocking.
+ * @conf drop_threshold           Float, default 0.6. Fraction of the buffer's frames waiting for
+ *                                this stage above which frames are dropped. Other consumers do not
+ *                                count.
  *
  * @par Metrics
  * @metric kotekan_sengine_network_send_sent_packet_count
@@ -96,6 +98,8 @@ public:
     /// Adds the receiver to the pipeline graph
     void add_graph_details(kotekan::PipelineGraph& graph) const override;
 
+    /// Highest number of beams s-engine accepts (its MAX_BEAMS)
+    static constexpr std::ptrdiff_t max_beams = 512;
     /// Number of subbands in the band
     static constexpr std::ptrdiff_t num_subbands_in_band = 4;
     /// Number of time samples per packet

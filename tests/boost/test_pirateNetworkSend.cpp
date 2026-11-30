@@ -1,14 +1,18 @@
 #define BOOST_TEST_MODULE "test_pirateNetworkSend"
 
 #include "Config.hpp"            // for Config
+#include "Telescope.hpp"         // for Telescope
 #include "buffer.hpp"            // for Buffer
 #include "bufferContainer.hpp"   // for bufferContainer
 #include "chartsMetadata.hpp"    // for chartsMetadata
 #include "chordMetadata.hpp"     // for chordMetadata
+#include "configUpdater.hpp"     // for configUpdater
 #include "errors.h"              // for get_exit_code, ReturnCode
 #include "kotekanLogging.hpp"    // for kotekanLogging, FatalError
 #include "metadata.hpp"          // for metadataPool
 #include "pirateNetworkSend.hpp" // for pirateNetworkSend
+#include "prometheusMetrics.hpp" // for Metrics
+#include "test_utils.hpp"        // for add_test_telescope_config
 
 #include "json.hpp" // for json
 
@@ -97,7 +101,7 @@ static T read_le(const uint8_t* p) {
 
 static json xengine_metadata() {
     return {{"zone_nfreq", {21504}},
-            {"zone_freq_edges", {299.85, 501.75}},
+            {"zone_freq_edges", {299.85, 501.45}},
             {"beamset", 1},
             {"beam_ids", {7, 8}},
             {"beam_positions_x", {0.0, 0.1}},
@@ -105,7 +109,27 @@ static json xengine_metadata() {
             {"unix_ns_at_seq_0", 1772483060000000000},
             {"dt_ns_per_seq", 3333},
             {"seq_per_frb_time_sample", 320},
-            {"noise_variance", 1.0}};
+            {"noise_variance", 1.0},
+            {"tel_origin_itrs_lat_deg", -33.42125},
+            {"tel_origin_itrs_lon_deg", -70.8637},
+            {"tel_grid_x_axis", {1.0, 0.0, 0.0}},
+            {"tel_grid_y_axis", {0.0, 1.0, 0.0}},
+            {"tel_dish_elev_axis", {1.0, 0.0, 0.0}},
+            {"tel_dish_vert_axis", {0.0, 0.0, 1.0}},
+            {"tel_dish_coelev_deg", 0.0},
+            {"tel_dish_separation_x_m", 0.6},
+            {"tel_dish_separation_y_m", 0.6}};
+}
+
+static bool metric_has(const std::string& line) {
+    return kotekan::prometheus::Metrics::instance().serialize().find(line) != std::string::npos;
+}
+
+// A free local port with nothing listening, so connections are refused.
+static uint16_t closed_port() {
+    uint16_t port = 0;
+    close(listen_localhost(port));
+    return port;
 }
 
 static json sender_config(const std::string& name, uint16_t port) {
@@ -354,12 +378,23 @@ BOOST_AUTO_TEST_CASE(test_reconnect_resends_header, *boost::unit_test::timeout(3
     timeval timeout = {5, 0};
     setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 
-    // The new connection starts with the header, then continues with a later minichunk.
+    // The new connection starts with the header, then continues with a later minichunk, whole.
     const json meta = recv_header(conn, 0);
     BOOST_CHECK(meta.at("freq_channels") == json({100, 101, 102, 103}));
     const std::vector<uint8_t> mc = recv_bytes(conn, 12);
     BOOST_CHECK_EQUAL(read_le<uint32_t>(mc.data()), 0xf4bf4b02);
-    BOOST_CHECK_GT(read_le<uint64_t>(mc.data() + 4), 0);
+    const uint64_t resent_seq = read_le<uint64_t>(mc.data() + 4);
+    BOOST_REQUIRE_GT(resent_seq, 0);
+    BOOST_REQUIRE_EQUAL(resent_seq % seq_per_minichunk, 0);
+    // Frame `index` was produced with seq = index * seq_per_minichunk.
+    const size_t rest_bytes = (beam_end - beam_begin) * num_freq * (4 + 128);
+    const std::vector<uint8_t> rest = recv_bytes(conn, rest_bytes);
+    const std::vector<uint8_t> frame = frame_contents(resent_seq / seq_per_minichunk);
+    const uint8_t* scales = frame.data() + beam_begin * num_freq * 4;
+    const uint8_t* data = frame.data() + num_beams * num_freq * 4 + beam_begin * num_freq * 128;
+    const size_t scales_bytes = (beam_end - beam_begin) * num_freq * 4;
+    BOOST_CHECK(std::equal(rest.begin(), rest.begin() + scales_bytes, scales));
+    BOOST_CHECK(std::equal(rest.begin() + scales_bytes, rest.end(), data));
 
     send.stop();
     buf.send_shutdown_signal();
@@ -391,6 +426,73 @@ BOOST_AUTO_TEST_CASE(test_bad_config, *boost::unit_test::timeout(10)) {
     BOOST_CHECK_THROW(pirateNetworkSend(config, "/send_bad_beams", good_bc), FatalError);
     BOOST_CHECK_EQUAL(kotekan::kotekanLogging::get_error_message(),
                       "xengine_metadata must set beam_ids, one per beam of beam_range (2)");
+
+    // pirate stops its receiver on a float where it reads an integer.
+    cfg = sender_config("send_bad_dt", 11024);
+    cfg["send_bad_dt"]["xengine_metadata"]["dt_ns_per_seq"] = 3333.0;
+    config.update_config(cfg);
+    BOOST_CHECK_THROW(pirateNetworkSend(config, "/send_bad_dt", good_bc), FatalError);
+    BOOST_CHECK_EQUAL(kotekan::kotekanLogging::get_error_message(),
+                      "xengine_metadata dt_ns_per_seq must be an integer");
+
+    cfg = sender_config("send_bad_range", 11024);
+    cfg["send_bad_range"]["freq_channel_range"] = {21502, 21506};
+    config.update_config(cfg);
+    BOOST_CHECK_THROW(pirateNetworkSend(config, "/send_bad_range", good_bc), FatalError);
+    BOOST_CHECK_EQUAL(kotekan::kotekanLogging::get_error_message(),
+                      "freq_channel_range ends at 21506, past the 21504 channels of zone_nfreq");
+}
+
+BOOST_AUTO_TEST_CASE(test_no_gps_time, *boost::unit_test::timeout(10)) {
+    // Without a GPS time the Telescope's time0 is kotekan's start time.
+    json tel_cfg;
+    add_test_telescope_config(tel_cfg);
+    tel_cfg["num_polarizations"] = 1;
+    Config tel_config;
+    tel_config.update_config(tel_cfg);
+    kotekan::configUpdater::instance().apply_config(tel_config);
+    Telescope::instance(tel_config);
+
+    Buffer buf(4, frame_size, chord_pool(), "pirate_buf", "standard", 0, false, false,
+               std::vector<int>{}, true);
+    bufferContainer bc;
+    bc.add_buffer("pirate_buf", &buf);
+    json cfg = sender_config("send_no_gps", 11024);
+    cfg["send_no_gps"]["xengine_metadata"].erase("unix_ns_at_seq_0");
+    Config config;
+    config.update_config(cfg);
+    BOOST_CHECK_THROW(pirateNetworkSend(config, "/send_no_gps", bc), FatalError);
+    BOOST_CHECK_EQUAL(kotekan::kotekanLogging::get_error_message(),
+                      "The Telescope has no GPS time: configure one, or set "
+                      "xengine_metadata.unix_ns_at_seq_0");
+}
+
+BOOST_AUTO_TEST_CASE(test_drop_while_disconnected, *boost::unit_test::timeout(20)) {
+    // With the default drop_frames, frames are released while there is no connection.
+    json cfg = sender_config("send_drop", closed_port());
+    Config config;
+    config.update_config(cfg);
+
+    Buffer buf(4, frame_size, chord_pool(), "pirate_buf", "standard", 0, false, false,
+               std::vector<int>{}, true);
+    buf.register_producer("test");
+    bufferContainer bc;
+    bc.add_buffer("pirate_buf", &buf);
+    pirateNetworkSend send(config, "/send_drop", bc);
+    send.start();
+
+    // More frames than the buffer holds: the producer only gets through if the stage drops them.
+    for (int i = 0; i < 6; ++i)
+        produce(buf, i % 4, i * seq_per_minichunk, i);
+    for (int wait_ms = 0; wait_ms < 5000 && buf.get_num_full_frames() > 0; wait_ms += 10)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    BOOST_CHECK_EQUAL(buf.get_num_full_frames(), 0);
+    BOOST_CHECK(
+        metric_has("kotekan_pirate_network_send_dropped_frame_count{stage_name=\"/send_drop\"} 6"));
+
+    send.stop();
+    buf.send_shutdown_signal();
+    send.join();
 }
 
 BOOST_AUTO_TEST_CASE(test_misaligned_seq, *boost::unit_test::timeout(10)) {
@@ -425,6 +527,63 @@ BOOST_AUTO_TEST_CASE(test_misaligned_seq, *boost::unit_test::timeout(10)) {
     BOOST_CHECK_EQUAL(kotekan::kotekanLogging::get_error_message(),
                       "Frame pirate_buf[0]: seq 82240 must be a multiple of 81920 and follow the "
                       "previous seq -1");
+    close(conn);
+    close(listener);
+}
+
+BOOST_AUTO_TEST_CASE(test_stop_while_connecting, *boost::unit_test::timeout(30)) {
+    // An address that does not answer: connect() must give up after send_timeout, so the stage
+    // stops well within its join_timeout instead of after the kernel's ~2 minutes of SYN retries.
+    json cfg = sender_config("send_blackhole", 5000);
+    cfg["send_blackhole"]["server_ip"] = "10.255.255.1";
+    cfg["send_blackhole"]["send_timeout"] = 1;
+    Config config;
+    config.update_config(cfg);
+
+    Buffer buf(4, frame_size, chord_pool(), "pirate_buf", "standard", 0, false, false,
+               std::vector<int>{}, true);
+    bufferContainer bc;
+    bc.add_buffer("pirate_buf", &buf);
+    pirateNetworkSend send(config, "/send_blackhole", bc);
+    send.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    const auto start = std::chrono::steady_clock::now();
+    send.stop();
+    buf.send_shutdown_signal();
+    send.join();
+    const std::chrono::duration<double> stop_time = std::chrono::steady_clock::now() - start;
+    BOOST_CHECK_LT(stop_time.count(), 5.0);
+}
+
+BOOST_AUTO_TEST_CASE(test_slow_consumer_does_not_cause_drops, *boost::unit_test::timeout(20)) {
+    // Another consumer of the buffer holds every frame. The buffer fills up, but this stage is not
+    // behind, so it sends every frame instead of dropping them.
+    uint16_t port = 0;
+    const int listener = listen_localhost(port);
+    Config config;
+    config.update_config(sender_config("send_shared", port));
+
+    Buffer buf(4, frame_size, chord_pool(), "pirate_buf", "standard", 0, false, false,
+               std::vector<int>{}, true);
+    buf.register_producer("test");
+    buf.register_consumer("slow");
+    bufferContainer bc;
+    bc.add_buffer("pirate_buf", &buf);
+    pirateNetworkSend send(config, "/send_shared", bc);
+    send.start();
+
+    const int conn = accept_connection(listener);
+    for (int i = 0; i < 4; ++i) {
+        produce(buf, i, i * seq_per_minichunk, i);
+        if (i == 0)
+            recv_header(conn, 0);
+        check_minichunk(conn, i * seq_per_minichunk, i);
+    }
+
+    send.stop();
+    buf.send_shutdown_signal();
+    send.join();
     close(conn);
     close(listener);
 }

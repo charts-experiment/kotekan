@@ -48,7 +48,8 @@
  *
  * The metadata is `xengine_metadata` as given, sent as JSON (which pirate's YAML parser accepts),
  * with `version`, `freq_channels` (the channels of `freq_channel_range`) and, unless given,
- * `unix_ns_at_seq_0` (from the Telescope) added. pirate refuses unknown keys and requires every
+ * `unix_ns_at_seq_0` (from the Telescope, which must have a GPS time) added. pirate refuses
+ * unknown keys and requires every
  * sender to agree on all fields but `freq_channels`, which must be disjoint across senders; pirate
  * does not check that.
  *
@@ -81,9 +82,10 @@
  *                           times out and the connection is closed.
  * @conf reconnect_time      Int, default 5. Seconds between connection attempts.
  * @conf drop_frames         Bool, default true. Drop frames while the connection is down, and when
- *                           more than `drop_threshold` of the buffer is full, instead of blocking.
- * @conf drop_threshold      Float, default 0.6. Fraction of full frames above which frames are
- *                           dropped.
+ *                           this stage is more than `drop_threshold` of the buffer behind, instead
+ *                           of blocking.
+ * @conf drop_threshold      Float, default 0.6. Fraction of the buffer's frames waiting for this
+ *                           stage above which frames are dropped. Other consumers do not count.
  *
  * @par Metrics
  * @metric kotekan_pirate_network_send_sent_minichunk_count

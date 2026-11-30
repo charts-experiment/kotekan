@@ -24,7 +24,7 @@ SEQ_PER_MINICHUNK = 256 * 320
 
 METADATA = {
     "zone_nfreq": [21504],
-    "zone_freq_edges": [299.85, 501.75],
+    "zone_freq_edges": [299.85, 501.45],
     "beamset": 1,
     "beam_ids": [7, 8],
     "beam_positions_x": [0.0, 0.1],
@@ -33,6 +33,15 @@ METADATA = {
     "dt_ns_per_seq": 3333,
     "seq_per_frb_time_sample": 320,
     "noise_variance": 1.0,
+    "tel_origin_itrs_lat_deg": -33.42125,
+    "tel_origin_itrs_lon_deg": -70.8637,
+    "tel_grid_x_axis": [1.0, 0.0, 0.0],
+    "tel_grid_y_axis": [0.0, 1.0, 0.0],
+    "tel_dish_elev_axis": [1.0, 0.0, 0.0],
+    "tel_dish_vert_axis": [0.0, 0.0, 1.0],
+    "tel_dish_coelev_deg": 0.0,
+    "tel_dish_separation_x_m": 0.6,
+    "tel_dish_separation_y_m": 0.6,
     "version": 2,
     "freq_channels": [100, 101, 102, 103],
 }
