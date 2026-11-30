@@ -55,6 +55,7 @@ add_library(
     cudaDirectBeamTrackerCommand.cpp
     cudaChartsUpchannelizer.cu
     cudaChartsBeamformer.cu
+    cudaChartsInt4Quantizer.cu
     cudaChartsBeamformerCommand.cpp
     cudaAntennaMask.cu
     cudaAntennaMaskCommand.cpp

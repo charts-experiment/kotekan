@@ -5,13 +5,17 @@
 #include "chartsPacketLoss.hpp"
 #include "chartsIntensityProduct.hpp"
 #include "chartsWeightsNpy.hpp"
+#include "cudaChartsInt4Quantizer.hpp"
 #include "cudaUtils.hpp"
 #include "kotekanLogging.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -30,11 +34,37 @@ void require(bool ok, const char* message) {
 void require(bool ok, const std::string& message) {
     require(ok, message.c_str());
 }
+
+// True if the key is set in the command block or any parent block (the lookup get_default
+// uses), unlike Config::exists, which checks only the exact block.
+bool config_has(const Config& cfg, const std::string& name, const std::string& key) {
+    try {
+        (void)cfg.get_value(name, key);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+// GPU memory names are shared per gpu_id: a persistent int4 output named by one command (one
+// shard) must not be reused by another, or both would silently write the same allocation.
+void claim_exclusive_gpu_name(int gpu_id, const std::string& gpu_name, const std::string& owner) {
+    static std::mutex mutex;
+    static std::map<std::pair<int, std::string>, std::string> owners;
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto [it, inserted] = owners.emplace(std::make_pair(gpu_id, gpu_name), owner);
+    require(inserted || it->second == owner,
+            fmt::format("GPU memory name {:s} is already used by {:s} on GPU {:d}; each shard "
+                        "needs its own",
+                        gpu_name, it->second, gpu_id));
+}
 } // namespace
 
 class chartsBeamformerState : public cudaCommandState {
 public:
     bool quantize_int8 = true;
+    // false for output_format: none (only the int4 outputs are written).
+    bool intensity_output = true;
     std::size_t shard_id = 0;
     std::size_t raw_n_time = 15360;
     std::size_t integration_spectra = 10;
@@ -83,6 +113,27 @@ public:
     std::uint8_t* device_raw_validity = nullptr;
     std::uint8_t* device_fine_validity = nullptr;
     std::uint8_t* device_history_validity = nullptr;
+    // int4 FRB outputs (PIRATE_INT4_OUTPUT_PLAN.md WP10/WP14): pirate minichunk ring and/or
+    // per-frame s-engine rows, written from the same codes.
+    bool int4_enabled = false;
+    bool sengine_enabled = false;
+    Int4QuantizerConfig int4_config;
+    std::size_t int4_reset_gap_frames = 20;
+    std::string int4_static_mask_file;
+    std::string int4_static_mask_sha256;
+    std::size_t int4_flagged_global = 0;
+    std::size_t int4_flagged_local = 0;
+    double int4_scale_correction = 1.0;
+    std::string int4_summary; // logged by the command
+    std::uint8_t* device_int4_flags = nullptr; // [10752] local, 1 = statically flagged
+    Int4SeriesStats device_int4_stats;
+    std::size_t int4_series = 0;
+    std::size_t pirate_ring_slots = 0;
+    std::string pirate_ring_name;
+    std::uint8_t* device_pirate_ring = nullptr;
+    std::optional<std::int64_t> pirate_open_minichunk; // last minichunk whose slot was opened
+    std::size_t sengine_bytes = 0;
+
     // Independent of per-slot end_event, which the results thread destroys.
     cudaEvent_t workspace_ready = nullptr;
     bool workspace_submitted = false;
@@ -99,9 +150,11 @@ public:
                 "input_mode: coarse was removed; the beamformer always upchannelizes (U=32)");
 
         const auto fmt_str = cfg.get_default<std::string>(name, "output_format", "int8");
-        require(fmt_str == "float32" || fmt_str == "int8",
-                "output_format must be 'float32' or 'int8'");
+        require(fmt_str == "float32" || fmt_str == "int8" || fmt_str == "none",
+                "output_format must be 'float32', 'int8' or 'none'");
         quantize_int8 = (fmt_str == "int8");
+        // none: no per-frame intensity product; only the int4 outputs (checked below).
+        intensity_output = (fmt_str != "none");
         // Looked up like every other key of this command (the command block, then its parent
         // blocks), so a selection set at the cudaProcess level or the root is honoured, not
         // silently ignored. Strictly a list of integers (no floats or booleans).
@@ -195,9 +248,10 @@ public:
         const std::size_t output_samples =
             output_dims.n_time * output_dims.n_freq * output_dims.n_beams;
         fp32_intensity_bytes = output_samples * sizeof(float);
-        output_bytes = quantize_int8 ? (written_dims.n_time * written_dims.n_freq
-                                        * written_dims.n_beams * sizeof(std::int8_t))
-                                     : fp32_intensity_bytes;
+        output_bytes = !intensity_output ? 0
+                       : quantize_int8 ? (written_dims.n_time * written_dims.n_freq
+                                          * written_dims.n_beams * sizeof(std::int8_t))
+                                       : fp32_intensity_bytes;
         {
             const auto groups = beam_groups.groups();
             const auto beams = beam_groups.written_beam_indices();
@@ -228,6 +282,8 @@ public:
             CHECK_CUDA_ERROR(cudaMemset(device_history_validity, 0, pfb_history_samples));
         }
         CHECK_CUDA_ERROR(cudaEventCreateWithFlags(&workspace_ready, cudaEventDisableTiming));
+
+        configure_int4(cfg, name, device, n_beams);
 
         freq_zero_hz = cfg.get_default<double>(name, "frequency_zero_hz", 300e6);
         freq_step_hz = cfg.get_default<double>(name, "frequency_step_hz", 300e3);
@@ -390,9 +446,12 @@ public:
                                         cudaMemcpyHostToDevice));
         }
 
-        if (quantize_int8) {
+        // The beamformer writes the fp32 intensity straight into the float32 output; int8 and
+        // none (int4 outputs only) need a scratch that the quantizers read.
+        if (quantize_int8 || !intensity_output)
             device_fp32_scratch = static_cast<float*>(
                 device.get_gpu_memory(name + "/fp32_scratch", fp32_intensity_bytes));
+        if (quantize_int8) {
             quant_param_bytes =
                 quantization_parameter_count(written_dims) * sizeof(Int8QuantizationParameters);
             // Used only when the parameters are not exported (gpu_mem_quant_params unset).
@@ -405,7 +464,230 @@ public:
         if (workspace_ready)
             cudaEventDestroy(workspace_ready);
     }
+
+    nlohmann::json int4_descriptor() const;
+
+private:
+    void configure_int4(Config& cfg, const std::string& name, cudaDeviceInterface& device,
+                        std::size_t n_beams);
 };
+
+// int4 outputs: pirate minichunk ring (pirate_ring_minichunks > 0) and/or s-engine rows
+// (gpu_mem_sengine). Both need the exposure of the handler masks for sample validity.
+void chartsBeamformerState::configure_int4(Config& cfg, const std::string& name,
+                                           cudaDeviceInterface& device,
+                                           const std::size_t n_beams) {
+    static const char* const int4_keys[] = {
+        "int4_center",           "int4_window_frames",   "int4_clip_sigma",
+        "int4_warmup_frames",    "int4_min_update_samples", "int4_reset_gap_frames",
+        "int4_static_mask_file", "gpu_mem_pirate_ring",  "out_buf_sengine"};
+    pirate_ring_slots = cfg.get_default<std::size_t>(name, "pirate_ring_minichunks", 0);
+    sengine_enabled = !cfg.get_default<std::string>(name, "gpu_mem_sengine", "").empty();
+    int4_enabled = pirate_ring_slots > 0 || sengine_enabled;
+    require(intensity_output || int4_enabled,
+            "output_format: none requires an int4 output (pirate_ring_minichunks > 0 or "
+            "gpu_mem_sengine)");
+    if (!int4_enabled) {
+        for (const char* key : int4_keys)
+            require(!config_has(cfg, name, key),
+                    fmt::format("{:s} requires an int4 output (pirate_ring_minichunks > 0 or "
+                                "gpu_mem_sengine)",
+                                key));
+        return;
+    }
+    require(packet_loss_enabled,
+            "int4 outputs require the handler masks (gpu_mem_missing): sample validity comes "
+            "from the exposure; there is no all-valid fallback");
+    require(raw_n_time % static_cast<std::size_t>(int4_seq_per_sample) == 0
+                && output_dims.n_time <= int4_max_windows,
+            "int4 outputs need complete windows (samples_per_data_set a multiple of 320) and "
+            "at most 48 windows per frame (samples_per_data_set <= 15360)");
+    require(n_beams % int4_tile_beams == 0, "int4 outputs need num_beams a multiple of 32");
+
+    const auto center = cfg.get_default<std::string>(name, "int4_center", "median");
+    require(center == "median" || center == "clipped_mean",
+            "int4_center must be 'median' or 'clipped_mean'");
+    int4_config.center = center == "median" ? Int4Center::median : Int4Center::clipped_mean;
+    const auto window = cfg.get_default<std::int64_t>(name, "int4_window_frames", 20);
+    const auto warmup = cfg.get_default<std::int64_t>(name, "int4_warmup_frames", 20);
+    const auto min_update = cfg.get_default<std::int64_t>(name, "int4_min_update_samples", 16);
+    const auto reset_gap = cfg.get_default<std::int64_t>(name, "int4_reset_gap_frames", 20);
+    const double clip = cfg.get_default<double>(name, "int4_clip_sigma", 4.0);
+    require(window >= 1 && window <= int4_count_max, "int4_window_frames must be in 1..65535");
+    require(warmup >= 1 && warmup <= int4_count_max, "int4_warmup_frames must be in 1..65535");
+    require(min_update >= 2 && static_cast<std::size_t>(min_update) <= output_dims.n_time,
+            "int4_min_update_samples must be in 2..windows per frame");
+    require(reset_gap >= 1, "int4_reset_gap_frames must be >= 1");
+    require(std::isfinite(clip) && clip > 0.0 && std::isfinite(static_cast<float>(clip)),
+            "int4_clip_sigma must be finite and > 0");
+    int4_config.window_frames = static_cast<unsigned int>(window);
+    int4_config.warmup_frames = static_cast<unsigned int>(warmup);
+    int4_config.min_update_samples = static_cast<unsigned int>(min_update);
+    int4_config.clip_sigma = static_cast<float>(clip);
+    int4_reset_gap_frames = static_cast<std::size_t>(reset_gap);
+
+    // Static channel mask of the whole band (shared by both shards and senders).
+    std::vector<std::uint8_t> global_mask;
+    int4_static_mask_file = cfg.get_default<std::string>(name, "int4_static_mask_file", "");
+    if (!int4_static_mask_file.empty()) {
+        const auto bytes = read_whole_file(int4_static_mask_file);
+        global_mask = parse_static_mask_npy(bytes);
+        int4_static_mask_sha256 = detail::sha256_hex(bytes.data(), bytes.size());
+    }
+    int4_scale_correction = int4_scale_correction_of(global_mask);
+    std::vector<std::uint8_t> local_flags(fine_frequency_channels, 0);
+    for (const auto v : global_mask)
+        int4_flagged_global += v;
+    if (!global_mask.empty())
+        for (std::size_t g = 0; g < fine_frequency_channels; ++g) {
+            local_flags[g] = global_mask[shard_id * fine_frequency_channels + g];
+            int4_flagged_local += local_flags[g];
+        }
+    device_int4_flags = static_cast<std::uint8_t*>(
+        device.get_gpu_memory(name + "/int4_flags", fine_frequency_channels));
+    CHECK_CUDA_ERROR(cudaMemcpy(device_int4_flags, local_flags.data(), local_flags.size(),
+                                cudaMemcpyHostToDevice));
+
+    // Per-(channel, beam) statistics, zero = not started.
+    int4_series = fine_frequency_channels * n_beams;
+    device_int4_stats.center = static_cast<float*>(
+        device.get_gpu_memory(name + "/int4_center", int4_series * sizeof(float)));
+    device_int4_stats.spread = static_cast<float*>(
+        device.get_gpu_memory(name + "/int4_spread", int4_series * sizeof(float)));
+    device_int4_stats.counters = static_cast<std::uint32_t*>(
+        device.get_gpu_memory(name + "/int4_counters", int4_series * sizeof(std::uint32_t)));
+    CHECK_CUDA_ERROR(cudaMemset(device_int4_stats.center, 0, int4_series * sizeof(float)));
+    CHECK_CUDA_ERROR(cudaMemset(device_int4_stats.spread, 0, int4_series * sizeof(float)));
+    CHECK_CUDA_ERROR(
+        cudaMemset(device_int4_stats.counters, 0, int4_series * sizeof(std::uint32_t)));
+
+    if (pirate_ring_slots > 0) {
+        // GPU memory names are shared per gpu_id: the copy command (WP11) finds the ring by
+        // this name, and each shard needs its own.
+        pirate_ring_name = cfg.get_default<std::string>(name, "gpu_mem_pirate_ring", "");
+        require(!pirate_ring_name.empty(),
+                "pirate_ring_minichunks > 0 requires gpu_mem_pirate_ring");
+        claim_exclusive_gpu_name(device.get_gpu_id(), pirate_ring_name, name);
+        const std::size_t slot = pirate_slot_bytes(n_beams, fine_frequency_channels);
+        device_pirate_ring = static_cast<std::uint8_t*>(
+            device.get_gpu_memory(pirate_ring_name, pirate_ring_slots * slot));
+        // Part A is constant (static mask and c): written once into every slot. Part B starts
+        // all -8 (0x88); each slot is refilled when a new minichunk opens it.
+        const auto part_a = pirate_part_a(n_beams, local_flags, int4_scale_correction);
+        for (std::size_t r = 0; r < pirate_ring_slots; ++r) {
+            CHECK_CUDA_ERROR(cudaMemcpy(device_pirate_ring + r * slot, part_a.data(),
+                                        pirate_part_a_bytes(n_beams, fine_frequency_channels),
+                                        cudaMemcpyHostToDevice));
+            CHECK_CUDA_ERROR(cudaMemset(
+                device_pirate_ring + r * slot + pirate_part_a_bytes(n_beams, fine_frequency_channels),
+                0x88, pirate_part_b_bytes(n_beams, fine_frequency_channels)));
+        }
+    } else {
+        require(!config_has(cfg, name, "gpu_mem_pirate_ring"),
+                "gpu_mem_pirate_ring requires pirate_ring_minichunks > 0");
+    }
+    if (sengine_enabled)
+        sengine_bytes = sengine_frame_bytes(output_dims.n_time, n_beams, fine_frequency_channels);
+    else
+        require(!config_has(cfg, name, "out_buf_sengine"),
+                "out_buf_sengine requires gpu_mem_sengine");
+
+    int4_summary = fmt::format(
+        "int4 {:s}{:s}: centre {:s}, window {:d} frames, clip {:g} sigma, warm-up {:d} frames, "
+        "min {:d} samples, reset gap {:d} frames; static mask {:s} ({:d} flagged in band, {:d} "
+        "in shard), c = {:.6f}",
+        pirate_ring_slots > 0 ? fmt::format("pirate ring {:d} x {:d} B", pirate_ring_slots,
+                                            pirate_slot_bytes(n_beams, fine_frequency_channels))
+                              : std::string("no pirate ring"),
+        sengine_enabled ? fmt::format(", s-engine rows {:d} B/frame", sengine_bytes)
+                        : std::string(", no s-engine rows"),
+        int4_center_name(int4_config.center), int4_config.window_frames, int4_config.clip_sigma,
+        int4_config.warmup_frames, int4_config.min_update_samples, int4_reset_gap_frames,
+        int4_static_mask_file.empty() ? std::string("none") : int4_static_mask_file,
+        int4_flagged_global, int4_flagged_local, int4_scale_correction);
+}
+
+nlohmann::json chartsBeamformerState::int4_descriptor() const {
+    using nlohmann::json;
+    if (!int4_enabled)
+        return nullptr;
+    const std::size_t n_beams = output_dims.n_beams;
+    const std::size_t n_freq = fine_frequency_channels;
+    json d = {
+        {"schema", "charts-int4-frb-v1"},
+        {"plan", "PIRATE_INT4_OUTPUT_PLAN.md sections 3, 4, 5, 9 (WP10, WP14)"},
+        {"input", "fp32 intensity [T][F][B] of this frame; a sample is valid iff its exposure "
+                  "is 10 and its intensity is finite"},
+        {"codes",
+         {{"rule", "q = clamp(rint((x - m) * (2 / s)), -7, 7), float32, rint half to even; 2 "
+                   "levels per sigma"},
+          {"masked", -8},
+          {"masked_when", "invalid sample, statically flagged channel, series not warm "
+                          "(fewer than warmup_frames updates), or degenerate statistics "
+                          "(not finite, s <= 0, s <= 1e-6 |m|)"}}},
+        {"statistics",
+         {{"center", int4_center_name(int4_config.center)},
+          {"spread", int4_config.center == Int4Center::median
+                         ? "(p84 - p16) / 2, Hyndman-Fan type 8 percentiles"
+                         : "sqrt(sum (x - mean)^2 / (n - 1))"},
+          {"per", "(fine channel, beam), statistics of the accepted samples of each frame"},
+          {"accepted", "valid and (first update or |x - m| <= clip_sigma * s)"},
+          {"update", "first update m = c, s = d; then alpha = 1/(n+1) while n+1 < "
+                     "window_frames, else 1/window_frames; m += alpha (c - m), "
+                     "s += alpha (d - s); causal: after the frame is quantized"},
+          {"window_frames", int4_config.window_frames},
+          {"clip_sigma", int4_config.clip_sigma},
+          {"warmup_frames", int4_config.warmup_frames},
+          {"min_update_samples", int4_config.min_update_samples},
+          {"stale_restart", "a series restarts (warm-up again) after window_frames consecutive "
+                            "frames with at least min_update_samples valid samples but fewer "
+                            "accepted; frames with fewer valid samples neither count nor end "
+                            "the streak"},
+          {"reset_gap_frames", int4_reset_gap_frames},
+          {"reset_gap_rule", "a gap of at least reset_gap_frames missing raw frames restarts "
+                             "every series; shorter gaps keep the statistics"},
+          {"reference", "test_charts/sim/int4_quantizer.py (bit-exact)"}}},
+        {"static_mask",
+         {{"file", int4_static_mask_file.empty() ? json(nullptr) : json(int4_static_mask_file)},
+          {"sha256", int4_static_mask_sha256.empty() ? json(nullptr)
+                                                     : json(int4_static_mask_sha256)},
+          {"index", "global fine channel g = 10752 * shard + 32 f + u, 1 = flagged"},
+          {"flagged_in_band", int4_flagged_global},
+          {"flagged_in_shard", int4_flagged_local}}},
+        {"scale_correction", int4_scale_correction},
+        {"scale_correction_rule", "c = sqrt(21504 / N_good), N_good from the static mask of "
+                                  "the whole band; pirate assumes unit variance per channel"},
+        {"pirate", nullptr},
+        {"sengine", nullptr},
+    };
+    if (pirate_ring_slots > 0)
+        d["pirate"] = {
+            {"gpu_mem", pirate_ring_name},
+            {"slots", pirate_ring_slots},
+            {"slot_bytes", pirate_slot_bytes(n_beams, n_freq)},
+            {"layout", "float16 Part A [B][F][2] (scale, offset), then int4 Part B [B][F][256], "
+                       "C order, beam slowest, time fastest; byte k = q[2k] & 0xF | "
+                       "(q[2k+1] & 0xF) << 4"},
+            {"part_a", "(fp16(fp32(0.5 c)), 0) for good channels, (0.5, 0) for flagged ones; "
+                       "constant, written once into every slot"},
+            {"placement", "sample w of a frame at seq is FRB sample seq/320 + w, minichunk "
+                          "(seq/320 + w) / 256 in slot minichunk % slots, position "
+                          "(seq/320 + w) % 256; a slot is filled with -8 when a minichunk "
+                          "first opens it"},
+            {"channel", "local fine channel g = 32 f + u, ascending frequency"},
+            {"beams", n_beams}};
+    if (sengine_enabled)
+        d["sengine"] = {
+            {"dtype", "uint8"},
+            {"shape", {output_dims.n_time, n_beams, n_freq / 2}},
+            {"frame_bytes", sengine_bytes},
+            {"levels", "q + 7 for q in -7..7, 15 for q = -8 (s-engine decodes 90 + 5 level, "
+                       "15 as the mean)"},
+            {"order", "row (t, b): local channel g at pos = 10751 - g (descending frequency), "
+                      "byte pos / 2, low nibble for even pos"},
+            {"subband_range", shard_id == 0 ? json::array({2, 4}) : json::array({0, 2})}};
+    return d;
+}
 
 class cudaChartsBeamformerCommand : public cudaCommand {
 public:
@@ -432,6 +714,8 @@ public:
                  "sha256={:s}",
                  state->upchan_gain_source, state->upchan_gain_reference, state->upchan_gain[0],
                  state->upchan_gain[15], state->upchan_gain_sha256);
+        if (inst == 0 && state->int4_enabled)
+            INFO("CHARTS shard {:d} {:s}", state->shard_id, state->int4_summary);
         if (inst == 0 && state->legacy_bin_weights)
             WARN("CHARTS weights loaded from a raw .bin: no descriptor, version or SHA-256 "
                  "check; prefer the .npy produced by build_beamformer_weights.py");
@@ -454,6 +738,8 @@ public:
                     "input host buffer frame_size mismatch");
         }
         const std::string out_buf_name = cfg.get_default<std::string>(name, "out_buf", "");
+        require(state->intensity_output || out_buf_name.empty(),
+                "output_format: none writes no intensity product; remove out_buf");
         if (!out_buf_name.empty()) {
             output_buf = buffers.get_buffer(out_buf_name);
             require(output_buf && output_buf->frame_size == state->output_bytes,
@@ -492,11 +778,62 @@ public:
 
         d_voltage = static_cast<const std::uint8_t*>(device.get_gpu_memory_array(
             voltage_name, inst, _gpu_buffer_depth, state->raw_voltage_bytes));
-        d_output = device.get_gpu_memory_array(intensity_name, inst, _gpu_buffer_depth,
-                                               state->output_bytes);
-
         register_gpu_buffer_user({voltage_name, true, true, false});
-        register_gpu_buffer_user({intensity_name, true, false, true});
+        if (state->intensity_output) {
+            d_output = device.get_gpu_memory_array(intensity_name, inst, _gpu_buffer_depth,
+                                                   state->output_bytes);
+            register_gpu_buffer_user({intensity_name, true, false, true});
+        }
+
+        // int4 outputs. s-engine rows: a per-slot GPU array copied by an ordinary
+        // cudaOutputData into out_buf_sengine (one host frame per raw frame).
+        if (state->sengine_enabled) {
+            sengine_name = cfg.get<std::string>(name, "gpu_mem_sengine");
+            require(sengine_name != voltage_name && sengine_name != intensity_name
+                        && sengine_name != missing_name && sengine_name != exposure_name
+                        && sengine_name != state->pirate_ring_name
+                        && sengine_name != cfg.get_default<std::string>(
+                               name, "gpu_mem_quant_params", ""),
+                    "gpu_mem_sengine must be distinct from the other GPU names");
+            claim_exclusive_gpu_name(device.get_gpu_id(), sengine_name, name);
+            const std::string sengine_buf_name =
+                cfg.get_default<std::string>(name, "out_buf_sengine", "");
+            require(!sengine_buf_name.empty(), "gpu_mem_sengine requires out_buf_sengine");
+            auto* sengine_buf = buffers.get_buffer(sengine_buf_name);
+            require(sengine_buf && sengine_buf->frame_size == state->sengine_bytes,
+                    fmt::format("s-engine host buffer frame_size mismatch: expected {:d} bytes",
+                                state->sengine_bytes));
+            d_sengine = static_cast<std::uint8_t*>(device.get_gpu_memory_array(
+                sengine_name, inst, _gpu_buffer_depth, state->sengine_bytes));
+            register_gpu_buffer_user({sengine_name, true, false, true});
+        }
+        if (state->pirate_ring_slots > 0) {
+            require(state->pirate_ring_name != voltage_name
+                        && state->pirate_ring_name != intensity_name
+                        && state->pirate_ring_name != missing_name
+                        && state->pirate_ring_name != exposure_name
+                        && state->pirate_ring_name
+                               != cfg.get_default<std::string>(name, "gpu_mem_quant_params", ""),
+                    "gpu_mem_pirate_ring must be distinct from the other GPU names");
+            // Necessary condition for contiguous frames: the copy of minichunk m is queued in
+            // the GPU frame that completes it; slot m % R is reopened by minichunk m + R, at
+            // least floor((256 (R - 1) + 1) / T) frames later, and gpuProcess keeps at most
+            // buffer_depth frames in flight (PIRATE_INT4_OUTPUT_PLAN.md 5.2). It is NOT
+            // sufficient across a sequence jump: the frame after a jump can reopen a slot
+            // whose minichunk is still being copied, or is flushed later in that frame. The
+            // WP11 copy command must therefore release each slot with an event that the slot
+            // opening in execute() waits for, and flush passed minichunks before this command
+            // runs.
+            const std::size_t reuse_frames =
+                (int4_minichunk_samples * (state->pirate_ring_slots - 1) + 1)
+                / state->output_dims.n_time;
+            require(state->pirate_ring_slots >= 2
+                        && static_cast<std::size_t>(_gpu_buffer_depth) <= reuse_frames,
+                    fmt::format("pirate_ring_minichunks = {:d} is too small for buffer_depth "
+                                "{:d}: a slot is reused {:d} frames after its minichunk "
+                                "completes",
+                                state->pirate_ring_slots, _gpu_buffer_depth, reuse_frames));
+        }
 
         // int8 offset/scale per 1x16x16 chunk, exported per frame like exposure: a per-slot
         // GPU array copied by an ordinary cudaOutputData into out_buf_quant_params. GPU memory
@@ -534,6 +871,8 @@ public:
         if (inst == 0 && !descriptor_file.empty()) {
             ProductDescription product;
             product.int8 = state->quantize_int8;
+            product.intensity_written = state->intensity_output;
+            product.int4 = state->int4_descriptor();
             product.shard_id = state->shard_id;
             product.raw_n_time = state->raw_n_time;
             product.integration_spectra = state->integration_spectra;
@@ -557,6 +896,9 @@ public:
             product.weights = state->weights_identity;
             product.beamformer_kernel = state->beamformer_kernel;
             product.intensity_buffer = out_buf_name;
+            if (state->sengine_enabled)
+                product.int4["sengine"]["buffer"] =
+                    cfg.get<std::string>(name, "out_buf_sengine");
             product.exposure_buffer = state->packet_loss_enabled
                                           ? cfg.get<std::string>(name, "out_buf_exposure")
                                           : "";
@@ -629,8 +971,33 @@ public:
                 || mask_meta->get_fpga_seq_num() != associated_seq)
                 FATAL_ERROR("CHARTS H2D voltage/mask metadata does not match validated host frame");
         }
+        if (state->int4_enabled && !(meta && meta->has_fpga_seq_num()))
+            FATAL_ERROR("CHARTS int4 outputs require chartsMetadata with FPGA_SEQ_NUM");
         if (meta && meta->has_fpga_seq_num()) {
             const std::int64_t seq = meta->get_fpga_seq_num();
+            if (state->int4_enabled) {
+                if (seq < 0 || seq % int4_seq_per_sample != 0)
+                    FATAL_ERROR("CHARTS int4 outputs need FPGA_SEQ_NUM >= 0 and a multiple of "
+                                "320, got {:d}",
+                                seq);
+                if (state->expected_next_seq && seq < *state->expected_next_seq)
+                    FATAL_ERROR("CHARTS int4 outputs need increasing FPGA_SEQ_NUM: got {:d}, "
+                                "expected >= {:d}",
+                                seq, *state->expected_next_seq);
+                // Long gaps restart every series (warm-up again); short ones keep them.
+                if (state->expected_next_seq
+                    && static_cast<std::size_t>(seq - *state->expected_next_seq)
+                               / state->raw_n_time
+                           >= state->int4_reset_gap_frames) {
+                    const std::size_t n = state->int4_series;
+                    CHECK_CUDA_ERROR(cudaMemsetAsync(state->device_int4_stats.center, 0,
+                                                     n * sizeof(float), stream));
+                    CHECK_CUDA_ERROR(cudaMemsetAsync(state->device_int4_stats.spread, 0,
+                                                     n * sizeof(float), stream));
+                    CHECK_CUDA_ERROR(cudaMemsetAsync(state->device_int4_stats.counters, 0,
+                                                     n * sizeof(std::uint32_t), stream));
+                }
+            }
             if (state->expected_next_seq && seq != *state->expected_next_seq) {
                 const std::size_t history_bytes =
                     local_frequency_channels * state->beamform_dims.n_ant * pfb_history_samples;
@@ -669,8 +1036,9 @@ public:
                                   state->beamform_dims.n_ant);
         state->history_initialized = true;
 
-        float* fp32_target =
-            state->quantize_int8 ? state->device_fp32_scratch : static_cast<float*>(d_output);
+        float* fp32_target = (state->quantize_int8 || !state->intensity_output)
+                                 ? state->device_fp32_scratch
+                                 : static_cast<float*>(d_output);
         if (state->beamformer_kernel == "tensor_core") {
             launch_tensor_core_fp16_integrated_beamformer(
                 stream, state->device_fine_fp16, state->device_weights_fp16,
@@ -691,8 +1059,44 @@ public:
                 state->output_dims, state->beam_groups);
         }
 
+        if (state->int4_enabled) {
+            const std::int64_t seq = meta->get_fpga_seq_num();
+            const std::size_t n_time = state->output_dims.n_time;
+            PirateRingView ring;
+            if (state->pirate_ring_slots > 0) {
+                // Open (fill with -8) the slot of every minichunk this frame touches first.
+                const std::size_t n_beams = state->output_dims.n_beams;
+                const std::size_t slot = pirate_slot_bytes(n_beams, fine_frequency_channels);
+                const std::int64_t first = seq / int4_seq_per_sample;
+                const std::int64_t m_first = first / int4_minichunk_samples;
+                const std::int64_t m_last =
+                    (first + static_cast<std::int64_t>(n_time) - 1) / int4_minichunk_samples;
+                for (std::int64_t m = state->pirate_open_minichunk
+                                          ? std::max(m_first, *state->pirate_open_minichunk + 1)
+                                          : m_first;
+                     m <= m_last; ++m) {
+                    std::uint8_t* part_b =
+                        state->device_pirate_ring
+                        + static_cast<std::size_t>(m) % state->pirate_ring_slots * slot
+                        + pirate_part_a_bytes(n_beams, fine_frequency_channels);
+                    CHECK_CUDA_ERROR(cudaMemsetAsync(
+                        part_b, 0x88, pirate_part_b_bytes(n_beams, fine_frequency_channels),
+                        stream));
+                    state->pirate_open_minichunk = m;
+                }
+                ring = {state->device_pirate_ring, state->pirate_ring_slots, first};
+            }
+            launch_int4_quantizer(stream, fp32_target, static_cast<const std::uint8_t*>(d_exposure),
+                                  state->device_int4_flags, state->device_int4_stats,
+                                  state->int4_config, n_time, fine_frequency_channels,
+                                  state->output_dims.n_beams, d_sengine, ring);
+        }
+
         if (meta) {
-            device.claim_gpu_memory_array_metadata(intensity_name, gpu_frame_id, meta);
+            if (state->intensity_output)
+                device.claim_gpu_memory_array_metadata(intensity_name, gpu_frame_id, meta);
+            if (d_sengine)
+                device.claim_gpu_memory_array_metadata(sengine_name, gpu_frame_id, meta);
             if (state->packet_loss_enabled)
                 device.claim_gpu_memory_array_metadata(exposure_name, gpu_frame_id, meta);
             if (d_quant_params)
@@ -710,6 +1114,7 @@ private:
     std::string missing_name;
     std::string exposure_name;
     std::string quant_params_name;
+    std::string sengine_name;
     std::size_t mask_shard_id = 0;
     std::int64_t associated_seq = -1;
     Buffer* voltage_buf = nullptr;
@@ -720,6 +1125,7 @@ private:
     const std::uint8_t* d_missing = nullptr;
     void* d_exposure = nullptr;
     Int8QuantizationParameters* d_quant_params = nullptr;
+    std::uint8_t* d_sengine = nullptr;
 };
 
 REGISTER_CUDA_COMMAND_WITH_STATE(cudaChartsBeamformerCommand, chartsBeamformerState);

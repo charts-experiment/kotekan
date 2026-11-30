@@ -26,10 +26,16 @@ namespace beamformer {
 // (2026-11-20); the reader requires them for v3. The beams block (output_beam_groups: int8
 // output of selected 16-beam groups) was added to v3 on 2026-11-24 without a schema bump; a
 // v3 descriptor without it was written by a binary that always wrote all 128 beams.
+// The int4 block (pirate ring and s-engine rows, PIRATE_INT4_OUTPUT_PLAN.md WP10/WP14) and
+// intensity.dtype "none" (output_format: none) were added to v3 on 2026-11-28 without a schema
+// bump; the int4 block is present only when an int4 output is configured, so the descriptor
+// of a configuration without int4 outputs is unchanged.
 inline constexpr const char* product_schema = "charts-intensity-product-v3";
 
 struct ProductDescription {
     bool int8 = true;
+    bool intensity_written = true; // false for output_format: none
+    nlohmann::json int4;           // int4 outputs; null (block omitted) when none is configured
     std::size_t shard_id = 0;
     std::size_t raw_n_time = 0;
     std::size_t integration_spectra = 0;
@@ -76,7 +82,7 @@ inline nlohmann::json product_descriptor(const ProductDescription& p) {
         {"num_elements", p.n_elements},
         {"intensity",
          {{"buffer", p.intensity_buffer},
-          {"dtype", p.int8 ? "int8" : "float32"},
+          {"dtype", !p.intensity_written ? "none" : p.int8 ? "int8" : "float32"},
           {"byte_order", "little"},
           {"shape", {p.n_time, p.n_freq, p.n_beams}},
           {"axes", {"integration_window", "frequency", "beam"}},
@@ -161,6 +167,11 @@ inline nlohmann::json product_descriptor(const ProductDescription& p) {
         {"exposure", nullptr},
         {"int8", nullptr},
     };
+    if (!p.int4.is_null())
+        d["int4"] = p.int4;
+    if (!p.intensity_written)
+        d["intensity"]["note"] = "output_format none: no intensity product is written; shape "
+                                 "is that of the fp32 scratch the int4 quantizer reads";
     if (!p.exposure_buffer.empty()) {
         d["exposure"] = {{"buffer", p.exposure_buffer},
                          {"dtype", "uint8"},
