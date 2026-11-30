@@ -57,6 +57,7 @@ add_library(
     cudaChartsBeamformer.cu
     cudaChartsInt4Quantizer.cu
     cudaChartsBeamformerCommand.cpp
+    cudaChartsMinichunkOutput.cpp
     cudaAntennaMask.cu
     cudaAntennaMaskCommand.cpp
     cudaBiSLC.cu

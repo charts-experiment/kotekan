@@ -6,6 +6,7 @@
 #include "chartsIntensityProduct.hpp"
 #include "chartsWeightsNpy.hpp"
 #include "cudaChartsInt4Quantizer.hpp"
+#include "chartsPirateMinichunks.hpp"
 #include "cudaUtils.hpp"
 #include "kotekanLogging.hpp"
 
@@ -132,6 +133,7 @@ public:
     std::string pirate_ring_name;
     std::uint8_t* device_pirate_ring = nullptr;
     std::optional<std::int64_t> pirate_open_minichunk; // last minichunk whose slot was opened
+    std::shared_ptr<PirateRingLink> pirate_link; // WP11: shared with cudaChartsMinichunkOutput
     std::size_t sengine_bytes = 0;
 
     // Independent of per-slot end_event, which the results thread destroys.
@@ -582,6 +584,13 @@ void chartsBeamformerState::configure_int4(Config& cfg, const std::string& name,
                 device_pirate_ring + r * slot + pirate_part_a_bytes(n_beams, fine_frequency_channels),
                 0x88, pirate_part_b_bytes(n_beams, fine_frequency_channels)));
         }
+        // WP11: slot release and ring-written events, shared with the copy command.
+        pirate_link = pirate_ring_link(device.get_gpu_id(), pirate_ring_name);
+        pirate_link->attach_beamformer(
+            name, device_pirate_ring, pirate_ring_slots, n_beams, fine_frequency_channels,
+            {static_cast<std::int64_t>(raw_n_time),
+             static_cast<std::int64_t>(int4_config.warmup_frames),
+             static_cast<std::int64_t>(int4_reset_gap_frames)});
     } else {
         require(!config_has(cfg, name, "gpu_mem_pirate_ring"),
                 "gpu_mem_pirate_ring requires pirate_ring_minichunks > 0");
@@ -673,9 +682,46 @@ nlohmann::json chartsBeamformerState::int4_descriptor() const {
             {"placement", "sample w of a frame at seq is FRB sample seq/320 + w, minichunk "
                           "(seq/320 + w) / 256 in slot minichunk % slots, position "
                           "(seq/320 + w) % 256; a slot is filled with -8 when a minichunk "
-                          "first opens it"},
+                          "first opens it; a slot is refilled only after the copy of its "
+                          "previous minichunk (WP11 slot release events)"},
             {"channel", "local fine channel g = 32 f + u, ascending frequency"},
-            {"beams", n_beams}};
+            {"beams", n_beams},
+            {"host_output", nullptr}};
+    if (pirate_ring_slots > 0 && pirate_link && pirate_link->host_output) {
+        const PirateHostOutput& h = *pirate_link->host_output;
+        const std::size_t nb = h.beam_end - h.beam_begin;
+        d["pirate"]["host_output"] = {
+            {"command", h.command},
+            {"buffer", h.buffer},
+            {"num_frames", h.num_frames},
+            {"copy_beam_range", json::array({h.beam_begin, h.beam_end})},
+            {"frame_bytes", h.frame_bytes},
+            {"frame_layout",
+             fmt::format("pirateNetworkSend frame of nb = {:d} beams: float16 Part A [nb][F][2] "
+                         "of beams [{:d}, {:d}), then int4 Part B [nb][F][256] of the same "
+                         "beams; stage num_beams = {:d}, freq_channel_range = [{:d}, {:d})",
+                         nb, h.beam_begin, h.beam_end, nb, n_freq * shard_id,
+                         n_freq * (shard_id + 1))},
+            {"emission", "minichunk m is copied in the first frame that no longer writes it "
+                         "(one frame after its last sample, or at a seq jump past it), before "
+                         "that frame's beamformer can refill its slot; minichunks never opened "
+                         "are never sent"},
+            {"start_rule", "a minichunk is eligible when it opens if 256 m >= first FRB sample "
+                           "of the (warmup_frames + 1)-th frame since the start or the last "
+                           "statistics reset (frames counted regardless of validity; a "
+                           "necessary condition, so cold series can still be -8) and, before "
+                           "the first emission of the run, m % 8 == 0 (fpga_seq_num a multiple "
+                           "of 655360); after a reset no re-alignment; ineligible minichunks "
+                           "are never sent"},
+            {"align_minichunks", pirate_align_minichunks},
+            {"warmup_frames", int4_config.warmup_frames},
+            {"reset_gap_frames", int4_reset_gap_frames},
+            {"metadata", "chartsMetadata: deep copy of the raw frame that opened the minichunk, "
+                         "then fpga_seq_num = 81920 m, time_downsampling_fpga = 320, "
+                         "lost_timesamples = FRB samples of the minichunk no received frame "
+                         "wrote (all -8), frame_counter = emission index of the shard, no array "
+                         "description (dims = -1)"}};
+    }
     if (sengine_enabled)
         d["sengine"] = {
             {"dtype", "uint8"},
@@ -815,15 +861,8 @@ public:
                         && state->pirate_ring_name
                                != cfg.get_default<std::string>(name, "gpu_mem_quant_params", ""),
                     "gpu_mem_pirate_ring must be distinct from the other GPU names");
-            // Necessary condition for contiguous frames: the copy of minichunk m is queued in
-            // the GPU frame that completes it; slot m % R is reopened by minichunk m + R, at
-            // least floor((256 (R - 1) + 1) / T) frames later, and gpuProcess keeps at most
-            // buffer_depth frames in flight (PIRATE_INT4_OUTPUT_PLAN.md 5.2). It is NOT
-            // sufficient across a sequence jump: the frame after a jump can reopen a slot
-            // whose minichunk is still being copied, or is flushed later in that frame. The
-            // WP11 copy command must therefore release each slot with an event that the slot
-            // opening in execute() waits for, and flush passed minichunks before this command
-            // runs.
+            // Conservative guard (performance only): correctness across seq jumps comes from the
+            // WP11 slot release events, see WP11_MINICHUNK_COPY_PLAN.md §2.6.
             const std::size_t reuse_frames =
                 (int4_minichunk_samples * (state->pirate_ring_slots - 1) + 1)
                 / state->output_dims.n_time;
@@ -1075,10 +1114,12 @@ public:
                                           ? std::max(m_first, *state->pirate_open_minichunk + 1)
                                           : m_first;
                      m <= m_last; ++m) {
-                    std::uint8_t* part_b =
-                        state->device_pirate_ring
-                        + static_cast<std::size_t>(m) % state->pirate_ring_slots * slot
-                        + pirate_part_a_bytes(n_beams, fine_frequency_channels);
+                    // WP11: never refill a slot before the copy of its previous minichunk.
+                    const std::size_t s = static_cast<std::size_t>(m) % state->pirate_ring_slots;
+                    CHECK_CUDA_ERROR(
+                        cudaStreamWaitEvent(stream, state->pirate_link->slot_released[s], 0));
+                    std::uint8_t* part_b = state->device_pirate_ring + s * slot
+                                           + pirate_part_a_bytes(n_beams, fine_frequency_channels);
                     CHECK_CUDA_ERROR(cudaMemsetAsync(
                         part_b, 0x88, pirate_part_b_bytes(n_beams, fine_frequency_channels),
                         stream));
@@ -1090,6 +1131,11 @@ public:
                                   state->device_int4_flags, state->device_int4_stats,
                                   state->int4_config, n_time, fine_frequency_channels,
                                   state->output_dims.n_beams, d_sengine, ring);
+            if (state->pirate_ring_slots > 0) {
+                CHECK_CUDA_ERROR(cudaEventRecord(state->pirate_link->ring_written, stream));
+                state->pirate_link->beamformer_last_seq = seq;
+                state->pirate_link->beamformer_open_minichunk = state->pirate_open_minichunk;
+            }
         }
 
         if (meta) {

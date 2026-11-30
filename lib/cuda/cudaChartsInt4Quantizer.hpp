@@ -18,6 +18,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -77,6 +78,24 @@ constexpr std::size_t pirate_part_b_bytes(std::size_t n_beams, std::size_t n_fre
 }
 constexpr std::size_t pirate_slot_bytes(std::size_t n_beams, std::size_t n_freq) {
     return pirate_part_a_bytes(n_beams, n_freq) + pirate_part_b_bytes(n_beams, n_freq);
+}
+
+// Minichunks per pirate chunk of 2048 samples: the first emitted minichunk has m % 8 == 0.
+inline constexpr std::int64_t pirate_align_minichunks =
+    int4_first_minichunk_seq / int4_minichunk_seq;
+
+// One D2H piece of a pirateNetworkSend host frame of beams [b0, b1) taken from a ring slot of
+// n_beams beams: Part A of those beams to offset 0, then Part B of the same beams (beam is the
+// slowest index in both parts, so each piece is contiguous).
+struct PirateCopyPiece {
+    std::size_t host_offset, slot_offset, bytes;
+};
+inline std::array<PirateCopyPiece, 2> pirate_host_copy(std::size_t n_beams, std::size_t n_freq,
+                                                       std::size_t b0, std::size_t b1) {
+    const std::size_t nb = b1 - b0;
+    return {{{0, 4 * b0 * n_freq, 4 * nb * n_freq},
+             {4 * nb * n_freq, pirate_part_a_bytes(n_beams, n_freq) + 128 * b0 * n_freq,
+              128 * nb * n_freq}}};
 }
 constexpr std::size_t sengine_frame_bytes(std::size_t n_time, std::size_t n_beams,
                                           std::size_t n_freq) {
