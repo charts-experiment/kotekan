@@ -1,10 +1,3 @@
-# === Start Python 2/3 compatibility
-from __future__ import absolute_import, division, print_function, unicode_literals
-from future.builtins import *  # noqa pylint: disable=W0401, W0614
-from future.builtins.disabled import *  # noqa pylint: disable=W0401, W0614
-
-# == End Python 2/3 compatibility
-
 import logging
 import numpy as np
 import os
@@ -171,7 +164,7 @@ def check_visraw(visraw):
     num_freq = len(params_fakevis["freq_ids"])
     num_ev = params["num_ev"]
     num_elements = params["num_elements"]
-    valid = visraw.valid_frames.astype(np.bool)
+    valid = visraw.valid_frames.astype(bool)
 
     num_time = visraw.num_time
     assert visraw.num_freq == len(params_fakevis["freq_ids"])

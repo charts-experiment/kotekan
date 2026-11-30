@@ -10,7 +10,9 @@ add_library(
     computeDualpolPower.cpp
     fullPacketDump.cpp
     pulsarPostProcess.cpp
-    ReadGain.cpp
+    loadFeedGains.cpp
+    processFeedGains.cpp
+    processFRBFeedGains.cpp
     nDiskFileWrite.cpp
     nDiskFileRead.cpp
     networkPowerStream.cpp
@@ -18,7 +20,6 @@ add_library(
     monitorBuffer.cpp
     networkInputPowerStream.cpp
     parseReorderDefault.cpp
-    pyPlotN2.cpp
     rawFileRead.cpp
     rawFileWrite.cpp
     waitingForMaxFrames.cpp
@@ -37,24 +38,28 @@ add_library(
     streamSingleDishVDIF.cpp
     accumulate.cpp
     chartsAccumulate.cpp
+    chartsMVDRBeams.cpp
     chartsFEngineSim.cpp
     bufferStatus.cpp
     bufferSend.cpp
     bufferRecv.cpp
     simpleAutocorr.cpp
+    SampleAutocorr.cpp
+    SimpleCrosscorr.cpp
     freqSplit.cpp
     FreqSubset.cpp
     prodSubset.cpp
     N2Subset.cpp
+    N2AutoSpectrum.cpp
     countCheck.cpp
     visAccumulate.cpp
     visCompression.cpp
     timeDownsample.cpp
-    frbPostProcess.cpp
     basebandReadout.cpp
     chartsBasebandReadout.cpp
     chartsTriggeredBasebandReadout.cpp
     chartsBasebandAntennaSelect.cpp
+    chartsBasebandCaptureSelect.cpp
     BasebandWriter.cpp
     BaseWriter.cpp
     HFBWriter.cpp
@@ -63,7 +68,9 @@ add_library(
     VisWriter.cpp
     HFBRawReader.cpp
     restInspectFrame.cpp
-    frbNetworkProcess.cpp
+    frbNetworkSend.cpp
+    pirateNetworkSend.cpp
+    sengineNetworkSend.cpp
     pulsarNetworkProcess.cpp
     bufferMerge.cpp
     bufferCopy.cpp
@@ -73,10 +80,11 @@ add_library(
     BufferSplit.cpp
     InputSubset.cpp
     setScatterIndices.cpp
-    UpchannelizationSchedule.cpp
+    setBBBeams.cpp
     calcBBPhase.cpp
     setUpchanGain.cpp
     setFRB1Phase.cpp
+    setFRBBeams.cpp
     calcFRB2Weights.cpp
     # RFI Pipeline Processes
     rfiVDIF.cpp
@@ -90,6 +98,7 @@ add_library(
     compressLostSamples.cpp
     lostSamplesToPLMask.cpp
     lostSamplesToN2Counts.cpp
+    rfiBroadcast.cpp
     bufferBadInputs.cpp
     RfiFrameDrop.cpp
     VisSharedMemWriter.cpp
@@ -98,20 +107,29 @@ add_library(
     BeamInspect.cpp
     configTrackerWriter.cpp
     runMetadataWriter.cpp
+    FPGAMonitor.cpp
     givenDataGen.cpp
     testDataGen.cpp
+    testDataGenFewHot.cpp
     DPDKShuffleSimulate.cpp
     BadInputFlag.cpp
     hexDump.cpp
+    ProcessPacketMask.cpp
     printSparse.cpp
     ExampleProducer.cpp
     ExampleConsumer.cpp
     ExampleDotProduct.cpp
     N2Accumulate.cpp
     N2TimeDownsample.cpp
-    N2FringeStop.cpp
+    TransposeBasebandArray.cpp
     dropAllFrames.cpp
     N2FrameToVisFrame.cpp
+    RfiMaskSum.cpp
+    DtvRfiMask.cpp
+    RfiFrameMask.cpp
+    RfiSKMetrics.cpp
+    CountLostPLSamplesScalar.cpp
+    PLMaskExpandedToCompact.cpp
     # Julia
     $<$<BOOL:${Julia_FOUND}>:juliaHelloWorld.cpp>)
 
@@ -120,8 +138,12 @@ target_include_directories(kotekan_stages PRIVATE .)
 if(LIBAIRSPY_FOUND)
     target_sources(kotekan_stages PRIVATE airspyInput.cpp)
     target_include_directories(kotekan_stages SYSTEM PRIVATE ${LIBAIRSPY_INCLUDE_DIR})
-    target_include_directories(kotekan_stages SYSTEM PRIVATE ${FFTW_INCLUDES})
     target_link_libraries(kotekan_stages PRIVATE ${LIBAIRSPY_LIBRARIES})
+    if(FFTW_FOUND)
+        target_sources(kotekan_stages PRIVATE AirspyAlign.cpp)
+        target_include_directories(kotekan_stages SYSTEM PRIVATE ${FFTW_INCLUDES})
+        target_link_libraries(kotekan_stages PRIVATE ${FFTW_LIBRARIES})
+    endif()
 endif()
 
 if(FFTW_FOUND)
@@ -148,8 +170,11 @@ if(HDF5_FOUND
     target_include_directories(kotekan_stages SYSTEM PRIVATE ${HDF5_INCLUDE_DIRS})
     target_link_libraries(kotekan_stages PRIVATE ${HDF5_HL_LIBRARIES} ${HDF5_LIBRARIES}
                                                  HighFive::HighFive)
-    # applyGains.cpp uses std::atomic<timespec>, which relies on libatomic on some platforms
-    target_link_libraries(kotekan_stages PRIVATE atomic)
+    # applyGains.cpp uses std::atomic<timespec>, which relies on libatomic on some platforms (not
+    # needed on macOS where atomics are built into the compiler runtime)
+    if(NOT APPLE)
+        target_link_libraries(kotekan_stages PRIVATE atomic)
+    endif()
 endif()
 
 if(${USE_ZARR})
@@ -176,8 +201,7 @@ if(OpenMP_FOUND)
 endif()
 
 if(LAPACKE_FOUND AND BLAZE_FOUND)
-    target_sources(kotekan_stages PRIVATE eigenVis.cpp RingMapMaker.cpp EigenVisIter.cpp
-                                          EigenN2Iter.cpp)
+    target_sources(kotekan_stages PRIVATE RingMapMaker.cpp EigenN2Iter.cpp)
     target_include_directories(kotekan_stages SYSTEM PRIVATE ${LAPACKE_INCLUDE_DIRS} ${BLAZE_PATH})
     target_link_libraries(kotekan_stages PRIVATE ${LAPACKE_LIBRARIES})
     if(DEFINED OPENBLAS_EXTRA_LIB AND OPENBLAS_EXTRA_LIB)

@@ -343,9 +343,9 @@ def get_config_from_root(root):
     # configparser.NoOptionError (if it lacks "VCS="). See the docstring at
     # the top of versioneer.py for instructions on writing your setup.cfg .
     setup_cfg = os.path.join(root, "setup.cfg")
-    parser = configparser.SafeConfigParser()
+    parser = configparser.ConfigParser()
     with open(setup_cfg, "r") as f:
-        parser.readfp(f)
+        parser.read_file(f)
     VCS = parser.get("versioneer", "VCS")  # mandatory
 
     def get(parser, name):
@@ -667,6 +667,7 @@ def git_pieces_from_vcs(tag_prefix, root, verbose, run_command=run_command):
     # if there isn't one, this yields HEX[-dirty] (no NUM)
     describe_out, rc = run_command(GITS, ["describe", "--tags", "--dirty",
                                           "--always", "--long",
+                                          "--abbrev=10",
                                           "--match", "%%s*" %% tag_prefix],
                                    cwd=root)
     # --long was added in git-1.5.5
@@ -1071,6 +1072,7 @@ def git_pieces_from_vcs(tag_prefix, root, verbose, run_command=run_command):
             "--dirty",
             "--always",
             "--long",
+            "--abbrev=10",
             "--match",
             "%s*" % tag_prefix,
         ],
