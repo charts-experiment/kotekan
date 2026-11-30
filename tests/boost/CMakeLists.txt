@@ -6,8 +6,8 @@ add_executable(test_charts_packet_loss
     ${KOTEKAN_SOURCE_DIR}/lib/dpdk/zeroSamples.cpp)
 target_include_directories(test_charts_packet_loss PRIVATE
     ${KOTEKAN_SOURCE_DIR}/lib/cuda ${KOTEKAN_SOURCE_DIR}/lib/dpdk)
-target_link_libraries(test_charts_packet_loss PRIVATE libexternal kotekan_libs kotekan_core
-    kotekan_utils -Wl,--whole-archive kotekan_metadata -Wl,--no-whole-archive)
+target_link_libraries(test_charts_packet_loss PRIVATE libexternal kotekan_libs kotekan_utils
+    kotekan_core -Wl,--whole-archive kotekan_metadata -Wl,--no-whole-archive)
 
 add_executable(test_chartsTriggeredBasebandReadout test_chartsTriggeredBasebandReadout.cpp)
 target_link_libraries(test_chartsTriggeredBasebandReadout
@@ -166,8 +166,11 @@ target_compile_definitions(test_pirateNetworkSend
 
 # test_sengineNetworkSend - tests for the sengineNetworkSend stage
 add_executable(test_sengineNetworkSend test_sengineNetworkSend.cpp)
+# Whole archives: CHORDTelescope (telescope fixture) and chartsMetadata register themselves
+# statically and are otherwise dropped by the linker.
 target_link_libraries(test_sengineNetworkSend PRIVATE libexternal kotekan_stages kotekan_libs
-                                                      kotekan_utils kotekan_core)
+                      -Wl,--whole-archive kotekan_utils kotekan_metadata -Wl,--no-whole-archive
+                      kotekan_core)
 target_include_directories(test_sengineNetworkSend PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages)
 target_compile_definitions(test_sengineNetworkSend
                            PRIVATE TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata")
