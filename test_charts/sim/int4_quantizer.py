@@ -363,3 +363,94 @@ def sengine_decode_counts(rows: np.ndarray) -> np.ndarray:
 
 def sengine_frame_bytes(n_beams: int, n_time: int = MAX_WINDOWS, n_freq: int = F_LOCAL) -> int:
     return n_time * n_beams * n_freq // 2
+
+
+# ------------------------------------------------------------------------------ WP11 emission
+ALIGN_MINICHUNKS = FIRST_MINICHUNK_SEQ // MINICHUNK_SEQ      # 8: first emitted m % 8 == 0
+
+
+class PirateEmissionSchedule:
+    """Which pirate minichunks cudaChartsMinichunkOutput copies, frame by frame
+    (WP11_MINICHUNK_COPY_PLAN.md section 3.1; written from the rule, not from the C++).
+
+    In frame n every opened, not yet handled minichunk m < M_first(n) is handled: emitted if it
+    was eligible when it opened, discarded otherwise. A minichunk is eligible when it opens if
+    256 m >= warm_sample (first FRB sample of the (W+1)-th frame of the statistics epoch) and,
+    before the first emission of the run, m % 8 == 0. A gap of >= G frames starts a new epoch
+    (the beamformer's reset rule)."""
+
+    def __init__(self, raw_n_time: int, warmup_frames: int, reset_gap_frames: int):
+        if raw_n_time <= 0 or raw_n_time % SEQ_PER_SAMPLE or raw_n_time // SEQ_PER_SAMPLE > MAX_WINDOWS:
+            raise ValueError("T_raw must be a positive multiple of 320 and <= 15360")
+        if warmup_frames < 1 or reset_gap_frames < 1:
+            raise ValueError("warmup_frames and reset_gap_frames must be >= 1")
+        self.t_raw, self.n_time = raw_n_time, raw_n_time // SEQ_PER_SAMPLE
+        self.w, self.g = warmup_frames, reset_gap_frames
+        self.expected = self.prev_seq = self.open = self.warm_sample = None
+        self.epoch_frames = 0
+        self.started = False
+        self.unhandled: dict[int, dict] = {}         # m -> {"eligible", "covered"}
+
+    def next_frame(self, seq: int) -> dict:
+        if seq < 0 or seq % SEQ_PER_SAMPLE:
+            raise ValueError(f"FPGA_SEQ_NUM {seq} must be >= 0 and a multiple of 320")
+        if self.expected is not None and seq < self.expected:
+            raise ValueError(f"FPGA_SEQ_NUM {seq} goes back or overlaps the previous frame")
+        s = seq // SEQ_PER_SAMPLE
+        last = s + self.n_time - 1
+        mf, ml = s // MINICHUNK, last // MINICHUNK
+        open_before = self.open
+        handled = []
+        for m in sorted(k for k in self.unhandled if k < mf):
+            u = self.unhandled.pop(m)
+            handled.append((m, u["eligible"], MINICHUNK - u["covered"]))
+        reset = self.expected is not None and (seq - self.expected) // self.t_raw >= self.g
+        if reset:
+            self.epoch_frames, self.warm_sample = 0, None
+        if self.warm_sample is None and self.epoch_frames >= self.w:
+            self.warm_sample = s
+        opened = []
+        for m in range(mf, ml + 1):
+            n = min(last, MINICHUNK * m + MINICHUNK - 1) - max(s, MINICHUNK * m) + 1
+            if m not in self.unhandled:
+                eligible = (self.warm_sample is not None and MINICHUNK * m >= self.warm_sample
+                            and (self.started or m % ALIGN_MINICHUNKS == 0))
+                self.started = self.started or eligible
+                self.unhandled[m] = {"eligible": eligible, "covered": 0}
+                opened.append(m)
+            self.unhandled[m]["covered"] += n
+        self.open, self.prev_seq = ml, seq
+        self.expected = seq + self.t_raw
+        self.epoch_frames += 1
+        return dict(handled=handled, opened=opened, reset=reset, mf=mf, ml=ml,
+                    open_before=open_before)
+
+
+def plan_emissions(seqs, raw_n_time: int, warmup_frames: int, reset_gap_frames: int,
+                   decisions: list | None = None):
+    """[(frame index, m, fpga_seq_num, unwritten)] of the emitted minichunks, in host-frame
+    order. `decisions`, if given, receives every frame's next_frame result."""
+    sched = PirateEmissionSchedule(raw_n_time, warmup_frames, reset_gap_frames)
+    out = []
+    for i, seq in enumerate(seqs):
+        d = sched.next_frame(int(seq))
+        if decisions is not None:
+            decisions.append(d)
+        out += [(i, m, m * MINICHUNK_SEQ, unwritten) for m, emit, unwritten in d["handled"] if emit]
+    return out
+
+
+def read_pirate_frame(path: Path, n_beams: int, n_freq: int = F_LOCAL):
+    """One rawFileWrite record of the pirate host buffer: (chartsMetadata, Part A float16
+    [nb][F][2], codes int8 [nb][F][256]); sample 2k is the low nibble of byte k."""
+    from .packet_loss import read_product
+    meta, raw = read_product(Path(path), "uint8", (pirate_frame_bytes(n_beams, n_freq),))
+    a_bytes = 4 * n_beams * n_freq
+    part_a = raw[:a_bytes].view("<f2").reshape(n_beams, n_freq, 2)
+    b = raw[a_bytes:].reshape(n_beams, n_freq, MINICHUNK // 2)
+    lo = (b & 0x0F).astype(np.int8)
+    hi = (b >> 4).astype(np.int8)
+    codes = np.empty((n_beams, n_freq, MINICHUNK), np.int8)
+    codes[..., 0::2] = np.where(lo > 7, lo - 16, lo)
+    codes[..., 1::2] = np.where(hi > 7, hi - 16, hi)
+    return meta, part_a, codes
