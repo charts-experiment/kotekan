@@ -4,6 +4,15 @@
         [--kotekan-bin build/kotekan/kotekan] [--duration 600] [--num-beams 128] \
         [--results-dir test_charts/results/sengine_paced_<date>]
 
+    # charts-ingest on the S-node over the direct link (PIRATE_INT4_OUTPUT_PLAN.md section 11):
+    ... --remote bpollarolo@10.17.16.8 --control-path ~/.ssh/cm-snode \
+        --ingest /home/bpollarolo/s-engine/install/bin/charts-ingest \
+        --server-ip 192.168.100.2 --local-ip 192.168.100.1
+
+With --remote, charts-ingest is started on that host through an existing SSH control connection
+(no keys: the user opens it with a password), its ring header is read there once per second, and
+its log is copied back; the rings in that host's /dev/shm are removed at the end.
+
 Source: per shard, two testDataGen stages (voltage `random` with reuse_random, missing flags
 all 0) with `wait: true`, i.e. one T_raw = 15360 frame every 15360 seq of the telescope
 (ICETelescope 8192 / 2457.6 MHz -> 51.2 ms; testDataGen times each frame from its own start,
@@ -64,7 +73,8 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def build_config(work: Path, num_beams: int, port: int) -> Path:
+def build_config(work: Path, num_beams: int, port: int, server_ip="127.0.0.1",
+                 local_ip=None) -> Path:
     path = create_packet_loss_yaml(work / "base.yaml", work / "in", work / "out", 1,
                                    raw_n_time=T_RAW, gpu_depth=3, raw_depth=4, mask_depth=4,
                                    output_depth=8, num_beams=num_beams)
@@ -104,10 +114,12 @@ def build_config(work: Path, num_beams: int, port: int) -> Path:
             "num_local_freq": 1}
         cfg[f"sengine_send_{shard}"] = {
             "kotekan_stage": "sengineNetworkSend", "log_level": "info",
-            "in_buf": f"sengine_{shard}", "server_ip": "127.0.0.1", "server_port": port,
+            "in_buf": f"sengine_{shard}", "server_ip": server_ip, "server_port": port,
             "num_beams": num_beams, "subband_range": [2, 4] if shard == 0 else [0, 2],
             "node_id": shard, "samples_per_frame": n_time,
             "seq_per_frb_time_sample": iq.SEQ_PER_SAMPLE}
+        if local_ip:
+            cfg[f"sengine_send_{shard}"]["local_ip"] = local_ip
     out = work / "run.yaml"
     out.write_text(yaml.safe_dump(cfg, sort_keys=False))
     return out
@@ -124,6 +136,77 @@ def ring_state(path: Path):
                 m.close()
     except (FileNotFoundError, ValueError):
         return None
+
+
+class LocalIngest:
+    def __init__(self, binary, port, num_beams, log_path):
+        self.log = log_path.open("w")
+        self.proc = subprocess.Popen([str(binary), "--bind", "127.0.0.1", "--port", str(port),
+                                      "--num-beams", str(num_beams), "--nbits", "4"],
+                                     stdout=self.log, stderr=subprocess.STDOUT)
+        self.ring0 = Path("/dev/shm/frb_beam_000")
+        self.log_path = log_path
+
+    def rings_exist(self):
+        return self.ring0.exists()
+
+    def ring_state(self):
+        return ring_state(self.ring0)
+
+    def alive(self):
+        return self.proc.poll() is None
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGINT)
+            try:
+                self.proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.log.close()
+        for p in Path("/dev/shm").glob("frb_beam_*"):
+            p.unlink(missing_ok=True)
+
+
+class RemoteIngest:
+    """charts-ingest on another host through an existing SSH control connection."""
+
+    def __init__(self, host, control_path, binary, port, num_beams, log_path, run_name):
+        self.host, self.log_path = host, log_path
+        self.ssh = ["ssh", "-o", f"ControlPath={control_path}", "-o", "BatchMode=yes", host]
+        if self.run("ls /dev/shm | grep -c '^frb_beam_' || true").strip() not in ("", "0"):
+            raise SystemExit(f"s-engine rings already exist in {host}:/dev/shm")
+        if self.run(f"ss -ltn | grep -c ':{port} ' || true").strip() not in ("", "0"):
+            raise SystemExit(f"port {port} already in use on {host}")
+        self.dir = f"frb_tests/{run_name}"
+        self.pid = self.run(
+            f"mkdir -p {self.dir} && cd {self.dir} && {{ setsid nohup {binary} --bind 0.0.0.0 "
+            f"--port {port} --num-beams {num_beams} --nbits 4 > ingest.txt 2>&1 < /dev/null "
+            f"& echo $!; }}").strip()
+        if not self.pid.isdigit():
+            raise SystemExit(f"could not start charts-ingest on {host}: {self.pid}")
+
+    def run(self, command, timeout=30):
+        return subprocess.run(self.ssh + [command], capture_output=True, text=True,
+                              timeout=timeout).stdout
+
+    def rings_exist(self):
+        return self.run("test -e /dev/shm/frb_beam_000 && echo yes").strip() == "yes"
+
+    def ring_state(self):
+        out = self.run(f"od -An -t u8 -j {OFF_WRITE_IDX} -N 8 /dev/shm/frb_beam_000 && "
+                       f"od -An -t u8 -j {OFF_BASE_SAMPLE} -N 8 /dev/shm/frb_beam_000").split()
+        return (int(out[0]), int(out[1])) if len(out) == 2 else None
+
+    def alive(self):
+        return self.run(f"kill -0 {self.pid} 2>/dev/null && echo yes").strip() == "yes"
+
+    def stop(self):
+        self.run(f"kill -INT {self.pid} 2>/dev/null; for i in $(seq 60); do "
+                 f"kill -0 {self.pid} 2>/dev/null || break; sleep 1; done; "
+                 f"kill -9 {self.pid} 2>/dev/null; true", timeout=90)
+        self.log_path.write_text(self.run(f"cat {self.dir}/ingest.txt"))
+        self.run("rm -f /dev/shm/frb_beam_*")
 
 
 def get_json(url):
@@ -195,24 +278,30 @@ def main(argv=None):
                     help="seconds after the first commit before measuring (source seeding)")
     ap.add_argument("--num-beams", type=int, default=128)
     ap.add_argument("--results-dir", type=Path, required=True)
+    ap.add_argument("--remote", help="user@host running charts-ingest (S-node)")
+    ap.add_argument("--control-path", default="~/.ssh/cm-snode")
+    ap.add_argument("--server-ip", default="127.0.0.1", help="charts-ingest address for Kotekan")
+    ap.add_argument("--local-ip", help="Kotekan's source address (direct link)")
+    ap.add_argument("--port", type=int, default=None, help="charts-ingest port (remote: 4000)")
     args = ap.parse_args(argv)
 
-    if list(Path("/dev/shm").glob("frb_beam_*")):
-        raise SystemExit("s-engine rings already exist in /dev/shm; stop the other ingest first")
     res = args.results_dir
     res.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="charts_sengine_paced_"))
-    port, rest = free_port(), free_port()
-    cfg = build_config(work, args.num_beams, port)
+    rest = free_port()
+    if args.remote:
+        port = args.port or 4000
+        ingest = RemoteIngest(args.remote, os.path.expanduser(args.control_path), args.ingest,
+                              port, args.num_beams, res / "ingest.txt", res.name)
+    else:
+        if list(Path("/dev/shm").glob("frb_beam_*")):
+            raise SystemExit("s-engine rings already exist in /dev/shm; stop the other ingest")
+        port = args.port or free_port()
+        ingest = LocalIngest(args.ingest, port, args.num_beams, res / "ingest.txt")
+    cfg = build_config(work, args.num_beams, port, args.server_ip, args.local_ip)
     shutil.copy2(cfg, res / "run.yaml")
-
-    ingest_log = (res / "ingest.txt").open("w")
-    ingest = subprocess.Popen([str(args.ingest), "--bind", "127.0.0.1", "--port", str(port),
-                               "--num-beams", str(args.num_beams), "--nbits", "4"],
-                              stdout=ingest_log, stderr=subprocess.STDOUT)
-    ring0 = Path("/dev/shm/frb_beam_000")
     for _ in range(150):
-        if ring0.exists():
+        if ingest.rings_exist():
             break
         time.sleep(0.2)
     env = os.environ.copy()
@@ -233,10 +322,11 @@ def main(argv=None):
             while t_measure is None or time.time() - t_measure < args.duration:
                 if t_measure is None and time.time() - t_start > 900:
                     break                 # no commit after 15 min: give up
-                if kotekan.poll() is not None or ingest.poll() is not None:
+                if kotekan.poll() is not None or not ingest.alive():
                     break
-                state = ring_state(ring0)
-                s = {"t": time.time(), "write_idx": state[0] if state else None,
+                t0 = time.time()
+                state = ingest.ring_state()
+                s = {"t": 0.5 * (t0 + time.time()), "write_idx": state[0] if state else None,
                      "base_sample_idx": state[1] if state else None,
                      "buffers": get_json(f"http://127.0.0.1:{rest}/buffers")}
                 if t_measure is None and state and state[0] > 0:
@@ -245,7 +335,7 @@ def main(argv=None):
                 samples.append(s)
                 mon.write(json.dumps(s) + "\n")
                 time.sleep(max(0.0, 1.0 - (time.time() - s["t"])))
-        exited_early = kotekan.poll() is not None or ingest.poll() is not None
+        exited_early = kotekan.poll() is not None or not ingest.alive()
     finally:
         if kotekan.poll() is None:
             kotekan.send_signal(signal.SIGINT)
@@ -254,23 +344,16 @@ def main(argv=None):
             except subprocess.TimeoutExpired:
                 kotekan.kill()
         time.sleep(1.0)
-        if ingest.poll() is None:
-            ingest.send_signal(signal.SIGINT)
-            try:
-                ingest.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                ingest.kill()
+        ingest.stop()
         nvsmi.terminate()
         klog.close()
-        ingest_log.close()
-        for p in Path("/dev/shm").glob("frb_beam_*"):
-            p.unlink(missing_ok=True)
         shutil.rmtree(work, ignore_errors=True)
     report = analyse([s for s in samples if s.get("measured")], args.duration, parse_stats((res / "ingest.txt").read_text()),
                      (res / "kotekan.txt").read_text(errors="replace"))
     report.update({"duration_s": args.duration, "num_beams": args.num_beams,
                    "exited_early": exited_early, "kotekan_rc": kotekan.returncode,
-                   "binary": str(args.kotekan_bin.resolve())})
+                   "binary": str(args.kotekan_bin.resolve()), "remote": args.remote,
+                   "server_ip": args.server_ip, "local_ip": args.local_ip, "port": port})
     (res / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({k: report.get(k) for k in ("exited_early", "committed_samples",
                                                   "rate_samples_per_s", "lag_detrended_above_min_ms",
