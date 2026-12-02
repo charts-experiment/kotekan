@@ -56,6 +56,7 @@ rawFileWrite::rawFileWrite(Config& config, const std::string& unique_name,
         std::max<uint32_t>(1, config.get_default<uint32_t>(unique_name, "write_every_n_frames", 1));
     _skip_zero_frames = config.get_default<bool>(unique_name, "skip_zero_frames", false);
     _continue_numbering = config.get_default<bool>(unique_name, "continue_numbering", false);
+    _compact_metadata = config.get_default<bool>(unique_name, "compact_metadata", false);
     // Opt-in escape from the NDArray refusal below. The refusal exists because the frame
     // descriptor is set dynamically and is not written to the file, so a reader cannot
     // recover the shape from the file alone. That is no hazard when the shape is fixed and
@@ -229,22 +230,40 @@ void rawFileWrite::main_thread() {
         std::shared_ptr<metadataObject> mc = buf->get_metadata(frame_id);
         if (mc)
             metadata_size = mc->get_serialized_size();
-        // Write metadata size to disk, if there is no metadata in the frame, then
-        // just save 0 to the first word.
-        if (write(fd, (void*)&metadata_size, sizeof(metadata_size))
-            != (int32_t)sizeof(metadata_size)) {
-            ERROR("Failed to write metadata_size to disk for file {:s}", full_path);
-            exit(-1);
-        }
-        if (mc) {
-            char metabuf[metadata_size];
-            mc->serialize(metabuf);
-            if (write(fd, metabuf, metadata_size) != (int32_t)metadata_size) {
-                ERROR("Failed to write metadata to disk for file {:s}", full_path);
+
+        if (_compact_metadata && mc && metadata_size >= 24) {
+            // Preserve (frame_counter @ 0, fpga_seq_num @ 8, time0_fpga @ size-8) in 24 bytes so
+            // existing readers (beam_io, charts_utils.core.gpu_frames) parse without changes.
+            char full_meta[metadata_size];
+            mc->serialize(full_meta);
+            constexpr uint32_t compact_size = 24;
+            char hdr[sizeof(uint32_t) + compact_size];
+            memcpy(hdr, &compact_size, sizeof(uint32_t));
+            memcpy(hdr + sizeof(uint32_t), full_meta, 16);
+            memcpy(hdr + sizeof(uint32_t) + 16, full_meta + metadata_size - 8, 8);
+            if (write(fd, hdr, sizeof(hdr)) != static_cast<ssize_t>(sizeof(hdr))) {
+                ERROR("Failed to write compact metadata to disk for file {:s}", full_path);
                 exit(-1);
             }
+            DEBUG("Wrote {:d} compact metadata bytes to {:s}.", compact_size, full_path);
+        } else {
+            // Write metadata size to disk, if there is no metadata in the frame, then
+            // just save 0 to the first word.
+            if (write(fd, (void*)&metadata_size, sizeof(metadata_size))
+                != (int32_t)sizeof(metadata_size)) {
+                ERROR("Failed to write metadata_size to disk for file {:s}", full_path);
+                exit(-1);
+            }
+            if (mc) {
+                char metabuf[metadata_size];
+                mc->serialize(metabuf);
+                if (write(fd, metabuf, metadata_size) != (int32_t)metadata_size) {
+                    ERROR("Failed to write metadata to disk for file {:s}", full_path);
+                    exit(-1);
+                }
+            }
+            DEBUG("Wrote {:d} metadata bytes to {:s}.", metadata_size, full_path);
         }
-        DEBUG("Wrote {:d} metadata bytes to {:s}.", metadata_size, full_path);
 
         // Write the contents of the buffer frame to disk.
         ssize_t bytes_writen = write(fd, frame, buf->frame_size);
