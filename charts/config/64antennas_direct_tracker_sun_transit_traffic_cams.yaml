@@ -493,7 +493,7 @@ raw_file_write_beams_0:
     kotekan_stage: rawFileWrite
     in_buf: host_formed_beams_buffer_0
     base_dir: /data/tracker/dump_sun_transit
-    file_name: formed_beams_sun_traffic_cams_freq0
+    file_name: formed_beams_sun_traffic_cams_chunk0
     file_ext: bin
     prefix_hostname: false
     skip_frames: 20
@@ -505,7 +505,7 @@ raw_file_write_beams_1:
     kotekan_stage: rawFileWrite
     in_buf: host_formed_beams_buffer_1
     base_dir: /data/tracker/dump_sun_transit
-    file_name: formed_beams_sun_traffic_cams_freq1
+    file_name: formed_beams_sun_traffic_cams_chunk1
     file_ext: bin
     prefix_hostname: false
     skip_frames: 20
