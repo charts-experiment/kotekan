@@ -529,6 +529,9 @@ void launch_reduce_beam_power(const float2* d_voltages, float* d_power, std::siz
                               std::size_t n_pol = 1, const std::uint8_t* d_rfi_mask = nullptr,
                               std::size_t chunk_size = 256);
 
+void launch_convert_complex64_to_complex32(const float2* d_in, void* d_out_fp16,
+                                           std::size_t n_elements, cudaStream_t stream = nullptr);
+
 void launch_direct_beamformer_power_only(
     const int4x2_t* d_packed, const float2* d_weights, const float2* d_step_weights,
     float* d_power, std::size_t n_time, std::size_t n_freq, std::size_t n_ant,

@@ -2408,4 +2408,26 @@ void launch_factorized_2d_dft_beamformer(
     CHECK_CUDA_ERROR_NON_OO(cudaGetLastError());
 }
 
+__global__ void convert_complex64_to_complex32_kernel(const float2* __restrict__ in,
+                                                      __half2* __restrict__ out,
+                                                      std::size_t n_elements) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n_elements) {
+        out[idx] = __float22half2_rn(in[idx]);
+    }
+}
+
+void launch_convert_complex64_to_complex32(const float2* d_in, void* d_out_fp16,
+                                           std::size_t n_elements, cudaStream_t stream) {
+    if (!d_in || !d_out_fp16 || n_elements == 0) {
+        return;
+    }
+    constexpr unsigned int BLOCK_THREADS = 256;
+    const unsigned int grid_dim =
+        static_cast<unsigned int>((n_elements + BLOCK_THREADS - 1) / BLOCK_THREADS);
+    convert_complex64_to_complex32_kernel<<<grid_dim, BLOCK_THREADS, 0, stream>>>(
+        d_in, reinterpret_cast<__half2*>(d_out_fp16), n_elements);
+    CHECK_CUDA_ERROR_NON_OO(cudaGetLastError());
+}
+
 } // namespace kotekan
