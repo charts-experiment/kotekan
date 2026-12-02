@@ -33,6 +33,12 @@
 // This is the RFSoC Handler Class for the 64 antenna CHARTS deployment.
 // Each handler receives two subbands from two RFSoCs and writes one output
 // spectrum in [time][freq][antenna] order.
+//
+// Optional F-engine workaround (disabled by default):
+//   - flip_band_chan_shift (int, default 0): set to 1 to shift FLIP_BANDS {1,2,3}
+//     (logical antennas a % 8 in {1,2,3}) up by +1 coarse channel during unpack.
+//   - flip_band_conjugate (bool, default false): conjugate the imaginary nibble of
+//     shifted FLIP_BANDS lanes. Keep both disabled once fixed in F-engine firmware.
 
 class rfsocHandlerShuffle : public dpdkRXhandler {
 public:
@@ -71,6 +77,8 @@ protected:
     uint32_t n_channels_per_packet = 168;
     uint32_t subbands_per_nic = 2;
     uint32_t first_subband = 0;
+    int flip_band_chan_shift = 0;
+    bool flip_band_conjugate = false;
     uint8_t rfsoc_id = 0;
     uint8_t complete_packet_mask = 0x0F;
     std::vector<uint8_t> packet_payload;
@@ -261,8 +269,67 @@ protected:
         }
     }
 
-    inline void copy_rfsoc_payload(uint8_t* dst, const uint8_t* src) const {
+    static inline __m256i make_flip_band_mask_32() {
+        // Logical CHARTS antenna a maps to packet byte (31 - (a % 32));
+        // FLIP_BANDS {1, 2, 3} (a % 8 in {1, 2, 3}) occupy bytes {4, 5, 6} mod 8.
+        return _mm256_setr_epi8(
+            0, 0, 0, 0, -1, -1, -1, 0, 0, 0, 0, 0, -1, -1, -1, 0,
+            0, 0, 0, 0, -1, -1, -1, 0, 0, 0, 0, 0, -1, -1, -1, 0);
+    }
+
+    static inline __m256i conjugate_int4x2_im(__m256i v) {
+        // Signed 4-bit two's complement negation on the low (imaginary) nibble; -8 clamps to +7.
+        const __m256i lut = _mm256_setr_epi8(
+            0, 15, 14, 13, 12, 11, 10, 9, 7, 7, 6, 5, 4, 3, 2, 1,
+            0, 15, 14, 13, 12, 11, 10, 9, 7, 7, 6, 5, 4, 3, 2, 1);
+        const __m256i lo_mask = _mm256_set1_epi8(0x0F);
+        const __m256i hi_mask = _mm256_set1_epi8(static_cast<char>(0xF0));
+        const __m256i lo_conj = _mm256_shuffle_epi8(lut, _mm256_and_si256(v, lo_mask));
+        return _mm256_or_si256(_mm256_and_si256(v, hi_mask), lo_conj);
+    }
+
+    inline void copy_rfsoc_payload_32x64_flip_shift(uint8_t* dst, const uint8_t* src,
+                                                    uint32_t subband_slot) const {
+        constexpr uint32_t src_stride = 32;
+        constexpr uint32_t dst_stride = 64;
+        const __m256i flip_mask = make_flip_band_mask_32();
+
+        const __m256i src0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src));
+        if (subband_slot == 0) {
+            // Channel 0 of this port has no predecessor for FLIP_BANDS: zero those lanes.
+            const __m256i out0 = _mm256_andnot_si256(flip_mask, src0);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), out0);
+        } else {
+            // Boundary channel (local_freq = 168): preserve FLIP_BANDS written by subband_slot 0.
+            const __m256i existing = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst));
+            const __m256i out0 = _mm256_blendv_epi8(src0, existing, flip_mask);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), out0);
+        }
+
+        __m256i prev_flip = flip_band_conjugate ? conjugate_int4x2_im(src0) : src0;
+        for (uint32_t freq = 1; freq < n_channels_per_packet; ++freq) {
+            const uint8_t* s_cur = src + freq * src_stride;
+            const __m256i cur = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s_cur));
+            const __m256i out = _mm256_blendv_epi8(cur, prev_flip, flip_mask);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + freq * dst_stride), out);
+            prev_flip = flip_band_conjugate ? conjugate_int4x2_im(cur) : cur;
+        }
+
+        // Carry the last channel's FLIP_BANDS lanes into the next subband_slot if in-port.
+        if (subband_slot + 1 < subbands_per_nic) {
+            uint8_t* dst_next = dst + n_channels_per_packet * dst_stride;
+            const __m256i existing = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst_next));
+            const __m256i out_next = _mm256_blendv_epi8(existing, prev_flip, flip_mask);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_next), out_next);
+        }
+    }
+
+    inline void copy_rfsoc_payload(uint8_t* dst, const uint8_t* src, uint32_t subband_slot) const {
         if (likely(num_elements_per_rfsoc == 32 && num_elements == 64)) {
+            if (unlikely(flip_band_chan_shift == 1)) {
+                copy_rfsoc_payload_32x64_flip_shift(dst, src, subband_slot);
+                return;
+            }
             if (likely((reinterpret_cast<uintptr_t>(dst) & 0x1F) == 0)) {
                 copy_rfsoc_payload_32x64<true>(dst, src);
             } else {
@@ -401,6 +468,12 @@ inline rfsocHandlerShuffle::rfsocHandlerShuffle(kotekan::Config& config,
                                                   n_channels_per_packet * subbands_per_nic);
     coarse_freq_start = config.get_default<uint32_t>(unique_name, "coarse_freq_start",
                                                      first_subband * n_channels_per_packet);
+    flip_band_chan_shift = config.get_default<int>(unique_name, "flip_band_chan_shift", 0);
+    flip_band_conjugate = config.get_default<bool>(unique_name, "flip_band_conjugate", false);
+    if (flip_band_chan_shift != 0 && flip_band_chan_shift != 1) {
+        FATAL_ERROR("rfsocHandlerShuffle: flip_band_chan_shift must be 0 or 1, got {:d}.",
+                    flip_band_chan_shift);
+    }
 
     if (num_rfsocs == 0 || num_rfsocs > 8) {
         FATAL_ERROR("rfsocHandlerShuffle: num_rfsocs must be in the range 1..8, got {:d}.",
@@ -472,9 +545,10 @@ inline rfsocHandlerShuffle::rfsocHandlerShuffle(kotekan::Config& config,
         }
     }
     INFO("rfsocHandlerShuffle: Port {:d} first_subband {:d}, coarse_freq_start {:d}, "
-         "layout {:d} freq x {:d} elements, {:d} packets/spec.",
+         "layout {:d} freq x {:d} elements, {:d} packets/spec, flip_band_chan_shift {:d}, "
+         "flip_band_conjugate {:s}.",
          port, first_subband, coarse_freq_start, num_local_freq, num_elements,
-         expected_packets_per_spec);
+         expected_packets_per_spec, flip_band_chan_shift, flip_band_conjugate ? "true" : "false");
 };
 
 
@@ -798,7 +872,7 @@ inline bool rfsocHandlerShuffle::copy_packet(struct rte_mbuf* mbuf) {
     }
 
     uint8_t* dst = &out_frame[spec_offset + layout.freq_base_offset + layout.antenna_output_offset];
-    copy_rfsoc_payload(dst, payload);
+    copy_rfsoc_payload(dst, payload, subband_slot);
 
     seen |= bit;
     if (seen == complete_packet_mask) {
