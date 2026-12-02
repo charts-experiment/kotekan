@@ -358,7 +358,7 @@ inspect_beams_1:
 raw_file_write_beams_0:
     kotekan_stage: rawFileWrite
     in_buf: host_formed_beams_buffer_0
-    file_name: formed_beams_64ant_freq0
+    file_name: formed_beams_64ant_chunk0
     base_dir: *output_dir
     file_ext: bin
     num_frames_per_file: 42
@@ -369,7 +369,7 @@ raw_file_write_beams_0:
 raw_file_write_beams_1:
     kotekan_stage: rawFileWrite
     in_buf: host_formed_beams_buffer_1
-    file_name: formed_beams_64ant_freq1
+    file_name: formed_beams_64ant_chunk1
     base_dir: *output_dir
     file_ext: bin
     num_frames_per_file: 42
