@@ -1077,21 +1077,20 @@ void cudaAntennaMaskCommand::finalize_frame() {
         }
         if (all_coh.size() >= 4) {
             const float med_coh = compute_median(all_coh);
-            if (all_coh.size() < 8) {
+            if (all_coh.size() < 32) {
+                // Explicitly configured sub-array (4..31 active elements): threshold strictly
+                // below the active median so RFI/sky coherence spikes cannot mask healthy chains.
                 if (med_coh > 0.02f) {
                     has_coherent_sky = true;
-                    coh_thresh = 0.70f * med_coh;
+                    coh_thresh = 0.40f * med_coh;
                     const float med_pb = compute_median(all_pb);
                     effective_dead_th =
-                        std::max(current_cfg.dead_power_threshold, 0.80f * med_pb);
+                        std::max(current_cfg.dead_power_threshold, 0.25f * med_pb);
                 }
-            } else if (med_coh > 0.02f && max_coh > 1.25f * med_coh) {
+            } else if (med_coh > 0.02f && max_coh > 2.0f * med_coh) {
+                // Unmasked 64-port discovery with a bimodal floating-port noise floor.
                 has_coherent_sky = true;
-                if (max_coh > 2.0f * med_coh) {
-                    coh_thresh = std::max(1.15f * med_coh, 0.50f * (med_coh + max_coh));
-                } else {
-                    coh_thresh = 1.15f * med_coh;
-                }
+                coh_thresh = std::max(1.15f * med_coh, 0.50f * (med_coh + max_coh));
 
                 std::vector<float> coh_pb;
                 coh_pb.reserve(all_pb.size());
@@ -1102,7 +1101,7 @@ void cudaAntennaMaskCommand::finalize_frame() {
                 }
                 const float ref_pb =
                     coh_pb.empty() ? compute_median(all_pb) : compute_median(coh_pb);
-                effective_dead_th = std::max(current_cfg.dead_power_threshold, 0.80f * ref_pb);
+                effective_dead_th = std::max(current_cfg.dead_power_threshold, 0.25f * ref_pb);
             }
         }
     }

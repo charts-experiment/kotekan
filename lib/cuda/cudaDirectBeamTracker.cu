@@ -126,9 +126,9 @@ __device__ __forceinline__ float2 complex_mul(float2 a, float2 b) {
     return res;
 }
 
-template <bool SWAPPED_WITH_OFFSET = false>
+template <DirectInputFormat INPUT_FMT = DirectInputFormat::INT4X2>
 __device__ __forceinline__ float2 unpack_int4_byte_fmt(std::uint32_t byte_val) {
-    if constexpr (SWAPPED_WITH_OFFSET) {
+    if constexpr (INPUT_FMT == DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET) {
 #if defined(__CUDA_ARCH__)
         int r, i;
         asm("bfe.u32 %0, %1, 4, 4;" : "=r"(r) : "r"(byte_val));
@@ -137,6 +137,18 @@ __device__ __forceinline__ float2 unpack_int4_byte_fmt(std::uint32_t byte_val) {
 #else
         const int r = static_cast<int>((byte_val >> 4) & 0x0Fu) - 8;
         const int i = static_cast<int>(byte_val & 0x0Fu) - 8;
+        return make_float2(static_cast<float>(r), static_cast<float>(i));
+#endif
+    } else if constexpr (INPUT_FMT == DirectInputFormat::INT4X2_SWAPPED) {
+        // CHARTS RFSoC wire format: signed 4-bit two's complement, high nibble = real, low = imag.
+#if defined(__CUDA_ARCH__)
+        int r, i;
+        asm("bfe.s32 %0, %1, 4, 4;" : "=r"(r) : "r"(byte_val));
+        asm("bfe.s32 %0, %1, 0, 4;" : "=r"(i) : "r"(byte_val));
+        return make_float2(__int2float_rn(r), __int2float_rn(i));
+#else
+        const int r = (static_cast<int>(byte_val) << 24) >> 28;
+        const int i = (static_cast<int>(byte_val) << 28) >> 28;
         return make_float2(static_cast<float>(r), static_cast<float>(i));
 #endif
     } else {
@@ -154,10 +166,10 @@ __device__ __forceinline__ float2 unpack_int4_byte_fmt(std::uint32_t byte_val) {
 }
 
 [[maybe_unused]] __device__ __forceinline__ float2 unpack_int4_byte(std::uint32_t byte_val) {
-    return unpack_int4_byte_fmt<false>(byte_val);
+    return unpack_int4_byte_fmt<DirectInputFormat::INT4X2>(byte_val);
 }
 
-template <int ELEM_PER_LANE, bool SWAPPED_WITH_OFFSET = false>
+template <int ELEM_PER_LANE, DirectInputFormat INPUT_FMT = DirectInputFormat::INT4X2>
 __device__ __forceinline__ void load_and_unpack_contiguous(
     const std::uint8_t* __restrict__ row_ptr,
     unsigned int lane,
@@ -165,32 +177,32 @@ __device__ __forceinline__ void load_and_unpack_contiguous(
 
     if constexpr (ELEM_PER_LANE == 1) {
         const std::uint32_t b = __ldg(&row_ptr[lane]);
-        out[0] = unpack_int4_byte_fmt<SWAPPED_WITH_OFFSET>(b);
+        out[0] = unpack_int4_byte_fmt<INPUT_FMT>(b);
     } else if constexpr (ELEM_PER_LANE == 2) {
         const std::uint16_t packed2 = __ldg(reinterpret_cast<const std::uint16_t*>(row_ptr) + lane);
-        out[0] = unpack_int4_byte_fmt<SWAPPED_WITH_OFFSET>(packed2 & 0xFFu);
-        out[1] = unpack_int4_byte_fmt<SWAPPED_WITH_OFFSET>((packed2 >> 8) & 0xFFu);
+        out[0] = unpack_int4_byte_fmt<INPUT_FMT>(packed2 & 0xFFu);
+        out[1] = unpack_int4_byte_fmt<INPUT_FMT>((packed2 >> 8) & 0xFFu);
     } else if constexpr (ELEM_PER_LANE == 4) {
         const std::uint32_t packed4 = __ldg(reinterpret_cast<const std::uint32_t*>(row_ptr) + lane);
         #pragma unroll
         for (int a = 0; a < 4; ++a) {
-            out[a] = unpack_int4_byte_fmt<SWAPPED_WITH_OFFSET>((packed4 >> (a * 8)) & 0xFFu);
+            out[a] = unpack_int4_byte_fmt<INPUT_FMT>((packed4 >> (a * 8)) & 0xFFu);
         }
     } else if constexpr (ELEM_PER_LANE == 8) {
         const uint2 packed8 = __ldg(reinterpret_cast<const uint2*>(row_ptr) + lane);
         #pragma unroll
         for (int a = 0; a < 4; ++a) {
-            out[a]     = unpack_int4_byte_fmt<SWAPPED_WITH_OFFSET>((packed8.x >> (a * 8)) & 0xFFu);
-            out[a + 4] = unpack_int4_byte_fmt<SWAPPED_WITH_OFFSET>((packed8.y >> (a * 8)) & 0xFFu);
+            out[a]     = unpack_int4_byte_fmt<INPUT_FMT>((packed8.x >> (a * 8)) & 0xFFu);
+            out[a + 4] = unpack_int4_byte_fmt<INPUT_FMT>((packed8.y >> (a * 8)) & 0xFFu);
         }
     } else if constexpr (ELEM_PER_LANE == 16) {
         const uint4 packed16 = __ldg(reinterpret_cast<const uint4*>(row_ptr) + lane);
         #pragma unroll
         for (int a = 0; a < 4; ++a) {
-            out[a]      = unpack_int4_byte_fmt<SWAPPED_WITH_OFFSET>((packed16.x >> (a * 8)) & 0xFFu);
-            out[a + 4]  = unpack_int4_byte_fmt<SWAPPED_WITH_OFFSET>((packed16.y >> (a * 8)) & 0xFFu);
-            out[a + 8]  = unpack_int4_byte_fmt<SWAPPED_WITH_OFFSET>((packed16.z >> (a * 8)) & 0xFFu);
-            out[a + 12] = unpack_int4_byte_fmt<SWAPPED_WITH_OFFSET>((packed16.w >> (a * 8)) & 0xFFu);
+            out[a]      = unpack_int4_byte_fmt<INPUT_FMT>((packed16.x >> (a * 8)) & 0xFFu);
+            out[a + 4]  = unpack_int4_byte_fmt<INPUT_FMT>((packed16.y >> (a * 8)) & 0xFFu);
+            out[a + 8]  = unpack_int4_byte_fmt<INPUT_FMT>((packed16.z >> (a * 8)) & 0xFFu);
+            out[a + 12] = unpack_int4_byte_fmt<INPUT_FMT>((packed16.w >> (a * 8)) & 0xFFu);
         }
     }
 }
@@ -711,7 +723,7 @@ template <
     int TIME_UNROLL,
     bool INTERPOLATE,
     bool COOPERATIVE_SMEM,
-    bool SWAPPED_WITH_OFFSET = false>
+    DirectInputFormat INPUT_FMT = DirectInputFormat::INT4X2>
 __global__ void __launch_bounds__(128, 4)
 direct_beamformer_blackwell_kernel(
     float2* __restrict__ voltages,
@@ -862,7 +874,7 @@ direct_beamformer_blackwell_kernel(
                 const int k_idx = flat_idx / N_ELEM;
                 const int e_idx = flat_idx % N_ELEM;
                 const std::uint32_t raw_b = __ldg(&packed_ptr[k_idx * t_stride + e_idx]);
-                smem_voltages[flat_idx] = unpack_int4_byte_fmt<SWAPPED_WITH_OFFSET>(raw_b);
+                smem_voltages[flat_idx] = unpack_int4_byte_fmt<INPUT_FMT>(raw_b);
             }
             __syncthreads();
         }
@@ -877,7 +889,7 @@ direct_beamformer_blackwell_kernel(
                         p_vec[a] = smem_voltages[k * N_ELEM + elem_base + a];
                     }
                 } else {
-                    load_and_unpack_contiguous<ELEM_PER_LANE, SWAPPED_WITH_OFFSET>(packed_ptr + k * t_stride, lane, p_vec);
+                    load_and_unpack_contiguous<ELEM_PER_LANE, INPUT_FMT>(packed_ptr + k * t_stride, lane, p_vec);
                 }
 
                 #pragma unroll
@@ -971,7 +983,7 @@ direct_beamformer_blackwell_kernel(
             float s_i[B_TILE][N_POL] = {0.0f};
 
             float2 p_vec[ELEM_PER_LANE];
-            load_and_unpack_contiguous<ELEM_PER_LANE, SWAPPED_WITH_OFFSET>(packed_ptr, lane, p_vec);
+            load_and_unpack_contiguous<ELEM_PER_LANE, INPUT_FMT>(packed_ptr, lane, p_vec);
 
             #pragma unroll
             for (unsigned int a = 0; a < ELEM_PER_LANE; ++a) {
@@ -1035,7 +1047,7 @@ template <
     int POL_LAYOUT,
     int B_TILE,
     bool INTERPOLATE,
-    bool SWAPPED_WITH_OFFSET = false>
+    DirectInputFormat INPUT_FMT = DirectInputFormat::INT4X2>
 __global__ void __launch_bounds__(128, 4)
 direct_beamformer_power_only_kernel(
     float* __restrict__ power,
@@ -1160,7 +1172,7 @@ direct_beamformer_power_only_kernel(
         #pragma unroll
         for (int k = 0; k < TIME_UNROLL; ++k) {
             float2 p_vec[ELEM_PER_LANE];
-            load_and_unpack_contiguous<ELEM_PER_LANE, SWAPPED_WITH_OFFSET>(
+            load_and_unpack_contiguous<ELEM_PER_LANE, INPUT_FMT>(
                 packed_ptr + k * t_stride, lane, p_vec);
 
             #pragma unroll
@@ -1246,7 +1258,7 @@ direct_beamformer_power_only_kernel(
         float s_i[B_TILE][N_POL] = {0.0f};
 
         float2 p_vec[ELEM_PER_LANE];
-        load_and_unpack_contiguous<ELEM_PER_LANE, SWAPPED_WITH_OFFSET>(packed_ptr, lane, p_vec);
+        load_and_unpack_contiguous<ELEM_PER_LANE, INPUT_FMT>(packed_ptr, lane, p_vec);
 
         #pragma unroll
         for (unsigned int a = 0; a < ELEM_PER_LANE; ++a) {
@@ -1334,7 +1346,7 @@ direct_beamformer_power_only_kernel(
 // -----------------------------------------------------------------------------
 namespace {
 
-template <bool SWAPPED_WITH_OFFSET>
+template <DirectInputFormat INPUT_FMT>
 __global__ void __launch_bounds__(256, 2)
 direct_beamformer_wmma_kernel(
     float2* __restrict__ voltages,
@@ -1412,7 +1424,7 @@ direct_beamformer_wmma_kernel(
             const int a = flat & 63;
             const std::size_t tg = t0 + static_cast<std::size_t>(lt);
             if (tg < n_time) {
-                const float2 pv = unpack_int4_byte_fmt<SWAPPED_WITH_OFFSET>(
+                const float2 pv = unpack_int4_byte_fmt<INPUT_FMT>(
                     __ldg(&packed[tg * t_stride + f * N_ELEM + a]));
                 smem_io.in.er[lt][a] = __float2half(pv.x);
                 smem_io.in.ei[lt][a] = __float2half(pv.y);
@@ -1546,7 +1558,7 @@ __device__ __forceinline__ void fft_1d_radix2_in_reg(float2 x[N_FFT]) {
     }
 }
 
-template <int N_FFT, bool SWAPPED_WITH_OFFSET, bool WRITE_VOLTAGES, bool WRITE_POWER>
+template <int N_FFT, DirectInputFormat INPUT_FMT, bool WRITE_VOLTAGES, bool WRITE_POWER>
 __global__ void __launch_bounds__(128, 4)
 factorized_2d_fft_beamformer_kernel(
     const std::uint8_t* __restrict__ packed,
@@ -1624,7 +1636,7 @@ factorized_2d_fft_beamformer_kernel(
         #pragma unroll
         for (int m = 0; m < 2; ++m) {
             const int r = lane + m * 32;
-            const float2 pv = unpack_int4_byte_fmt<SWAPPED_WITH_OFFSET>(__ldg(&p_base[r]));
+            const float2 pv = unpack_int4_byte_fmt<INPUT_FMT>(__ldg(&p_base[r]));
             const float2 w = w_ant[m];
             const float2 vw = make_float2(fmaf(w.x, pv.x, -w.y * pv.y),
                                           fmaf(w.x, pv.y, w.y * pv.x));
@@ -1705,7 +1717,7 @@ factorized_2d_fft_beamformer_kernel(
     }
 }
 
-template <bool SWAPPED_WITH_OFFSET>
+template <DirectInputFormat INPUT_FMT>
 __global__ void factorized_2d_dft_beamformer_kernel(
     const std::uint8_t* __restrict__ packed,
     const float2* __restrict__ d_bx_weights,
@@ -1727,7 +1739,7 @@ __global__ void factorized_2d_dft_beamformer_kernel(
     const std::uint8_t* p_base = packed + (t * n_freq + f) * 64;
     if (b < 64) {
         const std::size_t phys = descending_order ? (63 - b) : b;
-        s_v[phys >> 3][phys & 7] = unpack_int4_byte_fmt<SWAPPED_WITH_OFFSET>(__ldg(&p_base[b]));
+        s_v[phys >> 3][phys & 7] = unpack_int4_byte_fmt<INPUT_FMT>(__ldg(&p_base[b]));
     }
     __syncthreads();
 
@@ -1831,11 +1843,17 @@ void launch_direct_beamformer(
                              static_cast<unsigned int>(n_freq),
                              static_cast<unsigned int>((active_beams + 63) / 64));
         if (input_format == DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET) {
-            direct_beamformer_wmma_kernel<true><<<grid_wmma, 256, 0, stream>>>(
-                d_voltages, d_weights, packed_bytes, n_time, n_freq, active_beams, stride_beams);
+            direct_beamformer_wmma_kernel<DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET>
+                <<<grid_wmma, 256, 0, stream>>>(
+                    d_voltages, d_weights, packed_bytes, n_time, n_freq, active_beams, stride_beams);
+        } else if (input_format == DirectInputFormat::INT4X2_SWAPPED) {
+            direct_beamformer_wmma_kernel<DirectInputFormat::INT4X2_SWAPPED>
+                <<<grid_wmma, 256, 0, stream>>>(
+                    d_voltages, d_weights, packed_bytes, n_time, n_freq, active_beams, stride_beams);
         } else {
-            direct_beamformer_wmma_kernel<false><<<grid_wmma, 256, 0, stream>>>(
-                d_voltages, d_weights, packed_bytes, n_time, n_freq, active_beams, stride_beams);
+            direct_beamformer_wmma_kernel<DirectInputFormat::INT4X2>
+                <<<grid_wmma, 256, 0, stream>>>(
+                    d_voltages, d_weights, packed_bytes, n_time, n_freq, active_beams, stride_beams);
         }
         CHECK_CUDA_ERROR_NON_OO(cudaGetLastError());
         return;
@@ -1877,7 +1895,7 @@ void launch_direct_beamformer(
         constexpr int B_T = decltype(b_tile_tag)::value;
         constexpr bool I_P = decltype(interp_tag)::value;
         constexpr bool C_S = decltype(smem_tag)::value;
-        constexpr bool F_O = decltype(fmt_tag)::value;
+        constexpr DirectInputFormat F_O = decltype(fmt_tag)::value;
         constexpr int T_U = (B_T == 4) ? 4 : 8;
 
         const int t_unroll_sel = (time_unroll >= 8 && B_T <= 2) ? 8 : 4;
@@ -1896,9 +1914,14 @@ void launch_direct_beamformer(
 
     auto dispatch_fmt = [&](auto elem_tag, auto pol_tag, auto layout_tag, auto b_tile_tag, auto interp_tag, auto smem_tag) {
         if (input_format == DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET) {
-            launch_configured(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag, smem_tag, std::true_type{});
+            launch_configured(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag, smem_tag,
+                              std::integral_constant<DirectInputFormat, DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET>{});
+        } else if (input_format == DirectInputFormat::INT4X2_SWAPPED) {
+            launch_configured(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag, smem_tag,
+                              std::integral_constant<DirectInputFormat, DirectInputFormat::INT4X2_SWAPPED>{});
         } else {
-            launch_configured(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag, smem_tag, std::false_type{});
+            launch_configured(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag, smem_tag,
+                              std::integral_constant<DirectInputFormat, DirectInputFormat::INT4X2>{});
         }
     };
 
@@ -2250,7 +2273,7 @@ void launch_direct_beamformer_power_only(
         constexpr int L_O = decltype(layout_tag)::value;
         constexpr int B_T = decltype(b_tile_tag)::value;
         constexpr bool I_P = decltype(interp_tag)::value;
-        constexpr bool F_O = decltype(fmt_tag)::value;
+        constexpr DirectInputFormat F_O = decltype(fmt_tag)::value;
         direct_beamformer_power_only_kernel<N_E, N_P, L_O, B_T, I_P, F_O>
             <<<grid_dim, block_dim, 0, stream>>>(
                 d_power, d_weights, d_step_weights,
@@ -2260,9 +2283,14 @@ void launch_direct_beamformer_power_only(
 
     auto dispatch_fmt = [&](auto elem_tag, auto pol_tag, auto layout_tag, auto b_tile_tag, auto interp_tag) {
         if (input_format == DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET) {
-            launch_configured(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag, std::true_type{});
+            launch_configured(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag,
+                              std::integral_constant<DirectInputFormat, DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET>{});
+        } else if (input_format == DirectInputFormat::INT4X2_SWAPPED) {
+            launch_configured(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag,
+                              std::integral_constant<DirectInputFormat, DirectInputFormat::INT4X2_SWAPPED>{});
         } else {
-            launch_configured(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag, std::false_type{});
+            launch_configured(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag,
+                              std::integral_constant<DirectInputFormat, DirectInputFormat::INT4X2>{});
         }
     };
 
@@ -2344,7 +2372,7 @@ void launch_factorized_2d_fft_beamformer(
 
     auto dispatch = [&](auto fft_tag, auto fmt_tag, auto v_tag, auto p_tag) {
         constexpr int NF = decltype(fft_tag)::value;
-        constexpr bool SO = decltype(fmt_tag)::value;
+        constexpr DirectInputFormat SO = decltype(fmt_tag)::value;
         constexpr bool WV = decltype(v_tag)::value;
         constexpr bool WP = decltype(p_tag)::value;
         factorized_2d_fft_beamformer_kernel<NF, SO, WV, WP><<<grid_dim, block_dim, 0, stream>>>(
@@ -2360,9 +2388,11 @@ void launch_factorized_2d_fft_beamformer(
 
     auto dispatch_fmt = [&](auto fft_tag) {
         if (input_format == DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET) {
-            dispatch_vp(fft_tag, std::true_type{});
+            dispatch_vp(fft_tag, std::integral_constant<DirectInputFormat, DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET>{});
+        } else if (input_format == DirectInputFormat::INT4X2_SWAPPED) {
+            dispatch_vp(fft_tag, std::integral_constant<DirectInputFormat, DirectInputFormat::INT4X2_SWAPPED>{});
         } else {
-            dispatch_vp(fft_tag, std::false_type{});
+            dispatch_vp(fft_tag, std::integral_constant<DirectInputFormat, DirectInputFormat::INT4X2>{});
         }
     };
 
@@ -2397,13 +2427,20 @@ void launch_factorized_2d_dft_beamformer(
     const auto* packed_bytes = reinterpret_cast<const std::uint8_t*>(d_packed);
 
     if (input_format == DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET) {
-        factorized_2d_dft_beamformer_kernel<true><<<grid_dim, block_threads, 0, stream>>>(
-            packed_bytes, d_bx_weights, d_by_weights, d_voltages, n_time, n_freq,
-            nx_beams, ny_beams, stride_beams, descending_order);
+        factorized_2d_dft_beamformer_kernel<DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET>
+            <<<grid_dim, block_threads, 0, stream>>>(
+                packed_bytes, d_bx_weights, d_by_weights, d_voltages, n_time, n_freq,
+                nx_beams, ny_beams, stride_beams, descending_order);
+    } else if (input_format == DirectInputFormat::INT4X2_SWAPPED) {
+        factorized_2d_dft_beamformer_kernel<DirectInputFormat::INT4X2_SWAPPED>
+            <<<grid_dim, block_threads, 0, stream>>>(
+                packed_bytes, d_bx_weights, d_by_weights, d_voltages, n_time, n_freq,
+                nx_beams, ny_beams, stride_beams, descending_order);
     } else {
-        factorized_2d_dft_beamformer_kernel<false><<<grid_dim, block_threads, 0, stream>>>(
-            packed_bytes, d_bx_weights, d_by_weights, d_voltages, n_time, n_freq,
-            nx_beams, ny_beams, stride_beams, descending_order);
+        factorized_2d_dft_beamformer_kernel<DirectInputFormat::INT4X2>
+            <<<grid_dim, block_threads, 0, stream>>>(
+                packed_bytes, d_bx_weights, d_by_weights, d_voltages, n_time, n_freq,
+                nx_beams, ny_beams, stride_beams, descending_order);
     }
     CHECK_CUDA_ERROR_NON_OO(cudaGetLastError());
 }

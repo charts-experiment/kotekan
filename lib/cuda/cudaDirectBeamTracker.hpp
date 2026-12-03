@@ -26,7 +26,8 @@ enum class DirectPolLayout : int {
 
 enum class DirectInputFormat : uint8_t {
     INT4X2 = 0,                    // Two's complement: low nibble = real, high nibble = imag
-    INT4X2_SWAPPED_WITHOFFSET = 1  // Swapped with offset (+8): high nibble = real + 8, low nibble = imag + 8
+    INT4X2_SWAPPED_WITHOFFSET = 1, // Swapped with offset (+8): high nibble = real + 8, low nibble = imag + 8
+    INT4X2_SWAPPED = 2             // CHARTS RFSoC two's complement: high nibble = real, low nibble = imag
 };
 
 enum class DirectBeamformerMode : int {

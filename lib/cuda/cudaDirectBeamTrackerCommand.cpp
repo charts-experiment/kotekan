@@ -235,7 +235,9 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
         static_cast<int>(std::lround(
             (_freq_start_hz - charts::constants::subband0_freq_start_hz) / _freq_step_hz)));
     _gains_antennas = config.get_default<std::vector<int>>(unique_name, "gains_antennas", {});
-    _conjugate_gains = config.get_default<bool>(unique_name, "conjugate_gains", true);
+    _conjugate_gains = config.get_default<bool>(unique_name, "conjugate_gains", false);
+    _int4x2_real_high_nibble =
+        config.get_default<bool>(unique_name, "int4x2_real_high_nibble", true);
     const bool apply_calibration_gains =
         config.get_default<bool>(unique_name, "apply_calibration_gains", true);
     const auto uncalibrated_beams =
@@ -1243,8 +1245,8 @@ void cudaDirectBeamTrackerCommand::upload_calibration_gains(const DirectBeamTrac
                                                             cudaStream_t stream,
                                                             std::uint64_t gains_gen) {
     // The weight kernels multiply each weight by calibration_gains[freq][elem] and form
-    // y = sum_e w_e v_e, so they need the corrector 1 / g_v of each element (v_obs = g_v v,
-    // g_v = conj(g_file): load_gains_npy conjugates the charts-utils file); non-finite or
+    // y = sum_e w_e v_e, so they need the corrector 1 / g_v of each element (v_obs = g_v v).
+    // Default conjugate_gains = false expects format-2 voltage-domain gains; non-finite or
     // zero gains drop the element (corrector 0).
     const auto gains = charts_mvdr::load_gains_npy(_gains_file, _gains_first_channel,
                                                    _num_local_freq, _num_antennas,
@@ -1838,7 +1840,8 @@ cudaEvent_t cudaDirectBeamTrackerCommand::execute(cudaPipelineState& /*pipestate
     bool has_subframe_motion = false;
     update_weights_if_needed(current_config, stream, frame_timestamp_utc, &has_subframe_motion);
 
-    DirectInputFormat input_format = DirectInputFormat::INT4X2;
+    DirectInputFormat input_format =
+        _int4x2_real_high_nibble ? DirectInputFormat::INT4X2_SWAPPED : DirectInputFormat::INT4X2;
     if (charts_meta && charts_meta->type == kotekan::int4x2_swapped_withoffset) {
         input_format = DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET;
     } else if (auto ch_meta = std::dynamic_pointer_cast<chordMetadata>(meta)) {

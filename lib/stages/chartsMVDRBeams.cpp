@@ -55,7 +55,7 @@ chartsMVDRBeams::chartsMVDRBeams(Config& config, const std::string& unique_name,
     if (!gains_file.empty()) {
         const int first = config.get_default<int>(unique_name, "gains_first_channel", 0);
         const bool conjugate_gains =
-            config.get_default<bool>(unique_name, "conjugate_gains", true);
+            config.get_default<bool>(unique_name, "conjugate_gains", false);
         const std::string order =
             config.get_default<std::string>(unique_name, "antenna_order", "descending");
         // The file is indexed by logical antenna; the engine works in correlator element order.
