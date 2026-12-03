@@ -13,11 +13,10 @@
  *    for elements (ry * block_size + py, rx * block_size + px). The kernel stores
  *    S_ij = sum conj(v_i) v_j; this code uses R_ij = conj(S_ij) = sum v_i conj(v_j).
  *  - Steering vector d_n = exp(-j 2 pi f (l x_n + m y_n) / c).
- *  - Gains files follow charts-utils (cal_pipeline_gpu): x_obs = g x for the visibilities
- *    V_ab = x_a conj(x_b) that charts-utils reads from these frames. charts-utils takes the
- *    stored S as V, so x = conj(v) and the voltage-domain gain is conj(g); load_gains_npy
- *    returns conj(g), and everything below uses v_obs = g_v v with g_v = conj(g_file):
- *    covariances are corrected as G_v^-1 R G_v^-H. Elements with a non-finite or zero gain
+ *  - Gains files follow charts-utils format >= 2 (cal_pipeline_gpu): voltage-domain gains
+ *    v_obs = g_v v stored directly (conjugate_gains = false, the default). Legacy format-1
+ *    files stored conj(g_v) from conjugated GPU visibilities and require conjugate_gains = true.
+ *    Covariances are corrected as G_v^-1 R G_v^-H. Elements with a non-finite or zero gain
  *    in a channel are left out of that channel (zero weight).
  *  - MVDR: w = (F + delta I)^-1 d / (d^H (F + delta I)^-1 d), DFT: w = d / N.
  *  - WNG = N ||w||^2 (0 dB for DFT, higher is worse), N = usable elements in the channel.
@@ -59,13 +58,13 @@ std::vector<int64_t> window_indices(int64_t t, int64_t last_index, int half_wind
 /// (n_freq_file, subset_size) with antenna_subset, dtype complex64 or complex128,
 /// little-endian, C order (charts-utils cal_pipeline_gpu --save-avg-gains). Returns channels
 /// [first_channel, first_channel + num_freq) row-major for all num_elements antennas.
-/// When conjugate_gains is true (default), converts charts-utils x = conj(v) gains to
-/// voltage-domain gains g_v = conj(g_file) (see Conventions); set false for format-2
-/// voltage-domain gains (v_obs = g v) stored directly.
+/// When conjugate_gains is false (default), reads format-2 voltage-domain gains
+/// (v_obs = g v) directly; set true only for legacy format-1 charts-utils files that
+/// stored conj(g_v).
 std::vector<cplx> load_gains_npy(const std::string& path, int first_channel, int num_freq,
                                  int num_elements,
                                  const std::vector<int>& antenna_subset = {},
-                                 bool conjugate_gains = true);
+                                 bool conjugate_gains = false);
 
 /// Logical antenna of each correlator element: e (ascending) or n - 1 - e (descending, the
 /// order of CHARTS baseband frames and the cudaDirectBeamTracker default).

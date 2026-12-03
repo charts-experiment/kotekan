@@ -53,10 +53,10 @@
  * @conf positions_y_m       Array of double. Element y positions.
  * @conf beams               Array of [l, m]. Look directions (direction cosines).
  * @conf gains_file          String. Optional complex gains .npy (n_freq_file, num_elements),
- *                                   charts-utils convention (conjugated on load).
+ *                                   format-2 voltage-domain gains (v_obs = g v) by default.
  * @conf gains_first_channel Int.    Row of the gains file for channel 0 (default 0).
- * @conf conjugate_gains     Bool.   Conjugate gains on load (default true for charts-utils
- *                                   x = conj(v) convention; false for voltage-domain g).
+ * @conf conjugate_gains     Bool.   Conjugate gains on load (default false for format-2
+ *                                   voltage-domain g; set true for legacy format-1 conj(g)).
  * @conf antenna_order       String. Logical antenna of correlator element e for the gains
  *                                   file: descending (n - 1 - e, default, as the baseband
  *                                   frames and cudaDirectBeamTracker) or ascending (e).

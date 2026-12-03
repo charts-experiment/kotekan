@@ -209,8 +209,8 @@ std::vector<cplx> load_gains_npy(const std::string& path, int first_channel, int
                 in.read(reinterpret_cast<char*>(re_im), 16);
                 val = cplx(re_im[0], re_im[1]);
             }
-            // File: charts-utils convention (x = conj(v)) when conjugate_gains is true,
-            // or voltage domain (v_obs = g v) directly when false.
+            // Default (conjugate_gains = false): format-2 voltage-domain gains (v_obs = g v).
+            // Set conjugate_gains = true only for legacy format-1 files storing conj(g_v).
             const int ant = col_map[c];
             out[static_cast<std::size_t>(f) * num_elements + ant] =
                 conjugate_gains ? std::conj(val) : val;

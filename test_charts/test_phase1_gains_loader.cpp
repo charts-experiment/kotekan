@@ -368,6 +368,8 @@ int main() {
         };
         write_test_npy(tmp_conj, 1, 4, raw_vals);
 
+        const auto conj_default =
+            charts_mvdr::load_gains_npy(tmp_conj, 0, 1, 64, active_antennas);
         const auto conj_true =
             charts_mvdr::load_gains_npy(tmp_conj, 0, 1, 64, active_antennas, true);
         const auto conj_false =
@@ -375,11 +377,12 @@ int main() {
 
         for (std::size_t idx = 0; idx < active_antennas.size(); ++idx) {
             const int ant = active_antennas[idx];
+            assert(std::abs(conj_default[ant] - raw_vals[idx]) < 1e-12);
             assert(std::abs(conj_true[ant] - std::conj(raw_vals[idx])) < 1e-12);
             assert(std::abs(conj_false[ant] - raw_vals[idx]) < 1e-12);
         }
         std::filesystem::remove(tmp_conj);
-        std::cout << "   conjugate_gains=true conjugates, conjugate_gains=false preserves [PASS]\n";
+        std::cout << "   default=false preserves, conjugate_gains=true conjugates, false preserves [PASS]\n";
     }
 
     // -------------------------------------------------------------------------

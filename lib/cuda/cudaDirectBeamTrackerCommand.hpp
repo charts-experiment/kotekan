@@ -173,14 +173,16 @@ private:
     float* _d_norm_taper = nullptr;
     float2* _d_calibration_gains = nullptr;
 
-    // Complex antenna gains (charts-utils .npy, x_obs = g x; conjugated on load when enabled); empty: none
+    // Complex antenna gains (charts-utils format-2 voltage-domain v_obs = g v by default;
+    // set conjugate_gains = true for legacy format-1 conj(g_v) files); empty: none
     std::string _gains_file;
     std::string _sefd_weights_file;
     int32_t _gains_first_channel = 0;
     int32_t _loaded_gains_first_channel = -1;
     std::vector<int> _gains_antennas;
     std::vector<float2> _h_calibration_gains;
-    bool _conjugate_gains = true;
+    bool _conjugate_gains = false;
+    bool _int4x2_real_high_nibble = true;
 
     // Power reduction buffers
     float* _d_beam_power = nullptr;
