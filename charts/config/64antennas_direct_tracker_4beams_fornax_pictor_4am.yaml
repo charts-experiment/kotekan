@@ -419,7 +419,7 @@ raw_file_write_beams_0:
     kotekan_stage: rawFileWrite
     in_buf: host_formed_beams_buffer_0
     base_dir: /data/tracker/dump_4am
-    file_name: formed_beams_4beams_freq0
+    file_name: formed_beams_4beams_chunk0
     file_ext: bin
     prefix_hostname: false
     skip_frames: 20
@@ -431,7 +431,7 @@ raw_file_write_beams_1:
     kotekan_stage: rawFileWrite
     in_buf: host_formed_beams_buffer_1
     base_dir: /data/tracker/dump_4am
-    file_name: formed_beams_4beams_freq1
+    file_name: formed_beams_4beams_chunk1
     file_ext: bin
     prefix_hostname: false
     skip_frames: 20

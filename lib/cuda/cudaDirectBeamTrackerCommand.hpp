@@ -191,6 +191,10 @@ private:
     std::vector<float> _last_beam_power;
     bool _last_frame_copied_power = false;
 
+    // Optional complex32 (2x float16) voltage output mode (50% DMA/disk size)
+    bool _output_fp16 = false;
+    float2* _d_voltages_fp32 = nullptr;
+
     // Sky grid support
     bool _grid_mode_enabled = false;
     bool _compute_power_inline_only = false;

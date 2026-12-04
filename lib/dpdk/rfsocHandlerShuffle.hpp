@@ -108,6 +108,9 @@ protected:
     uint32_t last_timestamp_micro = 0;
     uint64_t last_spectra_id = 0;
     uint64_t time0_fpga = 0;
+    bool has_time_anchor = false;
+    uint64_t anchor_spec = 0;
+    uint64_t anchor_total_specs = 0;
     uint32_t header_offset = 0;
 
     // Lost packet metric
@@ -619,6 +622,19 @@ inline int rfsocHandlerShuffle::handle_packet(struct rte_mbuf* mbuf) {
         return 0;
     }
 
+    // Lock the FPGA-sequence-to-GPS-second anchor once on the first valid packet so every
+    // frame's time0_fpga is computed deterministically for frame_start_spec even if packet 0
+    // or entire frames are dropped.
+    if (unlikely(!has_time_anchor)
+        && spectra_count < kotekan::charts::constants::fpga_spectra_per_second) {
+        anchor_spec = cur_spec;
+        anchor_total_specs =
+            static_cast<uint64_t>(timestamp_sec)
+                * kotekan::charts::constants::fpga_spectra_per_second
+            + static_cast<uint64_t>(spectra_count);
+        has_time_anchor = true;
+    }
+
     // If we haven't got the first packet yet, we need to align to the first packet that is a
     // multiple of the alignment parameter.
     if (unlikely(!got_first_packet)) {
@@ -784,13 +800,18 @@ inline bool rfsocHandlerShuffle::advance_frame(uint64_t new_spec, bool first_tim
         return false;
     }
 
+    const uint64_t frame_time0_fpga =
+        has_time_anchor ? kotekan::charts::constants::fpga_spec_to_time0_us(
+                              frame_start_spec, anchor_spec, anchor_total_specs)
+                        : time0_fpga;
+
     charts_meta->set_first_packet_recv_time(
         now); // the time when the first packet of the frame is received
     charts_meta->set_fpga_seq_num(frame_start_spec); // the frame start spec
     charts_meta->set_time_downsampling_fpga(1);
     charts_meta->set_coarse_freq(frame_coarse_freq);
     charts_meta->set_lost_timesamples(0);
-    charts_meta->set_time0_fpga(time0_fpga); // Time0 when the FPGA sent the first packet
+    charts_meta->set_time0_fpga(frame_time0_fpga); // GPS-anchored UTC us of frame_start_spec
     charts_meta->dims = 3;
     charts_meta->type = kotekan::int4x2;
     std::strncpy(charts_meta->dim_name[0], "T", sizeof charts_meta->dim_name[0]); // Time dimension
@@ -809,6 +830,7 @@ inline bool rfsocHandlerShuffle::advance_frame(uint64_t new_spec, bool first_tim
             mask_meta->set_fpga_seq_num(frame_start_spec);
             mask_meta->set_time_downsampling_fpga(1);
             mask_meta->set_first_packet_recv_time(now);
+            mask_meta->set_time0_fpga(frame_time0_fpga);
         }
     }
 

@@ -523,7 +523,7 @@ raw_file_write_power_0:
     kotekan_stage: rawFileWrite
     in_buf: integrated_beam_power_buffer_0
     base_dir: /home/fpalma/zenith_beam_data/current
-    file_name: beam_power_freq0
+    file_name: beam_power_chunk0
     file_ext: bin
     prefix_hostname: false
     skip_frames: 1
@@ -533,7 +533,7 @@ raw_file_write_power_1:
     kotekan_stage: rawFileWrite
     in_buf: integrated_beam_power_buffer_1
     base_dir: /home/fpalma/zenith_beam_data/current
-    file_name: beam_power_freq1
+    file_name: beam_power_chunk1
     file_ext: bin
     prefix_hostname: false
     skip_frames: 1

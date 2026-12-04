@@ -445,7 +445,7 @@ raw_file_write_power_0:
     kotekan_stage: rawFileWrite
     in_buf: host_beam_power_buffer_0
     base_dir: /data/tracker/solar_transit_stationary
-    file_name: beam_power_freq0
+    file_name: beam_power_chunk0
     file_ext: bin
     prefix_hostname: false
     skip_frames: 20
@@ -456,7 +456,7 @@ raw_file_write_power_1:
     kotekan_stage: rawFileWrite
     in_buf: host_beam_power_buffer_1
     base_dir: /data/tracker/solar_transit_stationary
-    file_name: beam_power_freq1
+    file_name: beam_power_chunk1
     file_ext: bin
     prefix_hostname: false
     skip_frames: 20
@@ -470,7 +470,7 @@ raw_file_write_voltages_0:
     kotekan_stage: rawFileWrite
     in_buf: host_formed_beams_buffer_0
     base_dir: /data/tracker/solar_transit_stationary
-    file_name: formed_voltages_freq0
+    file_name: formed_voltages_chunk0
     file_ext: bin
     prefix_hostname: false
     skip_frames: 20
@@ -482,7 +482,7 @@ raw_file_write_voltages_1:
     kotekan_stage: rawFileWrite
     in_buf: host_formed_beams_buffer_1
     base_dir: /data/tracker/solar_transit_stationary
-    file_name: formed_voltages_freq1
+    file_name: formed_voltages_chunk1
     file_ext: bin
     prefix_hostname: false
     skip_frames: 20

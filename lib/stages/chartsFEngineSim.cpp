@@ -196,14 +196,17 @@ void chartsFEngineSim::main_thread() {
             coarse_freq[f] = coarse_start + f;
         }
 
+        const uint64_t frame_seq = static_cast<uint64_t>(frame_idx) * _samples_per_data_set;
+        const uint64_t frame_time0_fpga = _time0_fpga + (frame_seq * 10ULL + 1ULL) / 3ULL;
+
         struct timeval tv;
-        tv.tv_sec = static_cast<time_t>(_time0_fpga / 1000000ULL);
-        tv.tv_usec = static_cast<suseconds_t>(_time0_fpga % 1000000ULL);
+        tv.tv_sec = static_cast<time_t>(frame_time0_fpga / 1000000ULL);
+        tv.tv_usec = static_cast<suseconds_t>(frame_time0_fpga % 1000000ULL);
 
         if (charts_meta) {
-            charts_meta->set_fpga_seq_num(static_cast<uint64_t>(frame_idx) * _samples_per_data_set);
+            charts_meta->set_fpga_seq_num(frame_seq);
             charts_meta->set_time_downsampling_fpga(1);
-            charts_meta->set_time0_fpga(_time0_fpga);
+            charts_meta->set_time0_fpga(frame_time0_fpga);
             charts_meta->set_lost_timesamples(0);
             charts_meta->set_first_packet_recv_time(tv);
             charts_meta->set_name("E");
@@ -216,7 +219,7 @@ void chartsFEngineSim::main_thread() {
             charts_meta->type = kotekan::int4x2_swapped_withoffset;
             charts_meta->set_coarse_freq(coarse_freq);
         } else if (meta) {
-            meta->set_fpga_seq_num(static_cast<uint64_t>(frame_idx) * _samples_per_data_set);
+            meta->set_fpga_seq_num(frame_seq);
             meta->set_time_downsampling_fpga(1);
             meta->set_lost_timesamples(0);
             meta->set_first_packet_recv_time(tv);
