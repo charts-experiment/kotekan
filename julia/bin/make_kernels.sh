@@ -6,4 +6,5 @@
 set -euxo pipefail
 
 ./julia/bin/bb.sh
+./julia/bin/frb.sh
 ./julia/bin/upchan.sh

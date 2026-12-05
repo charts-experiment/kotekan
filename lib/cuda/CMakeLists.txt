@@ -91,9 +91,9 @@ add_library(
     cudaBeamUpchannelize.cu
     cudaBeamUpchannelizeCommand.cpp
     # CHARTS-generated kernels:
-    cudaBasebandBeamformer_charts.cpp
-    cudaFRBBeamformer_charts_U32.cpp
-    cudaUpchannelizer_charts_U32_K4.cpp
+    generated/cudaBasebandBeamformer_charts.cpp
+    generated/cudaFRBBeamformer_charts_U32.cpp
+    generated/cudaUpchannelizer_charts_U32_K4.cpp
 )
 
 # Per-architecture gencode flags are derived from CMAKE_CUDA_ARCHITECTURES (set above); keep
