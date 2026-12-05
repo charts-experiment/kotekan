@@ -251,7 +251,7 @@ def test_default_chord_template_leaves_detector_disabled():
 def test_pathfinder_detection_and_recording_start_off(apply_mask):
     jinja2 = pytest.importorskip("jinja2")
     yaml = pytest.importorskip("yaml")
-    env = jinja2.Environment(loader=jinja2.FileSystemLoader(ROOT / "config/chord"))
+    env = jinja2.Environment(loader=jinja2.FileSystemLoader(ROOT / "config/charts"))
     config = yaml.safe_load(
         env.get_template("pathfinder.j2").render(
             dtv_enabled=not apply_mask, dtv_apply_mask=apply_mask
