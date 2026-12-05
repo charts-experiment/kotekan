@@ -97,7 +97,7 @@ if(NOT ${IWYU})
         PRIVATE # Kernels
                 generated/cudaBasebandBeamformer_charts.cpp
                 generated/cudaFRBBeamformer_charts_U32.cpp
-                generated/cudaUpchannelizer_charts_U32_K4.cpp
+                generated/cudaUpchannelizer_charts_U32_K4.cpp)
 endif()
 
 # C++17
