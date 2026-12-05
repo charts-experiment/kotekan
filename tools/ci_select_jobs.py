@@ -136,8 +136,8 @@ SELF_TEST_CASES = [
     (["lib/core/Stage.cpp"], True, True, False),  # GPU_ROOTS
     (["lib/cuda/cudaCommand.cpp"], False, True, False),
     (["lib/cuda/upchannelizeReference.cpp"], True, True, False),
-    (["lib/cuda/generated/Upchannelizer_chord_U16_K4.ptx"], False, True, True),
-    (["config/ci-tests/gpu_batch/verify_cuda_upchan.j2"], False, True, False),
+    (["lib/cuda/generated/Upchannelizer_charts_U32_K4.ptx"], False, True, True),
+    (["config/ci-tests/gpu_batch/verify_cuda_n2k.yaml"], False, True, False),
     (["config/ci-tests/cpu_batch/new.yaml"], True, False, False),
     (["tests/test_dtv_rfi_mask.py"], True, True, False),
     (["lib/stages/DtvRfiMask.cpp"], True, True, False),

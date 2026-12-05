@@ -21,8 +21,8 @@ prod_config = {
     "num_dishes": 64,
     "num_subintegrations_per_bin": 2,
     # One bad feed mask frame covers exactly one correlation frame, as required
-    # (N2Accumulate: "each bad feed mask frame must cover exactly one correlation
-    # frame") and as pathfinder.j2 configures it in production.
+    # by N2Accumulate ("each bad feed mask frame must cover exactly one correlation
+    # frame").
     "bf_mask_lifetime_in_samples": 16384,
     "variance_mode": "EvenOddPosDef",
     "num_ev": 0,
