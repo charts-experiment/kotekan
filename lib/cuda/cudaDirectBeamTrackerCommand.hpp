@@ -4,6 +4,7 @@
 #include "Config.hpp"
 #include "bufferContainer.hpp"
 #include "chartsConstants.hpp"
+#include "chartsFastSlowBridge.hpp"
 #include "cudaCommand.hpp"
 #include "cudaDeviceInterface.hpp"
 #include "cudaDirectBeamTracker.hpp"
@@ -95,14 +96,25 @@ public:
     bool get_conjugate_gains() const {
         return _conjugate_gains;
     }
+    bool is_klt_spatial_filter_enabled() const {
+        return _enable_klt_spatial_filter;
+    }
+    std::uint64_t get_applied_spatial_generation() const {
+        return _applied_spatial_generation;
+    }
+    std::size_t get_spatial_active_count() const {
+        return _spatial_active_count;
+    }
 
 private:
     void allocate_device_buffers();
     void free_device_buffers();
     void invalidate_cuda_graphs();
+    bool poll_and_upload_spatial_filter(cudaStream_t stream);
+    void publish_tracked_beams_if_needed(const DirectBeamTrackerConfig& cfg);
     void update_weights_if_needed(const DirectBeamTrackerConfig& cfg, cudaStream_t stream,
                                    double frame_timestamp_utc = -1.0,
-                                   bool* out_has_motion = nullptr);
+                                   bool* out_has_motion = nullptr, bool force_update = false);
     void upload_calibration_gains(const DirectBeamTrackerConfig& cfg,
                                   cudaStream_t stream = nullptr,
                                   std::uint64_t gains_gen = 1);
@@ -194,6 +206,18 @@ private:
     // Optional complex32 (2x float16) voltage output mode (50% DMA/disk size)
     bool _output_fp16 = false;
     float2* _d_voltages_fp32 = nullptr;
+
+    // Stage 4 async KLT + Protected Subspace spatial filter (Fast/Slow Bridge)
+    bool _enable_klt_spatial_filter = false;
+    float2* _d_spatial_operators = nullptr;
+    std::uint8_t* _d_spatial_active = nullptr;
+    std::size_t _spatial_alloc_elems = 0;
+    std::uint64_t _applied_spatial_generation = 0;
+    bool _spatial_has_active_channels = false;
+    float _spatial_max_wng_linear = 4.0f;
+    std::size_t _spatial_active_count = 0;
+    std::uint64_t _published_beams_generation = 0;
+    std::shared_ptr<const charts_fast_slow::SpatialFilterSnapshot> _spatial_snap;
 
     // Sky grid support
     bool _grid_mode_enabled = false;

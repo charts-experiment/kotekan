@@ -1,4 +1,5 @@
 #include "chartsConstants.hpp"
+#include "chartsFastSlowBridge.hpp"
 #include "cudaAntennaMaskCommand.hpp"
 
 #include "chartsMetadata.hpp"
@@ -83,6 +84,8 @@ cudaAntennaMaskCommand::cudaAntennaMaskCommand(Config& config, const std::string
         config.get_default<std::string>(unique_name, "gpu_mem_alive_voltages", "");
     _max_alive_antennas = config.get_default<int>(unique_name, "max_alive_antennas", _num_elements);
     _antenna_order = config.get_default<std::string>(unique_name, "antenna_order", "descending");
+    _int4x2_real_high_nibble =
+        config.get_default<bool>(unique_name, "int4x2_real_high_nibble", true);
     _freq_start_hz = config.get_default<double>(
         unique_name, "freq_start_hz", charts::constants::subband0_freq_start_hz);
     int default_subband = (_freq_start_hz > 350.0e6) ? 1 : 0;
@@ -226,6 +229,9 @@ cudaAntennaMaskCommand::cudaAntennaMaskCommand(Config& config, const std::string
                 n_active_init++;
         }
         cudaDirectBeamTrackerCommand::set_shared_antenna_mask(_shared_mask, n_active_init);
+        kotekan::charts_fast_slow::FastSlowBridge::instance().publish_antenna_mask(
+            "/direct_tracker",
+            std::vector<std::uint8_t>(_shared_mask.begin(), _shared_mask.end()));
 
         if (!_endpoints_registered) {
             auto& rest = restServer::instance();
@@ -492,6 +498,9 @@ cudaAntennaMaskCommand::cudaAntennaMaskCommand(Config& config, const std::string
                     }
                     _shared_config.mask_generation++;
                     cudaDirectBeamTrackerCommand::set_shared_antenna_mask(_shared_mask, n_active);
+                    kotekan::charts_fast_slow::FastSlowBridge::instance().publish_antenna_mask(
+                        "/direct_tracker",
+                        std::vector<std::uint8_t>(_shared_mask.begin(), _shared_mask.end()));
                     conn.send_text_reply(
                         fmt::format("Mask updated: {:d}/{:d} active elements\n", n_active, n_elem));
                 } catch (const std::exception& e) {
@@ -530,6 +539,9 @@ cudaAntennaMaskCommand::cudaAntennaMaskCommand(Config& config, const std::string
                 _shared_config.mask_generation++;
                 cudaDirectBeamTrackerCommand::set_shared_antenna_mask(_shared_mask,
                                                                       static_cast<int>(n_elem));
+                kotekan::charts_fast_slow::FastSlowBridge::instance().publish_antenna_mask(
+                    "/direct_tracker",
+                    std::vector<std::uint8_t>(_shared_mask.begin(), _shared_mask.end()));
                 INFO_NON_OO("AntennaMask: Reset all antenna masks to ACTIVE via REST");
                 conn.send_text_reply("All antenna masks reset to active\n");
             };
@@ -789,6 +801,9 @@ void cudaAntennaMaskCommand::set_manual_mask(std::size_t ant_id, bool enable) {
                 n_active++;
         }
         cudaDirectBeamTrackerCommand::set_shared_antenna_mask(_shared_mask, n_active);
+        kotekan::charts_fast_slow::FastSlowBridge::instance().publish_antenna_mask(
+            "/direct_tracker",
+            std::vector<std::uint8_t>(_shared_mask.begin(), _shared_mask.end()));
     }
 }
 
@@ -804,6 +819,9 @@ void cudaAntennaMaskCommand::reset_all_masks() {
     const int n_active =
         static_cast<int>(std::min(_shared_config.total_elements(), MAX_MASK_ANTENNAS));
     cudaDirectBeamTrackerCommand::set_shared_antenna_mask(_shared_mask, n_active);
+    kotekan::charts_fast_slow::FastSlowBridge::instance().publish_antenna_mask(
+        "/direct_tracker",
+        std::vector<std::uint8_t>(_shared_mask.begin(), _shared_mask.end()));
 }
 
 void cudaAntennaMaskCommand::update_config(const AntennaMaskConfig& cfg) {
@@ -903,15 +921,21 @@ cudaEvent_t cudaAntennaMaskCommand::execute(cudaPipelineState& /*pipestate*/,
                                    && (_num_local_freq >= 4) && (_d_chan_power != nullptr)
                                    && (_d_chan_coh != nullptr);
 
+        const DirectInputFormat input_format =
+            is_swapped_withoffset
+                ? DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET
+                : (_int4x2_real_high_nibble ? DirectInputFormat::INT4X2_SWAPPED
+                                            : DirectInputFormat::INT4X2);
+
         // 1. Single-pass exact integer moment accumulation on GPU
-        launch_inspect_antenna_moments(d_voltages, _d_raw_stats, nullptr, nullptr,
-                                       _samples_per_data_set, _num_local_freq, _num_elements,
-                                       current_cfg.sample_stride, stream, is_swapped_withoffset);
+        launch_inspect_antenna_moments_fmt(d_voltages, _d_raw_stats, nullptr, nullptr,
+                                           _samples_per_data_set, _num_local_freq, _num_elements,
+                                           current_cfg.sample_stride, stream, input_format);
 
         if (run_coherence) {
-            launch_inspect_channel_coherence(d_voltages, _d_chan_power, _d_chan_coh,
-                                             _samples_per_data_set, _num_local_freq, _num_elements,
-                                             stream, is_swapped_withoffset);
+            launch_inspect_channel_coherence_fmt(d_voltages, _d_chan_power, _d_chan_coh,
+                                                 _samples_per_data_set, _num_local_freq,
+                                                 _num_elements, stream, input_format);
         }
 
         // Single consolidated DMA transfer of AntennaRawStats (+ per-channel coherence stats)
@@ -954,6 +978,9 @@ cudaEvent_t cudaAntennaMaskCommand::execute(cudaPipelineState& /*pipestate*/,
             _applied_mask_generation = _shared_config.mask_generation;
             const int n_active = static_cast<int>(_current_alive_indices.size());
             cudaDirectBeamTrackerCommand::set_shared_antenna_mask(_shared_mask, n_active);
+            kotekan::charts_fast_slow::FastSlowBridge::instance().publish_antenna_mask(
+                "/direct_tracker",
+                std::vector<std::uint8_t>(_shared_mask.begin(), _shared_mask.end()));
         }
     }
 
@@ -1282,6 +1309,9 @@ void cudaAntennaMaskCommand::finalize_frame() {
                 n_active++;
         }
         cudaDirectBeamTrackerCommand::set_shared_antenna_mask(_shared_mask, n_active);
+        kotekan::charts_fast_slow::FastSlowBridge::instance().publish_antenna_mask(
+            "/direct_tracker",
+            std::vector<std::uint8_t>(_shared_mask.begin(), _shared_mask.end()));
     }
 
     {

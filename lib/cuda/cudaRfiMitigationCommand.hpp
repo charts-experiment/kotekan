@@ -66,10 +66,14 @@ private:
     void allocate_device_buffers();
     void free_device_buffers();
     void rebuild_static_notch_mask(const RfiMitigationConfig& cfg, cudaStream_t stream = nullptr);
+    void rebuild_spatial_managed_mask(const RfiMitigationConfig& cfg,
+                                      cudaStream_t stream = nullptr);
 
     std::string _gpu_mem_voltage;
     std::string _gpu_mem_rfi_mask;
+    std::string _gpu_mem_valid_counts;
     std::string _antenna_order = "descending";
+    bool _int4x2_real_high_nibble = true;
 
     int32_t _num_elements = 64;
     int32_t _num_local_freq = 336;
@@ -90,6 +94,7 @@ private:
     std::uint64_t _applied_rfi_cfg_gen = 0;
     std::uint64_t _applied_ema_reset_gen = 1;
     std::uint64_t _applied_solar_exempt_gen = 0;
+    std::uint64_t _applied_spatial_managed_gen = 0;
     std::uint64_t _frame_counter = 0;
 
     // Device buffers
@@ -97,16 +102,28 @@ private:
     float* _d_chunk_power = nullptr;
     float* _d_chunk_sk = nullptr;
     float* _d_chunk_sat_frac = nullptr;
+    float* _d_chunk_arr_s1 = nullptr;
+    float* _d_chunk_arr_s2 = nullptr;
+    float* _d_chunk_neff = nullptr;
     std::uint8_t* _d_static_notch = nullptr;
+    std::uint8_t* _d_spatial_managed = nullptr;
     float* _d_channel_gains = nullptr;
     std::uint8_t* _d_chunk_rfi_mask = nullptr;
     std::uint8_t* _d_exempt_channels = nullptr;
     float* _d_ema_power = nullptr;
     float* _d_ema_mad = nullptr;
+    float* _d_array_burst_ema_mean = nullptr;
+    float* _d_array_burst_ema_mad = nullptr;
+    std::uint16_t* _d_persist_hit_count = nullptr;
+    std::uint16_t* _d_persist_hold_rem = nullptr;
+    std::uint8_t* _d_persist_reason = nullptr;
+    std::uint32_t* _d_valid_counts = nullptr;
     RfiChannelStats* _d_channel_stats = nullptr;
 
     // Host pending/staging buffers (async-uploaded on stage CUDA stream in execute())
     std::vector<std::uint8_t> _h_static_notch;
+    std::vector<std::uint8_t> _h_spatial_managed;
+    std::vector<std::uint8_t> _h_dynamic_spatial_managed;
     std::vector<float> _pending_channel_gains;
     std::vector<float> _exec_channel_gains;
     bool _pending_gains_dirty = false;

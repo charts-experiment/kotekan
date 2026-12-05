@@ -164,17 +164,32 @@ struct AntennaMaskConfig {
 // CUDA Kernel Launches
 // ============================================================================
 
+void launch_inspect_antenna_moments_fmt(const int4x2_t* __restrict__ d_voltages,
+                                        AntennaRawStats* __restrict__ d_raw_stats,
+                                        float* __restrict__ d_antenna_powers,
+                                        std::uint32_t* __restrict__ d_antenna_clips,
+                                        std::size_t n_time, std::size_t n_freq, std::size_t n_elem,
+                                        std::size_t sample_stride, cudaStream_t stream,
+                                        DirectInputFormat input_format);
+
 /**
  * @brief Full multi-moment inspection kernel: accumulates exact integer moments
  *        (sum_re, sum_im, sum_re2, sum_im2, sum_p2, clips) in a single pass.
  */
-void launch_inspect_antenna_moments(const int4x2_t* __restrict__ d_voltages,
-                                    AntennaRawStats* __restrict__ d_raw_stats,
-                                    float* __restrict__ d_antenna_powers,
-                                    std::uint32_t* __restrict__ d_antenna_clips, std::size_t n_time,
-                                    std::size_t n_freq, std::size_t n_elem,
-                                    std::size_t sample_stride, cudaStream_t stream,
-                                    bool is_swapped_withoffset = false);
+inline void launch_inspect_antenna_moments(const int4x2_t* __restrict__ d_voltages,
+                                           AntennaRawStats* __restrict__ d_raw_stats,
+                                           float* __restrict__ d_antenna_powers,
+                                           std::uint32_t* __restrict__ d_antenna_clips,
+                                           std::size_t n_time, std::size_t n_freq,
+                                           std::size_t n_elem, std::size_t sample_stride,
+                                           cudaStream_t stream,
+                                           bool is_swapped_withoffset = false) {
+    launch_inspect_antenna_moments_fmt(d_voltages, d_raw_stats, d_antenna_powers, d_antenna_clips,
+                                       n_time, n_freq, n_elem, sample_stride, stream,
+                                       is_swapped_withoffset
+                                           ? DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET
+                                           : DirectInputFormat::INT4X2);
+}
 
 /**
  * @brief Legacy-compatible wrapper for launch_inspect_antenna_health.
@@ -203,15 +218,28 @@ void launch_extract_alive_antennas(const int4x2_t* __restrict__ d_voltages,
                                    std::size_t n_ant, cudaStream_t stream,
                                    bool is_swapped_withoffset = false);
 
+void launch_inspect_channel_coherence_fmt(const int4x2_t* __restrict__ d_voltages,
+                                          float* __restrict__ d_chan_power,
+                                          float* __restrict__ d_chan_coh, std::size_t n_time,
+                                          std::size_t n_freq, std::size_t n_elem,
+                                          cudaStream_t stream, DirectInputFormat input_format);
+
 /**
  * @brief Per-channel passband power and cross-antenna spatial coherence inspection kernel.
  *        Populates d_chan_power [n_freq * n_elem] and d_chan_coh [n_freq * n_elem].
  */
-void launch_inspect_channel_coherence(const int4x2_t* __restrict__ d_voltages,
-                                      float* __restrict__ d_chan_power,
-                                      float* __restrict__ d_chan_coh, std::size_t n_time,
-                                      std::size_t n_freq, std::size_t n_elem, cudaStream_t stream,
-                                      bool is_swapped_withoffset = false);
+inline void launch_inspect_channel_coherence(const int4x2_t* __restrict__ d_voltages,
+                                             float* __restrict__ d_chan_power,
+                                             float* __restrict__ d_chan_coh, std::size_t n_time,
+                                             std::size_t n_freq, std::size_t n_elem,
+                                             cudaStream_t stream,
+                                             bool is_swapped_withoffset = false) {
+    launch_inspect_channel_coherence_fmt(d_voltages, d_chan_power, d_chan_coh, n_time, n_freq,
+                                         n_elem, stream,
+                                         is_swapped_withoffset
+                                             ? DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET
+                                             : DirectInputFormat::INT4X2);
+}
 
 /**
  * @brief Chaos-engineering fault injection kernel (dead=1, rail_sat=2, dc_stuck=3, rfi_spike=4).
