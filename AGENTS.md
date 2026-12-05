@@ -123,3 +123,21 @@ gh run list --branch develop --workflow kotekan-ci-tests         # check develop
 curl -s localhost:12048/buffers | python3 -m json.tool
 curl -s 'localhost:12048/buffer_frame?name=<buffer>'
 ```
+
+CHARTS quick reference
+----------------------
+
+- Read `charts/CONTRIBUTING.md` first; binary and index contracts shared with
+  charts-utils are documented in `docs/CHARTS_INTERFACES.md`.
+- CHARTS build command:
+  `cmake -DUSE_CUDA=ON -DUSE_DPDK=ON -DUSE_HDF5=ON -DUSE_NUMA=ON -DWITH_TESTS=ON ..`
+- Upstream-safe rule: never delete, move, or reformat upstream files, including
+  `lib/hip/`, `lib/opencl/`, upstream stages, and CHIME/CHORD configs. Prefer a
+  new `charts*` stage or `cuda*` command over editing upstream files.
+- Never hand-edit `lib/cuda/generated/`; it is generated code.
+- PRs target `kotekan_charts_next`, never `kotekan_charts` or upstream `develop`
+  directly.
+- The sibling repositories `charts-utils` and `charts-constants` are read-only
+  from this checkout: never modify, stage, or commit in them. Constants mirror
+  `charts-constants` in `lib/core/chartsConstants.hpp`; a parity test checks
+  them.
