@@ -19,6 +19,8 @@ docs/sphinx/html/*
 .cache/*
 scratch/*
 scratch_charts_sim/*
+/results_november/
+/plots_trillium/
 Manifest*.toml
 *.log
 

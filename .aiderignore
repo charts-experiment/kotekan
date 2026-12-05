@@ -1,0 +1,12 @@
+# Upstream CHIME/CHORD code not used by CHARTS — hide from AI context
+lib/hip/
+lib/opencl/
+external/
+docs/sphinx/
+docs/doxygen/
+config/
+
+# Local untracked output directories
+results_november/
+scratch_charts_sim/
+plots_trillium/
