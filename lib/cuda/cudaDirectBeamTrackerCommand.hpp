@@ -112,6 +112,9 @@ private:
     void invalidate_cuda_graphs();
     bool poll_and_upload_spatial_filter(cudaStream_t stream);
     void publish_tracked_beams_if_needed(const DirectBeamTrackerConfig& cfg);
+    void publish_beam_weight_norms_if_needed(const DirectBeamTrackerConfig& cfg,
+                                             std::size_t active_beams,
+                                             std::uint64_t beam_cal_mask);
     void update_weights_if_needed(const DirectBeamTrackerConfig& cfg, cudaStream_t stream,
                                    double frame_timestamp_utc = -1.0,
                                    bool* out_has_motion = nullptr, bool force_update = false);

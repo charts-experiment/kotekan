@@ -39,6 +39,7 @@ add_library(
     accumulate.cpp
     chartsAccumulate.cpp
     chartsKltSpatialFilterStage.cpp
+    chartsTraceabilityMetadataStage.cpp
     chartsMVDRBeams.cpp
     chartsFEngineSim.cpp
     bufferStatus.cpp

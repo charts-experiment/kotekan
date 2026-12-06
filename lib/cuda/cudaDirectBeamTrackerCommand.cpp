@@ -1684,6 +1684,65 @@ void cudaDirectBeamTrackerCommand::publish_tracked_beams_if_needed(
     _published_beams_generation = cfg.config_generation;
 }
 
+void cudaDirectBeamTrackerCommand::publish_beam_weight_norms_if_needed(
+    const DirectBeamTrackerConfig& cfg, std::size_t active_beams, std::uint64_t beam_cal_mask) {
+    if (_num_elements <= 0 || _num_local_freq <= 0
+        || _h_wavenumbers.size() < static_cast<std::size_t>(_num_local_freq)) {
+        return;
+    }
+
+    const std::size_t n_elem = static_cast<std::size_t>(_num_elements);
+    const std::size_t n_freq = static_cast<std::size_t>(_num_local_freq);
+
+    std::vector<float> ant_pos_xyz(n_elem * 3U, 0.0f);
+    std::vector<float> norm_taper(n_elem, 1.0f);
+    for (std::size_t e = 0; e < n_elem && e < MAX_DIRECT_ANTENNAS; ++e) {
+        ant_pos_xyz[3U * e + 0U] = cfg.antenna_positions[e].x;
+        ant_pos_xyz[3U * e + 1U] = cfg.antenna_positions[e].y;
+        ant_pos_xyz[3U * e + 2U] = cfg.antenna_positions[e].z;
+        norm_taper[e] = cfg.normalized_taper_weights[e];
+    }
+
+    auto snap = std::make_shared<charts_fast_slow::BeamWeightNormsSnapshot>();
+    snap->gains_generation = _applied_gains_generation;
+    snap->spatial_filter_generation = _applied_spatial_generation;
+    snap->num_beams = static_cast<int>(active_beams);
+    snap->num_freq = _num_local_freq;
+    snap->weight_norms.resize(active_beams * n_freq, 0.0f);
+
+    const bool has_cal_buf =
+        (_h_calibration_gains.size() >= n_freq * n_elem);
+    const bool use_klt =
+        _enable_klt_spatial_filter && _spatial_has_active_channels && _spatial_snap
+        && _spatial_snap->num_elements == _num_elements
+        && _spatial_snap->num_freq == _num_local_freq
+        && _spatial_snap->operators_re_im.size() >= n_freq * n_elem * n_elem * 2U;
+
+    for (std::size_t b = 0; b < active_beams; ++b) {
+        const auto& d = cfg.targets[b].direction;
+        const std::array<float, 3> dir = {d.x, d.y, d.z};
+        const bool apply_cal =
+            has_cal_buf && (b >= 64U || ((beam_cal_mask >> b) & 1ULL) != 0ULL);
+
+        for (std::size_t f = 0; f < n_freq; ++f) {
+            const float* cal_ptr =
+                apply_cal ? reinterpret_cast<const float*>(&_h_calibration_gains[f * n_elem])
+                          : nullptr;
+            const float* klt_ptr =
+                (use_klt && _spatial_snap->channel_active[f] != 0U)
+                    ? &_spatial_snap->operators_re_im[f * n_elem * n_elem * 2U]
+                    : nullptr;
+            snap->weight_norms[b * n_freq + f] =
+                charts_fast_slow::compute_beam_channel_weight_norm(
+                    dir, _h_wavenumbers[f], ant_pos_xyz.data(), norm_taper.data(), cal_ptr, klt_ptr,
+                    _spatial_max_wng_linear, n_elem);
+        }
+    }
+
+    charts_fast_slow::FastSlowBridge::instance().publish_beam_weight_norms(
+        _rest_prefix, _freq_start_hz, _num_local_freq, snap);
+}
+
 void cudaDirectBeamTrackerCommand::update_weights_if_needed(const DirectBeamTrackerConfig& in_cfg,
                                                             cudaStream_t stream,
                                                             double frame_timestamp_utc,
@@ -1780,6 +1839,12 @@ void cudaDirectBeamTrackerCommand::update_weights_if_needed(const DirectBeamTrac
         return;
 
     publish_tracked_beams_if_needed(cfg);
+    publish_beam_weight_norms_if_needed(cfg,
+                                        std::min(cfg.num_active_beams,
+                                                 static_cast<std::size_t>(_max_beams)),
+                                        (_d_calibration_gains != nullptr)
+                                            ? cfg.effective_beam_calibration_mask()
+                                            : 0ULL);
 
     const std::size_t active_beams =
         std::min(cfg.num_active_beams, static_cast<std::size_t>(_max_beams));

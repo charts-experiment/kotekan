@@ -1251,10 +1251,34 @@ void cudaRfiMitigationCommand::finalize_frame() {
     if (!_last_frame_enabled || !_h_channel_stats) {
         return;
     }
-    std::lock_guard<std::mutex> lk(_stats_mutex);
-    for (int f = 0; f < _num_local_freq; ++f) {
-        _last_channel_stats[static_cast<std::size_t>(f)] = _h_channel_stats[f];
+
+    auto rfi_snap = std::make_shared<charts_fast_slow::RfiSummarySnapshot>();
+    rfi_snap->frame_id = (_frame_counter > 0) ? (_frame_counter - 1ULL) : 0ULL;
+    rfi_snap->freq_start_hz = _freq_start_hz;
+    rfi_snap->num_freq = _num_local_freq;
+    rfi_snap->channel_flagged_fraction.resize(static_cast<std::size_t>(_num_local_freq), 0.0f);
+
+    double sum_frac = 0.0;
+    int flagged_ch = 0;
+    {
+        std::lock_guard<std::mutex> lk(_stats_mutex);
+        for (int f = 0; f < _num_local_freq; ++f) {
+            const auto& st = _h_channel_stats[f];
+            _last_channel_stats[static_cast<std::size_t>(f)] = st;
+            rfi_snap->channel_flagged_fraction[static_cast<std::size_t>(f)] =
+                st.flagged_chunk_fraction;
+            sum_frac += static_cast<double>(st.flagged_chunk_fraction);
+            if (st.flag_bits != 0U || st.flagged_chunk_fraction > 0.0f) {
+                flagged_ch++;
+            }
+        }
     }
+    rfi_snap->flagged_channels = flagged_ch;
+    rfi_snap->overall_flagged_fraction =
+        (_num_local_freq > 0) ? static_cast<float>(sum_frac / _num_local_freq) : 0.0f;
+
+    charts_fast_slow::FastSlowBridge::instance().publish_rfi_summary(_freq_start_hz,
+                                                                     _num_local_freq, rfi_snap);
 }
 
 } // namespace kotekan
