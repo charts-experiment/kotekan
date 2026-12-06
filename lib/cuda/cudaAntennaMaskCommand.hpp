@@ -85,6 +85,7 @@ private:
     std::string _gpu_mem_alive_voltages;
     int32_t _max_alive_antennas = 64;
     std::string _antenna_order = "descending";
+    bool _int4x2_real_high_nibble = true;
 
     std::uint64_t _applied_mask_generation = 0;
     std::uint64_t _frame_counter = 0;

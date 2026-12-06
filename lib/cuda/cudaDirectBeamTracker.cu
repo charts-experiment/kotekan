@@ -290,6 +290,155 @@ __global__ void generate_steering_weights_tapered_kernel(
     }
 }
 
+template <int BLOCK_THREADS = 128>
+__global__ void apply_klt_spatial_filter_weights_kernel(
+    float2* __restrict__ weights,
+    const DirectDirection3D* __restrict__ directions_start,
+    const double* __restrict__ wavenumbers,
+    const float3* __restrict__ antenna_positions,
+    const float* __restrict__ norm_taper,
+    const float2* __restrict__ calibration_gains,
+    const float2* __restrict__ spatial_operators,
+    const std::uint8_t* __restrict__ spatial_active,
+    const std::size_t num_beams,
+    const std::size_t n_freq,
+    const std::size_t n_elem,
+    const float max_wng_linear,
+    const std::uint64_t beam_calibration_mask) {
+
+    const std::size_t beam = static_cast<std::size_t>(blockIdx.x);
+    const std::size_t freq = static_cast<std::size_t>(blockIdx.y);
+    if (beam >= num_beams || freq >= n_freq) return;
+    if (spatial_active != nullptr && __ldg(&spatial_active[freq]) == 0) return;
+
+    extern __shared__ float2 smem_klt[];
+    float2* s_v = smem_klt;
+    float2* s_u = smem_klt + n_elem;
+
+    constexpr int NUM_WARPS = BLOCK_THREADS / 32;
+    __shared__ float s_red[4][NUM_WARPS];
+    __shared__ float2 s_scale;
+    __shared__ int s_apply;
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid & 31U;
+    const unsigned int warp_id = tid >> 5U;
+
+    const DirectDirection3D dir0 = directions_start[beam];
+    const double wave_num = __ldg(&wavenumbers[freq]);
+
+    for (std::size_t row = tid; row < n_elem; row += BLOCK_THREADS) {
+        const float amp = (norm_taper != nullptr) ? __ldg(&norm_taper[row]) : 1.0f;
+        if (amp > 0.0f) {
+            const float3 pos = antenna_positions[row];
+            const double delay_m0 = static_cast<double>(pos.x) * dir0.x +
+                                    static_cast<double>(pos.y) * dir0.y +
+                                    static_cast<double>(pos.z) * dir0.z;
+            const float phase0 = static_cast<float>(wave_num * delay_m0);
+            float s0, c0;
+            __sincosf(phase0, &s0, &c0);
+            s_v[row] = make_float2(c0 * amp, -s0 * amp);
+        } else {
+            s_v[row] = make_float2(0.0f, 0.0f);
+        }
+    }
+    __syncthreads();
+
+    float t_snorm = 0.0f;
+    float t_denom_r = 0.0f;
+    float t_denom_i = 0.0f;
+    float t_unorm = 0.0f;
+
+    const std::size_t op_freq_base = freq * n_elem * n_elem;
+    for (std::size_t row = tid; row < n_elem; row += BLOCK_THREADS) {
+        const float2 v_row = s_v[row];
+        float2 u_row = make_float2(0.0f, 0.0f);
+        if (v_row.x != 0.0f || v_row.y != 0.0f) {
+            const std::size_t row_base = op_freq_base + row * n_elem;
+            for (std::size_t col = 0; col < n_elem; ++col) {
+                const float2 kv = __ldg(&spatial_operators[row_base + col]);
+                const float2 vc = s_v[col];
+                u_row.x = fmaf(kv.x, vc.x, fmaf(-kv.y, vc.y, u_row.x));
+                u_row.y = fmaf(kv.x, vc.y, fmaf(kv.y, vc.x, u_row.y));
+            }
+        }
+        s_u[row] = u_row;
+        t_snorm = fmaf(v_row.x, v_row.x, fmaf(v_row.y, v_row.y, t_snorm));
+        t_denom_r = fmaf(v_row.x, u_row.x, fmaf(v_row.y, u_row.y, t_denom_r));
+        t_denom_i = fmaf(v_row.x, u_row.y, fmaf(-v_row.y, u_row.x, t_denom_i));
+        t_unorm = fmaf(u_row.x, u_row.x, fmaf(u_row.y, u_row.y, t_unorm));
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        t_snorm += __shfl_down_sync(0xffffffff, t_snorm, offset);
+        t_denom_r += __shfl_down_sync(0xffffffff, t_denom_r, offset);
+        t_denom_i += __shfl_down_sync(0xffffffff, t_denom_i, offset);
+        t_unorm += __shfl_down_sync(0xffffffff, t_unorm, offset);
+    }
+
+    if (lane == 0U) {
+        s_red[0][warp_id] = t_snorm;
+        s_red[1][warp_id] = t_denom_r;
+        s_red[2][warp_id] = t_denom_i;
+        s_red[3][warp_id] = t_unorm;
+    }
+    __syncthreads();
+
+    if (warp_id == 0U) {
+        float b_sn = (lane < NUM_WARPS) ? s_red[0][lane] : 0.0f;
+        float b_dr = (lane < NUM_WARPS) ? s_red[1][lane] : 0.0f;
+        float b_di = (lane < NUM_WARPS) ? s_red[2][lane] : 0.0f;
+        float b_un = (lane < NUM_WARPS) ? s_red[3][lane] : 0.0f;
+        #pragma unroll
+        for (int offset = NUM_WARPS / 2; offset > 0; offset >>= 1) {
+            b_sn += __shfl_down_sync(0xffffffff, b_sn, offset);
+            b_dr += __shfl_down_sync(0xffffffff, b_dr, offset);
+            b_di += __shfl_down_sync(0xffffffff, b_di, offset);
+            b_un += __shfl_down_sync(0xffffffff, b_un, offset);
+        }
+        if (lane == 0U) {
+            const float denom_mag2 = fmaf(b_dr, b_dr, b_di * b_di);
+            bool ok = (b_sn > 0.0f && b_dr > 1.0e-12f && denom_mag2 > 1.0e-24f);
+            if (ok) {
+                const float wng_amp = (b_sn * b_un) / denom_mag2;
+                ok = ::isfinite(wng_amp) && (wng_amp <= max_wng_linear);
+            }
+            if (ok) {
+                s_scale = make_float2((b_sn * b_dr) / denom_mag2, -(b_sn * b_di) / denom_mag2);
+                s_apply = 1;
+            } else {
+                s_scale = make_float2(0.0f, 0.0f);
+                s_apply = 0;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (s_apply == 0) return;
+
+    const bool apply_cal =
+        (calibration_gains != nullptr)
+        && (beam >= 64 || ((beam_calibration_mask >> beam) & 1ULL) != 0ULL);
+    const std::size_t w_base = (beam * n_freq + freq) * n_elem;
+    const float2 scale = s_scale;
+
+    for (std::size_t row = tid; row < n_elem; row += BLOCK_THREADS) {
+        const float2 u_row = s_u[row];
+        const float2 b_row = complex_mul(scale, u_row);
+        float wr = b_row.x;
+        float wi = -b_row.y;
+        if (apply_cal) {
+            const float2 g = __ldg(&calibration_gains[freq * n_elem + row]);
+            const float cal_r = fmaf(-wi, g.y, wr * g.x);
+            const float cal_i = fmaf(wr, g.y, wi * g.x);
+            wr = cal_r;
+            wi = cal_i;
+        }
+        weights[w_base + row] = make_float2(wr, wi);
+    }
+}
+
 template <int MAX_B>
 __device__ void build_and_invert_bislc_matrix(
     float2 (&s_aug)[MAX_B][2 * MAX_B],
@@ -726,7 +875,7 @@ template <
     DirectInputFormat INPUT_FMT = DirectInputFormat::INT4X2>
 __global__ void __launch_bounds__(128, 4)
 direct_beamformer_blackwell_kernel(
-    float2* __restrict__ voltages,
+    void* __restrict__ voltages_out,
     const float2* __restrict__ weights,
     const float2* __restrict__ step_weights,
     const std::uint8_t* __restrict__ packed,
@@ -735,7 +884,8 @@ direct_beamformer_blackwell_kernel(
     const std::size_t time_chunk_size,
     const std::size_t num_active_beams,
     const std::size_t max_beams_stride,
-    const std::size_t total_work_units) {
+    const std::size_t total_work_units,
+    const bool output_fp16) {
 
     constexpr int WARPS_PER_BLOCK = 4;
     constexpr unsigned int ELEM_PER_LANE = static_cast<unsigned int>(N_ELEM / 32);
@@ -856,7 +1006,9 @@ direct_beamformer_blackwell_kernel(
     const std::size_t voltage_stride = n_freq * out_beam_pol_stride;
 
     const std::uint8_t* packed_ptr = packed + (t_start * n_freq + freq) * N_ELEM;
-    float2* voltages_ptr = voltages + (t_start * n_freq + freq) * out_beam_pol_stride + b_base * N_POL;
+    const std::size_t out_base_offset =
+        (t_start * n_freq + freq) * out_beam_pol_stride + b_base * N_POL;
+    std::size_t out_step_offset = 0;
 
     std::size_t t = t_start;
 
@@ -865,16 +1017,21 @@ direct_beamformer_blackwell_kernel(
         float s_i[B_TILE][TIME_UNROLL][N_POL] = {0.0f};
 
         if constexpr (COOPERATIVE_SMEM) {
-            constexpr int TOTAL_UNROLLED_ELEMS = TIME_UNROLL * N_ELEM;
-            constexpr int BYTES_PER_THREAD = (TOTAL_UNROLLED_ELEMS >= 128) ? (TOTAL_UNROLLED_ELEMS / 128) : 1;
+            constexpr int TOTAL_WORDS = (TIME_UNROLL * N_ELEM) / 4;
+            constexpr int WORDS_PER_ROW = N_ELEM / 4;
 
-            #pragma unroll
-            for (int c = 0; c < BYTES_PER_THREAD; ++c) {
-                const int flat_idx = tid * BYTES_PER_THREAD + c;
-                const int k_idx = flat_idx / N_ELEM;
-                const int e_idx = flat_idx % N_ELEM;
-                const std::uint32_t raw_b = __ldg(&packed_ptr[k_idx * t_stride + e_idx]);
-                smem_voltages[flat_idx] = unpack_int4_byte_fmt<INPUT_FMT>(raw_b);
+            for (int w = static_cast<int>(tid); w < TOTAL_WORDS; w += 128) {
+                const int k_idx = w / WORDS_PER_ROW;
+                const int w_in_k = w - k_idx * WORDS_PER_ROW;
+                const std::uint32_t raw4 = __ldg(
+                    reinterpret_cast<const std::uint32_t*>(packed_ptr + k_idx * t_stride)
+                    + w_in_k);
+                const int base_smem = k_idx * N_ELEM + w_in_k * 4;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    smem_voltages[base_smem + j] =
+                        unpack_int4_byte_fmt<INPUT_FMT>((raw4 >> (j * 8)) & 0xFFu);
+                }
             }
             __syncthreads();
         }
@@ -942,8 +1099,15 @@ direct_beamformer_blackwell_kernel(
                         if (b < active_in_tile) {
                             #pragma unroll
                             for (int p = 0; p < N_POL; ++p) {
-                                voltages_ptr[k * voltage_stride + b * N_POL + p] =
-                                    make_float2(s_r[b][k][p], s_i[b][k][p]);
+                                const std::size_t dst_idx =
+                                    out_base_offset + out_step_offset + k * voltage_stride + b * N_POL + p;
+                                if (output_fp16) {
+                                    reinterpret_cast<__half2*>(voltages_out)[dst_idx] =
+                                        __float22half2_rn(make_float2(s_r[b][k][p], s_i[b][k][p]));
+                                } else {
+                                    reinterpret_cast<float2*>(voltages_out)[dst_idx] =
+                                        make_float2(s_r[b][k][p], s_i[b][k][p]);
+                                }
                             }
                         }
                     }
@@ -951,17 +1115,19 @@ direct_beamformer_blackwell_kernel(
             }
 
             if constexpr (INTERPOLATE) {
-                #pragma unroll
-                for (int b = 0; b < B_TILE; ++b) {
+                if (((t - t_start) & 31U) == 0U) {
                     #pragma unroll
-                    for (unsigned int a = 0; a < ELEM_PER_LANE; ++a) {
-                        const float amp = w_amp[b][a];
-                        if (amp > 1.0e-12f) {
-                            const float norm_sq = fmaf(w_r[b][a], w_r[b][a], w_i[b][a] * w_i[b][a]);
-                            if (norm_sq > 0.0f) {
-                                const float renorm = amp * rsqrtf(norm_sq);
-                                w_r[b][a] *= renorm;
-                                w_i[b][a] *= renorm;
+                    for (int b = 0; b < B_TILE; ++b) {
+                        #pragma unroll
+                        for (unsigned int a = 0; a < ELEM_PER_LANE; ++a) {
+                            const float amp = w_amp[b][a];
+                            if (amp > 1.0e-12f) {
+                                const float norm_sq = fmaf(w_r[b][a], w_r[b][a], w_i[b][a] * w_i[b][a]);
+                                if (norm_sq > 0.0f) {
+                                    const float renorm = amp * rsqrtf(norm_sq);
+                                    w_r[b][a] *= renorm;
+                                    w_i[b][a] *= renorm;
+                                }
                             }
                         }
                     }
@@ -974,7 +1140,7 @@ direct_beamformer_blackwell_kernel(
         }
 
         packed_ptr += TIME_UNROLL * t_stride;
-        voltages_ptr += TIME_UNROLL * voltage_stride;
+        out_step_offset += TIME_UNROLL * voltage_stride;
     }
 
     for (; t < t_end; ++t) {
@@ -1029,7 +1195,15 @@ direct_beamformer_blackwell_kernel(
                     if (b < active_in_tile) {
                         #pragma unroll
                         for (int p = 0; p < N_POL; ++p) {
-                            voltages_ptr[b * N_POL + p] = make_float2(s_r[b][p], s_i[b][p]);
+                            const std::size_t dst_idx =
+                                out_base_offset + out_step_offset + b * N_POL + p;
+                            if (output_fp16) {
+                                reinterpret_cast<__half2*>(voltages_out)[dst_idx] =
+                                    __float22half2_rn(make_float2(s_r[b][p], s_i[b][p]));
+                            } else {
+                                reinterpret_cast<float2*>(voltages_out)[dst_idx] =
+                                    make_float2(s_r[b][p], s_i[b][p]);
+                            }
                         }
                     }
                 }
@@ -1037,7 +1211,7 @@ direct_beamformer_blackwell_kernel(
         }
 
         packed_ptr += t_stride;
-        voltages_ptr += voltage_stride;
+        out_step_offset += voltage_stride;
     }
 }
 
@@ -1233,17 +1407,19 @@ direct_beamformer_power_only_kernel(
         }
 
         if constexpr (INTERPOLATE) {
-            #pragma unroll
-            for (int b = 0; b < B_TILE; ++b) {
+            if (((t - t_start) & 31U) == 0U) {
                 #pragma unroll
-                for (unsigned int a = 0; a < ELEM_PER_LANE; ++a) {
-                    const float amp = w_amp[b][a];
-                    if (amp > 1.0e-12f) {
-                        const float norm_sq = fmaf(w_r[b][a], w_r[b][a], w_i[b][a] * w_i[b][a]);
-                        if (norm_sq > 0.0f) {
-                            const float renorm = amp * rsqrtf(norm_sq);
-                            w_r[b][a] *= renorm;
-                            w_i[b][a] *= renorm;
+                for (int b = 0; b < B_TILE; ++b) {
+                    #pragma unroll
+                    for (unsigned int a = 0; a < ELEM_PER_LANE; ++a) {
+                        const float amp = w_amp[b][a];
+                        if (amp > 1.0e-12f) {
+                            const float norm_sq = fmaf(w_r[b][a], w_r[b][a], w_i[b][a] * w_i[b][a]);
+                            if (norm_sq > 0.0f) {
+                                const float renorm = amp * rsqrtf(norm_sq);
+                                w_r[b][a] *= renorm;
+                                w_i[b][a] *= renorm;
+                            }
                         }
                     }
                 }
@@ -1346,27 +1522,31 @@ direct_beamformer_power_only_kernel(
 // -----------------------------------------------------------------------------
 namespace {
 
-template <DirectInputFormat INPUT_FMT>
-__global__ void __launch_bounds__(256, 2)
+template <DirectInputFormat INPUT_FMT, int B_TILE>
+__global__ void __launch_bounds__(B_TILE * 4, 2)
 direct_beamformer_wmma_kernel(
-    float2* __restrict__ voltages,
+    void* __restrict__ voltages_out,
     const float2* __restrict__ weights,
     const std::uint8_t* __restrict__ packed,
     const std::size_t n_time,
     const std::size_t n_freq,
     const std::size_t active_beams,
-    const std::size_t max_beams_stride) {
+    const std::size_t max_beams_stride,
+    const bool output_fp16) {
 
     constexpr int T_CHUNK = 256;
     constexpr int T_TILE = 32;
-    constexpr int B_TILE = 64;
     constexpr int N_ELEM = 64;
     constexpr int LD_K = 72; // 64 + 8 padding avoids bank conflicts in 16x16 WMMA loads
+    constexpr int BLOCK_THREADS = B_TILE * 4;
+    constexpr int W_B = B_TILE / 16;
+    constexpr int B_SHIFT = (B_TILE == 64) ? 6 : ((B_TILE == 32) ? 5 : 4);
+    constexpr int K_TILES = N_ELEM / 16;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
-    const int w_t = warp_id >> 2; // 0..1 -> 32 time rows
-    const int w_b = warp_id & 3;  // 0..3 -> 64 beam cols
+    const int w_t = warp_id / W_B; // 0..1 -> 32 time rows
+    const int w_b = warp_id % W_B; // 0..(W_B-1) -> B_TILE beam cols
 
     const std::size_t t_chunk_start = static_cast<std::size_t>(blockIdx.x) * T_CHUNK;
     const std::size_t f = static_cast<std::size_t>(blockIdx.y);
@@ -1376,7 +1556,6 @@ direct_beamformer_wmma_kernel(
     __shared__ struct {
         __half wr[B_TILE][LD_K];
         __half wi[B_TILE][LD_K];
-        __half wi_neg[B_TILE][LD_K];
     } smem_w;
 
     __shared__ union {
@@ -1390,10 +1569,10 @@ direct_beamformer_wmma_kernel(
         } out;
     } smem_io;
 
-    // 1. Load [64 x 64] complex weights once per T_CHUNK=256 block (16 items/thread)
+    // 1. Load [B_TILE x 64] complex weights once per T_CHUNK=256 block (16 items/thread)
     #pragma unroll
     for (int iter = 0; iter < 16; ++iter) {
-        const int flat = tid + iter * 256;
+        const int flat = tid + iter * BLOCK_THREADS;
         const int lb = flat >> 6;
         const int a = flat & 63;
         const std::size_t bg = b0 + static_cast<std::size_t>(lb);
@@ -1401,14 +1580,27 @@ direct_beamformer_wmma_kernel(
             const float2 w = __ldg(&weights[(bg * n_freq + f) * N_ELEM + a]);
             smem_w.wr[lb][a] = __float2half(w.x);
             smem_w.wi[lb][a] = __float2half(w.y);
-            smem_w.wi_neg[lb][a] = __float2half(-w.y);
         } else {
             smem_w.wr[lb][a] = __float2half(0.0f);
             smem_w.wi[lb][a] = __float2half(0.0f);
-            smem_w.wi_neg[lb][a] = __float2half(0.0f);
         }
     }
     __syncthreads();
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+    using namespace nvcuda;
+    const int t_off = w_t * 16;
+    const int b_off = w_b * 16;
+
+    // Keep weight fragments pinned in registers across the entire T_CHUNK loop.
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_wr[K_TILES];
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_wi[K_TILES];
+    #pragma unroll
+    for (int kt = 0; kt < K_TILES; ++kt) {
+        wmma::load_matrix_sync(b_wr[kt], &smem_w.wr[b_off][kt * 16], LD_K);
+        wmma::load_matrix_sync(b_wi[kt], &smem_w.wi[b_off][kt * 16], LD_K);
+    }
+#endif
 
     const std::size_t t_stride = n_freq * N_ELEM;
     const std::size_t out_row_stride = n_freq * max_beams_stride;
@@ -1416,53 +1608,57 @@ direct_beamformer_wmma_kernel(
         (t_chunk_start + T_CHUNK < n_time) ? (t_chunk_start + T_CHUNK) : n_time;
 
     for (std::size_t t0 = t_chunk_start; t0 < t_chunk_end; t0 += T_TILE) {
-        // 2. Coalesced unpack of [32 x 64] int4 voltages into FP16 shared buffers (8 items/thread)
+        // 2. Coalesced 32-bit unpack of [32 x 64] int4 voltages (512 uint32_t words total)
+        constexpr int TOTAL_IN_WORDS = (T_TILE * N_ELEM) / 4;
         #pragma unroll
-        for (int iter = 0; iter < 8; ++iter) {
-            const int flat = tid + iter * 256;
-            const int lt = flat >> 6;
-            const int a = flat & 63;
+        for (int w = tid; w < TOTAL_IN_WORDS; w += BLOCK_THREADS) {
+            const int lt = w >> 4;
+            const int wa = w & 15;
+            const int a0 = wa * 4;
             const std::size_t tg = t0 + static_cast<std::size_t>(lt);
             if (tg < n_time) {
-                const float2 pv = unpack_int4_byte_fmt<INPUT_FMT>(
-                    __ldg(&packed[tg * t_stride + f * N_ELEM + a]));
-                smem_io.in.er[lt][a] = __float2half(pv.x);
-                smem_io.in.ei[lt][a] = __float2half(pv.y);
+                const std::uint32_t raw4 = __ldg(
+                    reinterpret_cast<const std::uint32_t*>(packed + tg * t_stride + f * N_ELEM)
+                    + wa);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 pv = unpack_int4_byte_fmt<INPUT_FMT>((raw4 >> (j * 8)) & 0xFFu);
+                    smem_io.in.er[lt][a0 + j] = __float2half(pv.x);
+                    smem_io.in.ei[lt][a0 + j] = __float2half(pv.y);
+                }
             } else {
-                smem_io.in.er[lt][a] = __float2half(0.0f);
-                smem_io.in.ei[lt][a] = __float2half(0.0f);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    smem_io.in.er[lt][a0 + j] = __float2half(0.0f);
+                    smem_io.in.ei[lt][a0 + j] = __float2half(0.0f);
+                }
             }
         }
         __syncthreads();
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
-        using namespace nvcuda;
-        const int t_off = w_t * 16;
-        const int b_off = w_b * 16;
-
         wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_r;
         wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_i;
         wmma::fill_fragment(acc_r, 0.0f);
         wmma::fill_fragment(acc_i, 0.0f);
 
         #pragma unroll
-        for (int k = 0; k < N_ELEM; k += 16) {
+        for (int kt = 0; kt < K_TILES; ++kt) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_er;
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_ei;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_wr;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_wi;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_wi_neg;
+            wmma::load_matrix_sync(a_er, &smem_io.in.er[t_off][kt * 16], LD_K);
+            wmma::load_matrix_sync(a_ei, &smem_io.in.ei[t_off][kt * 16], LD_K);
 
-            wmma::load_matrix_sync(a_er, &smem_io.in.er[t_off][k], LD_K);
-            wmma::load_matrix_sync(a_ei, &smem_io.in.ei[t_off][k], LD_K);
-            wmma::load_matrix_sync(b_wr, &smem_w.wr[b_off][k], LD_K);
-            wmma::load_matrix_sync(b_wi, &smem_w.wi[b_off][k], LD_K);
-            wmma::load_matrix_sync(b_wi_neg, &smem_w.wi_neg[b_off][k], LD_K);
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_wi_neg = b_wi[kt];
+            #pragma unroll
+            for (int j = 0; j < b_wi_neg.num_elements; ++j) {
+                b_wi_neg.x[j] = __hneg(b_wi_neg.x[j]);
+            }
 
-            wmma::mma_sync(acc_r, a_er, b_wr, acc_r);
+            wmma::mma_sync(acc_r, a_er, b_wr[kt], acc_r);
             wmma::mma_sync(acc_r, a_ei, b_wi_neg, acc_r);
-            wmma::mma_sync(acc_i, a_er, b_wi, acc_i);
-            wmma::mma_sync(acc_i, a_ei, b_wr, acc_i);
+            wmma::mma_sync(acc_i, a_er, b_wi[kt], acc_i);
+            wmma::mma_sync(acc_i, a_ei, b_wr[kt], acc_i);
         }
 
         __syncthreads();
@@ -1471,21 +1667,26 @@ direct_beamformer_wmma_kernel(
         wmma::store_matrix_sync(&smem_io.out.i[t_off][b_off], acc_i, B_TILE, wmma::mem_row_major);
         __syncthreads();
 
-        // 3. Coalesced store of formed float2 beam voltages
+        // 3. Coalesced store of formed complex beam voltages (FP32 or fused FP16)
         #pragma unroll
         for (int iter = 0; iter < 8; ++iter) {
-            const int flat = tid + iter * 256;
-            const int lt = flat >> 6;
-            const int lb = flat & 63;
+            const int flat = tid + iter * BLOCK_THREADS;
+            const int lt = flat >> B_SHIFT;
+            const int lb = flat & (B_TILE - 1);
             const std::size_t tg = t0 + static_cast<std::size_t>(lt);
             const std::size_t bg = b0 + static_cast<std::size_t>(lb);
             if (tg < n_time && bg < active_beams) {
-                voltages[(tg * out_row_stride) + f * max_beams_stride + bg] =
-                    make_float2(smem_io.out.r[lt][lb], smem_io.out.i[lt][lb]);
+                const std::size_t dst_idx = (tg * out_row_stride) + f * max_beams_stride + bg;
+                if (output_fp16) {
+                    reinterpret_cast<__half2*>(voltages_out)[dst_idx] =
+                        __float22half2_rn(make_float2(smem_io.out.r[lt][lb], smem_io.out.i[lt][lb]));
+                } else {
+                    reinterpret_cast<float2*>(voltages_out)[dst_idx] =
+                        make_float2(smem_io.out.r[lt][lb], smem_io.out.i[lt][lb]);
+                }
             }
         }
 #else
-        // Pre-Volta scalar fallback (writes directly to voltages without aliasing smem_io.out)
         if (tid < T_TILE) {
             const int lt = tid;
             const std::size_t tg = t0 + static_cast<std::size_t>(lt);
@@ -1502,8 +1703,13 @@ direct_beamformer_wmma_kernel(
                             sr = fmaf(wx, ex, fmaf(-wy, ey, sr));
                             si = fmaf(wx, ey, fmaf(wy, ex, si));
                         }
-                        voltages[(tg * out_row_stride) + f * max_beams_stride + bg] =
-                            make_float2(sr, si);
+                        const std::size_t dst_idx = (tg * out_row_stride) + f * max_beams_stride + bg;
+                        if (output_fp16) {
+                            reinterpret_cast<__half2*>(voltages_out)[dst_idx] =
+                                __float22half2_rn(make_float2(sr, si));
+                        } else {
+                            reinterpret_cast<float2*>(voltages_out)[dst_idx] = make_float2(sr, si);
+                        }
                     }
                 }
             }
@@ -1809,11 +2015,13 @@ void set_l2_persisting_weights_policy(cudaStream_t stream, const void* ptr, std:
 #endif
 }
 
-void launch_direct_beamformer(
+namespace {
+
+void launch_direct_beamformer_impl(
     const int4x2_t* d_packed,
     const float2* d_weights,
     const float2* d_step_weights,
-    float2* d_voltages,
+    void* d_voltages_out,
     std::size_t n_time,
     std::size_t n_freq,
     std::size_t n_ant,
@@ -1826,7 +2034,8 @@ void launch_direct_beamformer(
     std::size_t n_pol,
     DirectPolLayout pol_layout,
     DirectInputFormat input_format,
-    bool enable_tensor_core) {
+    bool enable_tensor_core,
+    bool output_fp16) {
 
     if (num_active_beams == 0) return;
 
@@ -1836,24 +2045,39 @@ void launch_direct_beamformer(
     const auto* packed_bytes = reinterpret_cast<const std::uint8_t*>(d_packed);
     const bool interpolate = (d_step_weights != nullptr);
 
-    // Dispatch Blackwell/Volta+ Tensor Core WMMA kernel for stationary/large-beam regimes (GPU-4.2)
+    // Dispatch Blackwell/Volta+ Tensor Core WMMA kernel for stationary/large-beam regimes
     if (enable_tensor_core && !interpolate && n_pol == 1 && n_elem == 64
-        && active_beams >= 16 && n_time >= 16 && (n_time % 16 == 0)) {
-        const dim3 grid_wmma(static_cast<unsigned int>((n_time + 255) / 256),
-                             static_cast<unsigned int>(n_freq),
-                             static_cast<unsigned int>((active_beams + 63) / 64));
+        && active_beams >= 8 && n_time >= 16) {
+        auto launch_wmma = [&](auto fmt_tag, auto b_tile_tag) {
+            constexpr DirectInputFormat F_O = decltype(fmt_tag)::value;
+            constexpr int BT = decltype(b_tile_tag)::value;
+            const dim3 grid_wmma(
+                static_cast<unsigned int>((n_time + 255) / 256),
+                static_cast<unsigned int>(n_freq),
+                static_cast<unsigned int>((active_beams + BT - 1) / BT));
+            direct_beamformer_wmma_kernel<F_O, BT>
+                <<<grid_wmma, BT * 4, 0, stream>>>(
+                    d_voltages_out, d_weights, packed_bytes, n_time, n_freq, active_beams,
+                    stride_beams, output_fp16);
+        };
+        auto dispatch_wmma_tile = [&](auto fmt_tag) {
+            if (active_beams <= 16) {
+                launch_wmma(fmt_tag, std::integral_constant<int, 16>{});
+            } else if (active_beams <= 32) {
+                launch_wmma(fmt_tag, std::integral_constant<int, 32>{});
+            } else {
+                launch_wmma(fmt_tag, std::integral_constant<int, 64>{});
+            }
+        };
         if (input_format == DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET) {
-            direct_beamformer_wmma_kernel<DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET>
-                <<<grid_wmma, 256, 0, stream>>>(
-                    d_voltages, d_weights, packed_bytes, n_time, n_freq, active_beams, stride_beams);
+            dispatch_wmma_tile(
+                std::integral_constant<DirectInputFormat, DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET>{});
         } else if (input_format == DirectInputFormat::INT4X2_SWAPPED) {
-            direct_beamformer_wmma_kernel<DirectInputFormat::INT4X2_SWAPPED>
-                <<<grid_wmma, 256, 0, stream>>>(
-                    d_voltages, d_weights, packed_bytes, n_time, n_freq, active_beams, stride_beams);
+            dispatch_wmma_tile(
+                std::integral_constant<DirectInputFormat, DirectInputFormat::INT4X2_SWAPPED>{});
         } else {
-            direct_beamformer_wmma_kernel<DirectInputFormat::INT4X2>
-                <<<grid_wmma, 256, 0, stream>>>(
-                    d_voltages, d_weights, packed_bytes, n_time, n_freq, active_beams, stride_beams);
+            dispatch_wmma_tile(
+                std::integral_constant<DirectInputFormat, DirectInputFormat::INT4X2>{});
         }
         CHECK_CUDA_ERROR_NON_OO(cudaGetLastError());
         return;
@@ -1866,7 +2090,7 @@ void launch_direct_beamformer(
         b_tile = (n_elem <= 256) ? 2 : 1;
     }
 
-    const bool use_coop_smem = (active_beams >= 2 * b_tile) && (n_elem >= 128);
+    const bool use_coop_smem = (active_beams >= 2 * b_tile) && (n_elem >= 64);
 
     constexpr int WARPS_PER_BLOCK = 4;
     const std::size_t num_chunks = (n_time + time_chunk_size - 1) / time_chunk_size;
@@ -1899,16 +2123,23 @@ void launch_direct_beamformer(
         constexpr int T_U = (B_T == 4) ? 4 : 8;
 
         const int t_unroll_sel = (time_unroll >= 8 && B_T <= 2) ? 8 : 4;
-        if (t_unroll_sel == 8 && T_U == 8) {
-            direct_beamformer_blackwell_kernel<N_E, N_P, L_O, B_T, 8, I_P, C_S, F_O>
-                <<<grid_dim, block_dim, 0, stream>>>(
-                    d_voltages, d_weights, d_step_weights, packed_bytes, n_time, n_freq,
-                    time_chunk_size, active_beams, stride_beams, total_work_units);
+        if constexpr (T_U == 8) {
+            if (t_unroll_sel == 8) {
+                direct_beamformer_blackwell_kernel<N_E, N_P, L_O, B_T, 8, I_P, C_S, F_O>
+                    <<<grid_dim, block_dim, 0, stream>>>(
+                        d_voltages_out, d_weights, d_step_weights, packed_bytes, n_time, n_freq,
+                        time_chunk_size, active_beams, stride_beams, total_work_units, output_fp16);
+            } else {
+                direct_beamformer_blackwell_kernel<N_E, N_P, L_O, B_T, 4, I_P, C_S, F_O>
+                    <<<grid_dim, block_dim, 0, stream>>>(
+                        d_voltages_out, d_weights, d_step_weights, packed_bytes, n_time, n_freq,
+                        time_chunk_size, active_beams, stride_beams, total_work_units, output_fp16);
+            }
         } else {
             direct_beamformer_blackwell_kernel<N_E, N_P, L_O, B_T, 4, I_P, C_S, F_O>
                 <<<grid_dim, block_dim, 0, stream>>>(
-                    d_voltages, d_weights, d_step_weights, packed_bytes, n_time, n_freq,
-                    time_chunk_size, active_beams, stride_beams, total_work_units);
+                    d_voltages_out, d_weights, d_step_weights, packed_bytes, n_time, n_freq,
+                    time_chunk_size, active_beams, stride_beams, total_work_units, output_fp16);
         }
     };
 
@@ -1926,8 +2157,12 @@ void launch_direct_beamformer(
     };
 
     auto dispatch_smem = [&](auto elem_tag, auto pol_tag, auto layout_tag, auto b_tile_tag, auto interp_tag) {
-        if (use_coop_smem) {
-            dispatch_fmt(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag, std::true_type{});
+        if constexpr (decltype(elem_tag)::value >= 64) {
+            if (use_coop_smem) {
+                dispatch_fmt(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag, std::true_type{});
+            } else {
+                dispatch_fmt(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag, std::false_type{});
+            }
         } else {
             dispatch_fmt(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag, std::false_type{});
         }
@@ -1942,9 +2177,19 @@ void launch_direct_beamformer(
     };
 
     auto dispatch_b_tile = [&](auto elem_tag, auto pol_tag, auto layout_tag) {
-        if (b_tile == 4) dispatch_interp(elem_tag, pol_tag, layout_tag, std::integral_constant<int, 4>{});
-        else if (b_tile == 2) dispatch_interp(elem_tag, pol_tag, layout_tag, std::integral_constant<int, 2>{});
-        else dispatch_interp(elem_tag, pol_tag, layout_tag, std::integral_constant<int, 1>{});
+        if constexpr (decltype(elem_tag)::value <= 128) {
+            if (b_tile == 4) {
+                dispatch_interp(elem_tag, pol_tag, layout_tag, std::integral_constant<int, 4>{});
+                return;
+            }
+        }
+        if constexpr (decltype(elem_tag)::value <= 256) {
+            if (b_tile == 2) {
+                dispatch_interp(elem_tag, pol_tag, layout_tag, std::integral_constant<int, 2>{});
+                return;
+            }
+        }
+        dispatch_interp(elem_tag, pol_tag, layout_tag, std::integral_constant<int, 1>{});
     };
 
     auto dispatch_pol = [&](auto elem_tag) {
@@ -1971,6 +2216,56 @@ void launch_direct_beamformer(
     }
 
     CHECK_CUDA_ERROR_NON_OO(cudaGetLastError());
+}
+
+} // namespace
+
+void launch_direct_beamformer(
+    const int4x2_t* d_packed,
+    const float2* d_weights,
+    const float2* d_step_weights,
+    float2* d_voltages,
+    std::size_t n_time,
+    std::size_t n_freq,
+    std::size_t n_ant,
+    std::size_t num_active_beams,
+    std::size_t max_beams_stride,
+    std::size_t time_chunk_size,
+    std::size_t time_unroll,
+    std::size_t beam_tile_size,
+    cudaStream_t stream,
+    std::size_t n_pol,
+    DirectPolLayout pol_layout,
+    DirectInputFormat input_format,
+    bool enable_tensor_core) {
+    launch_direct_beamformer_impl(
+        d_packed, d_weights, d_step_weights, d_voltages, n_time, n_freq, n_ant, num_active_beams,
+        max_beams_stride, time_chunk_size, time_unroll, beam_tile_size, stream, n_pol, pol_layout,
+        input_format, enable_tensor_core, false);
+}
+
+void launch_direct_beamformer_fp16(
+    const int4x2_t* d_packed,
+    const float2* d_weights,
+    const float2* d_step_weights,
+    void* d_voltages_fp16,
+    std::size_t n_time,
+    std::size_t n_freq,
+    std::size_t n_ant,
+    std::size_t num_active_beams,
+    std::size_t max_beams_stride,
+    std::size_t time_chunk_size,
+    std::size_t time_unroll,
+    std::size_t beam_tile_size,
+    cudaStream_t stream,
+    std::size_t n_pol,
+    DirectPolLayout pol_layout,
+    DirectInputFormat input_format,
+    bool enable_tensor_core) {
+    launch_direct_beamformer_impl(
+        d_packed, d_weights, d_step_weights, d_voltages_fp16, n_time, n_freq, n_ant,
+        num_active_beams, max_beams_stride, time_chunk_size, time_unroll, beam_tile_size, stream,
+        n_pol, pol_layout, input_format, enable_tensor_core, true);
 }
 
 void launch_generate_steering_weights_tapered(
@@ -2033,6 +2328,38 @@ void launch_generate_steering_weights_tapered(
                 n_time, bislc_diag_loading, beam_calibration_mask);
         }
     }
+}
+
+void launch_apply_klt_spatial_filter_weights(
+    float2* d_weights,
+    const DirectDirection3D* d_directions_start,
+    const double* d_wavenumbers,
+    const float3* d_antenna_positions,
+    const float* d_norm_taper,
+    const float2* d_calibration_gains,
+    const float2* d_spatial_operators,
+    const std::uint8_t* d_spatial_active,
+    std::size_t num_beams,
+    std::size_t n_freq,
+    std::size_t n_elem,
+    float max_wng_linear,
+    cudaStream_t stream,
+    std::uint64_t beam_calibration_mask) {
+
+    if (!d_weights || !d_directions_start || !d_wavenumbers || !d_antenna_positions
+        || !d_spatial_operators || num_beams == 0 || n_freq == 0 || n_elem == 0) {
+        return;
+    }
+
+    constexpr int BLOCK_THREADS = 128;
+    const dim3 grid(static_cast<unsigned int>(num_beams), static_cast<unsigned int>(n_freq));
+    const std::size_t smem_bytes = 2 * n_elem * sizeof(float2);
+    apply_klt_spatial_filter_weights_kernel<BLOCK_THREADS>
+        <<<grid, BLOCK_THREADS, smem_bytes, stream>>>(
+            d_weights, d_directions_start, d_wavenumbers, d_antenna_positions, d_norm_taper,
+            d_calibration_gains, d_spatial_operators, d_spatial_active, num_beams, n_freq, n_elem,
+            max_wng_linear, beam_calibration_mask);
+    CHECK_CUDA_ERROR_NON_OO(cudaGetLastError());
 }
 
 void launch_generate_steering_weights(
@@ -2112,9 +2439,9 @@ void launch_precompute_sky_grid(
         nullptr, d_calibration_gains, num_grid_points, n_freq, n_elem, stream);
 }
 
-template <int BLOCK_THREADS = 256>
+template <int BLOCK_THREADS = 256, bool INPUT_FP16 = false>
 __global__ void reduce_beam_power_kernel(
-    const float2* __restrict__ voltages,
+    const void* __restrict__ voltages_in,
     float* __restrict__ power,
     std::size_t n_time,
     std::size_t n_freq,
@@ -2142,15 +2469,48 @@ __global__ void reduce_beam_power_kernel(
     const bool use_mask = (d_rfi_mask != nullptr && n_chunks > 0 && chunk_size > 0);
 
     float thread_sum = 0.0f;
-    for (std::size_t t = threadIdx.x; t < n_time; t += blockDim.x) {
-        if (use_mask && d_rfi_mask[(t / chunk_size) * n_freq + f] != 0) {
-            continue;
+    std::size_t valid_samples = 0;
+
+    auto accumulate_sample = [&](std::size_t t_idx) {
+        const std::size_t off = t_idx * t_stride + tf_base;
+        if constexpr (INPUT_FP16) {
+            const __half2* v_ptr = reinterpret_cast<const __half2*>(voltages_in) + off;
+            #pragma unroll
+            for (std::size_t p = 0; p < n_pol; ++p) {
+                const float2 v = __half22float2(v_ptr[p]);
+                thread_sum = fmaf(v.x, v.x, fmaf(v.y, v.y, thread_sum));
+            }
+        } else {
+            const float2* v_ptr = reinterpret_cast<const float2*>(voltages_in) + off;
+            #pragma unroll
+            for (std::size_t p = 0; p < n_pol; ++p) {
+                const float2 v = v_ptr[p];
+                thread_sum = fmaf(v.x, v.x, fmaf(v.y, v.y, thread_sum));
+            }
         }
-        const float2* v_ptr = voltages + t * t_stride + tf_base;
-        #pragma unroll
-        for (std::size_t p = 0; p < n_pol; ++p) {
-            float2 v = v_ptr[p];
-            thread_sum = fmaf(v.x, v.x, fmaf(v.y, v.y, thread_sum));
+    };
+
+    if (!use_mask) {
+        valid_samples = n_time;
+        for (std::size_t t = threadIdx.x; t < n_time; t += blockDim.x) {
+            accumulate_sample(t);
+        }
+    } else {
+        // Loop by RFI chunk so there is zero per-sample t / chunk_size division and single-pass valid counting.
+        for (std::size_t c = 0; c < n_chunks; ++c) {
+            if (__ldg(&d_rfi_mask[c * n_freq + f]) != 0) {
+                continue;
+            }
+            const std::size_t c_start = c * chunk_size;
+            const std::size_t c_end =
+                (c_start + chunk_size < n_time) ? (c_start + chunk_size) : n_time;
+            if (c_end <= c_start) {
+                continue;
+            }
+            valid_samples += (c_end - c_start);
+            for (std::size_t t = c_start + threadIdx.x; t < c_end; t += blockDim.x) {
+                accumulate_sample(t);
+            }
         }
     }
 
@@ -2180,24 +2540,39 @@ __global__ void reduce_beam_power_kernel(
             block_sum += __shfl_down_sync(0xffffffff, block_sum, offset);
         }
         if (lane == 0) {
-            float inv_time = 0.0f;
-            if (use_mask) {
-                std::size_t valid_samples = 0;
-                for (std::size_t c = 0; c < n_chunks; ++c) {
-                    if (d_rfi_mask[c * n_freq + f] == 0) {
-                        const std::size_t c_start = c * chunk_size;
-                        const std::size_t c_end = (c_start + chunk_size < n_time) ? (c_start + chunk_size) : n_time;
-                        valid_samples += (c_end > c_start) ? (c_end - c_start) : 0;
-                    }
-                }
-                inv_time = (valid_samples > 0) ? (1.0f / static_cast<float>(valid_samples)) : 0.0f;
-            } else {
-                inv_time = (n_time > 0) ? (1.0f / static_cast<float>(n_time)) : 0.0f;
-            }
+            const float inv_time =
+                (valid_samples > 0) ? (1.0f / static_cast<float>(valid_samples)) : 0.0f;
             power[b * n_freq + f] = block_sum * inv_time;
         }
     }
 }
+
+namespace {
+
+template <bool INPUT_FP16>
+void launch_reduce_beam_power_impl(
+    const void* d_voltages_in,
+    float* d_power,
+    std::size_t n_time,
+    std::size_t n_freq,
+    std::size_t active_beams,
+    std::size_t max_beams_stride,
+    cudaStream_t stream,
+    std::size_t n_pol,
+    const std::uint8_t* d_rfi_mask,
+    std::size_t chunk_size) {
+
+    if (max_beams_stride == 0 || n_freq == 0 || d_voltages_in == nullptr || d_power == nullptr) return;
+    const dim3 grid(static_cast<unsigned int>(max_beams_stride), static_cast<unsigned int>(n_freq));
+    constexpr int BLOCK_THREADS = 256;
+    const std::size_t n_chunks = (chunk_size > 0) ? ((n_time + chunk_size - 1) / chunk_size) : 0;
+    reduce_beam_power_kernel<BLOCK_THREADS, INPUT_FP16><<<grid, BLOCK_THREADS, 0, stream>>>(
+        d_voltages_in, d_power, n_time, n_freq, active_beams, max_beams_stride, n_pol,
+        d_rfi_mask, chunk_size, n_chunks);
+    CHECK_CUDA_ERROR_NON_OO(cudaGetLastError());
+}
+
+} // namespace
 
 void launch_reduce_beam_power(
     const float2* d_voltages,
@@ -2209,15 +2584,26 @@ void launch_reduce_beam_power(
     cudaStream_t stream,
     std::size_t n_pol,
     const std::uint8_t* d_rfi_mask,
-    std::size_t chunk_size)
-{
-    if (max_beams_stride == 0 || n_freq == 0 || d_voltages == nullptr || d_power == nullptr) return;
-    const dim3 grid(static_cast<unsigned int>(max_beams_stride), static_cast<unsigned int>(n_freq));
-    constexpr int BLOCK_THREADS = 256;
-    const std::size_t n_chunks = (chunk_size > 0) ? ((n_time + chunk_size - 1) / chunk_size) : 0;
-    reduce_beam_power_kernel<BLOCK_THREADS><<<grid, BLOCK_THREADS, 0, stream>>>(
-        d_voltages, d_power, n_time, n_freq, active_beams, max_beams_stride, n_pol,
-        d_rfi_mask, chunk_size, n_chunks);
+    std::size_t chunk_size) {
+    launch_reduce_beam_power_impl<false>(
+        d_voltages, d_power, n_time, n_freq, active_beams, max_beams_stride, stream, n_pol,
+        d_rfi_mask, chunk_size);
+}
+
+void launch_reduce_beam_power_fp16(
+    const void* d_voltages_fp16,
+    float* d_power,
+    std::size_t n_time,
+    std::size_t n_freq,
+    std::size_t active_beams,
+    std::size_t max_beams_stride,
+    cudaStream_t stream,
+    std::size_t n_pol,
+    const std::uint8_t* d_rfi_mask,
+    std::size_t chunk_size) {
+    launch_reduce_beam_power_impl<true>(
+        d_voltages_fp16, d_power, n_time, n_freq, active_beams, max_beams_stride, stream, n_pol,
+        d_rfi_mask, chunk_size);
 }
 
 void launch_direct_beamformer_power_only(
