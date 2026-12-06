@@ -701,7 +701,7 @@ __global__ void __launch_bounds__(512, 2) evaluate_rfi_flags_v2_kernel(
         s_chan_burst_sigma[f] = burst_eff_sigma;
         s_chan_freq_z[f] = freq_z;
 
-        const bool contribute_band = (!is_edge && !is_exempt && !is_notched && !is_spatial);
+        const bool contribute_band = (!is_edge && !is_exempt && !is_static_notch && !is_spatial);
         if (contribute_band) {
             atomicAdd(&s_active_freq_count, 1U);
         }
@@ -751,6 +751,38 @@ __global__ void __launch_bounds__(512, 2) evaluate_rfi_flags_v2_kernel(
 
         // Ravi (2026) §4.2-4.3 Multi-Depth Array Autocorrelation SK across depths D in {1, 4, 16, nc}
         if (!is_exempt && enable_multidepth_sk && has_arr_moments && eff_samples_per_chunk >= 4) {
+            // Estimate stationary per-chunk array-SK baseline so correlated sky signals (Sun,
+            // celestial targets) and steady spatial-filter RFI do not trigger impulsive false alarms.
+            float arr_sk_buf[MAX_STACK_CHUNKS];
+            int arr_sk_cnt = 0;
+            const double m1_d = static_cast<double>(eff_samples_per_chunk);
+            for (int c = 0; c < nc; ++c) {
+                const std::size_t idx = static_cast<std::size_t>(c) * n_freq + f;
+                const double s1_c = static_cast<double>(d_chunk_arr_s1[idx]);
+                const double s2_c = static_cast<double>(d_chunk_arr_s2[idx]);
+                if (s1_c <= 0.0)
+                    continue;
+                const double neff_c = fmax(1.0, static_cast<double>(d_chunk_neff[idx]));
+                const double sk1_c = ((m1_d * neff_c + 1.0) / (m1_d - 1.0))
+                                     * ((m1_d * s2_c) / (s1_c * s1_c) - 1.0);
+                arr_sk_buf[arr_sk_cnt++] = static_cast<float>(sk1_c);
+            }
+            float med_arr_sk = 1.0f;
+            float mad_arr_sk = 0.025f;
+            if (arr_sk_cnt >= 3) {
+                float tmp_buf[MAX_STACK_CHUNKS];
+                for (int i = 0; i < arr_sk_cnt; ++i) {
+                    tmp_buf[i] = arr_sk_buf[i];
+                }
+                med_arr_sk = device_median_small(tmp_buf, arr_sk_cnt);
+                for (int i = 0; i < arr_sk_cnt; ++i) {
+                    tmp_buf[i] = fabsf(arr_sk_buf[i] - med_arr_sk);
+                }
+                mad_arr_sk = 1.4826f * device_median_small(tmp_buf, arr_sk_cnt);
+            }
+            const float hi_center = fmaxf(1.0f, med_arr_sk);
+            const float scale_guard = fmaxf(1.0f, med_arr_sk);
+
             const int depths[4] = {1, 4, 16, nc};
             for (int d_i = 0; d_i < 4; ++d_i) {
                 const int D = depths[d_i];
@@ -762,6 +794,7 @@ __global__ void __launch_bounds__(512, 2) evaluate_rfi_flags_v2_kernel(
                 const float n_trials = fmaxf(1.0f, static_cast<float>(n_win * n_f));
                 const float rho_eff =
                     sqrtf(multidepth_rho0 * multidepth_rho0 + 2.0f * logf(n_trials));
+                const float emp_arr_sig = mad_arr_sk / sqrtf(static_cast<float>(D));
 
                 for (int w = 0; w < n_win; ++w) {
                     const int c_lo = w * D;
@@ -794,17 +827,19 @@ __global__ void __launch_bounds__(512, 2) evaluate_rfi_flags_v2_kernel(
                     const double var_d =
                         (2.0 * m_d * m_d * neff * (neff + 1.0))
                         / ((m_d - 1.0) * (m_d * neff + 2.0) * (m_d * neff + 3.0));
-                    const float sig_d =
-                        fmaxf(sqrtf(static_cast<float>(var_d)), fmaxf(s_chan_mad_sk[f], 0.02f));
-                    const float dev = static_cast<float>(sk_d) - 1.0f;
+                    const float sig_d = fmaxf(
+                        scale_guard * sqrtf(static_cast<float>(var_d)),
+                        fmaxf(emp_arr_sig, fmaxf(s_chan_mad_sk[f], 0.025f)));
+                    const float dev_hi = static_cast<float>(sk_d) - hi_center;
+                    const float dev_lo = static_cast<float>(sk_d) - 1.0f;
 
-                    if (dev > rho_eff * sig_d) {
+                    if (dev_hi > rho_eff * sig_d) {
                         s_chan_ext_bits[f] |= RFI_EXT_MULTIDEPTH_SK;
                         for (int c = c_lo; c < c_hi; ++c) {
                             d_chunk_rfi_mask[static_cast<std::size_t>(c) * n_freq + f] |=
                                 RFI_SK_IMPULSIVE;
                         }
-                    } else if (!is_spatial && dev < -rho_eff * sig_d) {
+                    } else if (!is_spatial && dev_lo < -rho_eff * sig_d) {
                         s_chan_ext_bits[f] |= RFI_EXT_MULTIDEPTH_SK;
                         for (int c = c_lo; c < c_hi; ++c) {
                             d_chunk_rfi_mask[static_cast<std::size_t>(c) * n_freq + f] |=

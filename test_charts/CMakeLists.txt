@@ -140,4 +140,17 @@ if(CUDAToolkit_FOUND)
         ${CMAKE_CURRENT_SOURCE_DIR}/../lib/core/errors.c)
     target_link_libraries(test_transient_trigger_multibeam_suite PRIVATE CUDA::cudart Threads::Threads)
     target_include_directories(test_transient_trigger_multibeam_suite PRIVATE ${COMMON_INCLUDE_DIRS})
+
+    # 14. Fast/Slow KLT + Protected Subspace + Literature RFI + Direct Tracker FP16/WMMA Suite
+    add_executable(
+        test_fast_slow_klt_suite
+        test_fast_slow_klt_suite.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/cuda/cudaDirectBeamTracker.cu
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/cuda/cudaRfiMitigation.cu
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/utils/chartsKltSpatialFilter.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/utils/chartsFastSlowBridge.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/core/kotekanLogging.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/core/errors.c)
+    target_link_libraries(test_fast_slow_klt_suite PRIVATE CUDA::cudart Threads::Threads)
+    target_include_directories(test_fast_slow_klt_suite PRIVATE ${COMMON_INCLUDE_DIRS})
 endif()

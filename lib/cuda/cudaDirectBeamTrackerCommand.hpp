@@ -217,6 +217,7 @@ private:
     float _spatial_max_wng_linear = 4.0f;
     std::size_t _spatial_active_count = 0;
     std::uint64_t _published_beams_generation = 0;
+    std::vector<charts_fast_slow::TrackedBeamDirection> _published_beam_dirs;
     std::shared_ptr<const charts_fast_slow::SpatialFilterSnapshot> _spatial_snap;
 
     // Sky grid support

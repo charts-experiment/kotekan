@@ -1649,12 +1649,28 @@ bool cudaDirectBeamTrackerCommand::poll_and_upload_spatial_filter(cudaStream_t s
 
 void cudaDirectBeamTrackerCommand::publish_tracked_beams_if_needed(
     const DirectBeamTrackerConfig& cfg) {
-    if (cfg.config_generation != 0 && _published_beams_generation == cfg.config_generation) {
+    const std::size_t active_beams =
+        std::min(cfg.num_active_beams, static_cast<std::size_t>(_max_beams));
+    bool changed = (_published_beams_generation == 0)
+                   || (_published_beams_generation != cfg.config_generation)
+                   || (_published_beam_dirs.size() != active_beams);
+    if (!changed) {
+        for (std::size_t b = 0; b < active_beams; ++b) {
+            const auto& d = cfg.targets[b].direction;
+            const auto& prev = _published_beam_dirs[b];
+            if (prev.calibrated != cfg.targets[b].calibrated
+                || std::abs(d.x - prev.l) > 1.0e-3f
+                || std::abs(d.y - prev.m) > 1.0e-3f
+                || std::abs(d.z - prev.n) > 1.0e-3f) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (!changed) {
         return;
     }
 
-    const std::size_t active_beams =
-        std::min(cfg.num_active_beams, static_cast<std::size_t>(_max_beams));
     std::vector<charts_fast_slow::TrackedBeamDirection> dirs;
     dirs.reserve(active_beams);
     for (std::size_t b = 0; b < active_beams; ++b) {
@@ -1662,6 +1678,7 @@ void cudaDirectBeamTrackerCommand::publish_tracked_beams_if_needed(
         dirs.push_back(charts_fast_slow::TrackedBeamDirection{d.x, d.y, d.z,
                                                               cfg.targets[b].calibrated});
     }
+    _published_beam_dirs = dirs;
     charts_fast_slow::FastSlowBridge::instance().publish_tracked_beams(_rest_prefix,
                                                                        std::move(dirs));
     _published_beams_generation = cfg.config_generation;

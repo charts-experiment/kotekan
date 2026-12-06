@@ -402,7 +402,7 @@ __global__ void apply_klt_spatial_filter_weights_kernel(
             bool ok = (b_sn > 0.0f && b_dr > 1.0e-12f && denom_mag2 > 1.0e-24f);
             if (ok) {
                 const float wng_amp = (b_sn * b_un) / denom_mag2;
-                ok = isfinite(wng_amp) && (wng_amp <= max_wng_linear);
+                ok = ::isfinite(wng_amp) && (wng_amp <= max_wng_linear);
             }
             if (ok) {
                 s_scale = make_float2((b_sn * b_dr) / denom_mag2, -(b_sn * b_di) / denom_mag2);

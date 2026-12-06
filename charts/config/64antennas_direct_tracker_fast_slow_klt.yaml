@@ -159,11 +159,14 @@ host_valid_counts_buffer_1:
 # ------------------------------------------------------------------------------
 dpdk:
     kotekan_stage: dpdkCore
+    lcore_start_delay: 1
     lcore_cpu_map: [3, 5]
     main_lcore_cpu: 4
     lcore_port_map:
         - [0]
         - [1]
+    pcie_block_list:
+        - "0000:70:00.0"
     max_rx_pkt_len: 9000
     rx_ring_size: 4096
     num_mbufs: 65536
@@ -521,6 +524,8 @@ gpu:
     gpu_0:
         kotekan_stage: cudaProcess
         gpu_id: 0
+        cuda_stream_base: 0
+        num_cuda_streams: 6
         buffer_depth: 3
         commands: *command_list_0
         in_buffers:
@@ -533,6 +538,8 @@ gpu:
     gpu_1:
         kotekan_stage: cudaProcess
         gpu_id: 0
+        cuda_stream_base: 1
+        num_cuda_streams: 6
         buffer_depth: 3
         commands: *command_list_1
         in_buffers:

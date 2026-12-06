@@ -89,9 +89,9 @@ void unpack_astron_scaled(const int64_t* base, int N, int bs, double scale,
                     const std::size_t idx = ((blk * bs + py) * bs + px) * 2;
                     const int ey = ry * bs + py;
                     const int ex = rx * bs + px;
-                    // TCCorrelator stores S_ij = sum conj(v_i) v_j; R_ij = conj(S_ij) = sum v_i conj(v_j).
+                    // After cudaShuffleAstron converts INT4X2_SWAPPED (high=Re, low=Im) to INT4X2 (low=Re, high=Im), TCCorrelator stores R_ij = sum v_i conj(v_j).
                     full[static_cast<std::size_t>(ey) * N + ex] =
-                        cplx(static_cast<double>(base[idx]), -static_cast<double>(base[idx + 1]))
+                        cplx(static_cast<double>(base[idx]), static_cast<double>(base[idx + 1]))
                         * scale;
                     stored[static_cast<std::size_t>(ey) * N + ex] = 1;
                 }
@@ -706,23 +706,6 @@ bool KltSpatialFilterEngine::solve_from_accumulated(
         const double eps = std::max(p_.diagonal_loading, 1.0e-6) * lambda_med;
         const double prot_weight = 1.0 / (lambda_med + eps);
 
-        std::vector<double> sigma_inv(n_comp, 0.0);
-        for (int m = 0; m < n_comp; ++m) {
-            if (m < k_null) {
-                if (p_.mode == SpatialFilterMode::OSP_ONLY || p_.hard_null_rfi_modes) {
-                    sigma_inv[m] = 0.0;
-                } else {
-                    sigma_inv[m] = 1.0 / (std::max(evals[m], 0.0) + eps);
-                }
-            } else {
-                if (p_.mode == SpatialFilterMode::OSP_ONLY) {
-                    sigma_inv[m] = prot_weight;
-                } else {
-                    sigma_inv[m] = 1.0 / (std::max(evals[m], 0.0) + eps);
-                }
-            }
-        }
-
         // Map orthogonal-complement eigenvectors back to normalized full space: U_perp = B * V
         std::vector<cplx> U_perp;
         if (r == 0) {
@@ -740,8 +723,114 @@ bool KltSpatialFilterEngine::solve_from_accumulated(
             }
         }
 
-        // Assemble K_norm = U_perp * diag(sigma_inv) * U_perp^H + prot_weight * Q_prot * Q_prot^H
-        // and rescale K_cal = (lambda_med + eps) * D^-1 K_norm D^-1 so eigenvalues stay O(1) in FP32.
+        // Build HPD background precision matrix K_norm = prot_weight * I_n + sub-threshold whitening.
+        // Protected subspace Q_prot is initialized with prot_weight so bright protected sources
+        // (Sun, tracked beams) never trigger self-nulling.
+        std::vector<cplx> K_norm(static_cast<std::size_t>(n) * n, cplx(0.0, 0.0));
+        for (int i = 0; i < n; ++i) {
+            K_norm[static_cast<std::size_t>(i) * n + i] = cplx(prot_weight, 0.0);
+        }
+        if (p_.mode != SpatialFilterMode::OSP_ONLY) {
+            for (int m = k_null; m < n_comp; ++m) {
+                const double w_m = 1.0 / (std::max(evals[m], 0.0) + eps) - prot_weight;
+                if (std::abs(w_m) <= 1.0e-18) {
+                    continue;
+                }
+                for (int i = 0; i < n; ++i) {
+                    const cplx uim = U_perp[static_cast<std::size_t>(i) * n_comp + m];
+                    K_norm[static_cast<std::size_t>(i) * n + i] +=
+                        cplx(w_m * std::norm(uim), 0.0);
+                    for (int j = i + 1; j < n; ++j) {
+                        const cplx delta_ij =
+                            w_m * uim * std::conj(U_perp[static_cast<std::size_t>(j) * n_comp + m]);
+                        K_norm[static_cast<std::size_t>(i) * n + j] += delta_ij;
+                        K_norm[static_cast<std::size_t>(j) * n + i] += std::conj(delta_ij);
+                    }
+                }
+            }
+        }
+
+        // Reconstruct each full-space RFI mode r_m = sqrt(delta_m) * u_m + Q_prot * Q_prot^H C_norm u_m / sqrt(delta_m)
+        // (C_prot * B = 0 guarantees protected sources contribute 0 to r_m) and apply exact
+        // Sherman-Morrison rank-1 updates so protected beams can cancel off-axis RFI sidelobes.
+        const double inv_gamma =
+            (p_.mode == SpatialFilterMode::OSP_ONLY || p_.hard_null_rfi_modes) ? 1.0e-4 : 1.0;
+        std::vector<cplx> u_m(n), cu(n), alpha_q(r), q_m(n), r_m(n), z_vec(n);
+        for (int m = 0; m < k_null; ++m) {
+            const double delta_m = std::max(evals[m] - lambda_med, 1.0e-12 * lambda_med);
+            const double sqrt_delta = std::sqrt(delta_m);
+            for (int i = 0; i < n; ++i) {
+                u_m[i] = U_perp[static_cast<std::size_t>(i) * n_comp + m];
+                r_m[i] = sqrt_delta * u_m[i];
+            }
+            if (r > 0) {
+                for (int i = 0; i < n; ++i) {
+                    cplx acc(0.0, 0.0);
+                    const cplx* c_row = &C_norm[static_cast<std::size_t>(i) * n];
+                    for (int j = 0; j < n; ++j) {
+                        acc += c_row[j] * u_m[j];
+                    }
+                    cu[i] = acc;
+                }
+                for (int q = 0; q < r; ++q) {
+                    cplx dot(0.0, 0.0);
+                    for (int i = 0; i < n; ++i) {
+                        dot += std::conj(Q_prot[static_cast<std::size_t>(i) * r + q]) * cu[i];
+                    }
+                    alpha_q[q] = dot / sqrt_delta;
+                }
+                double q_norm2 = 0.0;
+                for (int i = 0; i < n; ++i) {
+                    cplx acc(0.0, 0.0);
+                    for (int q = 0; q < r; ++q) {
+                        acc += Q_prot[static_cast<std::size_t>(i) * r + q] * alpha_q[q];
+                    }
+                    q_m[i] = acc;
+                    q_norm2 += std::norm(acc);
+                }
+                const double max_q_norm = 10.0 * sqrt_delta;
+                if (q_norm2 > max_q_norm * max_q_norm && q_norm2 > 0.0) {
+                    const double q_scale = max_q_norm / std::sqrt(q_norm2);
+                    for (int i = 0; i < n; ++i) {
+                        q_m[i] *= q_scale;
+                    }
+                }
+                for (int i = 0; i < n; ++i) {
+                    r_m[i] += q_m[i];
+                }
+            }
+
+            for (int i = 0; i < n; ++i) {
+                cplx acc(0.0, 0.0);
+                const cplx* k_row = &K_norm[static_cast<std::size_t>(i) * n];
+                for (int j = 0; j < n; ++j) {
+                    acc += k_row[j] * r_m[j];
+                }
+                z_vec[i] = acc;
+            }
+            cplx rz(0.0, 0.0);
+            for (int i = 0; i < n; ++i) {
+                rz += std::conj(r_m[i]) * z_vec[i];
+            }
+            const double denom = inv_gamma + rz.real();
+            if (std::isfinite(denom) && denom > 1.0e-18) {
+                const double inv_denom = 1.0 / denom;
+                for (int i = 0; i < n; ++i) {
+                    const cplx zi = z_vec[i];
+                    K_norm[static_cast<std::size_t>(i) * n + i] = cplx(
+                        std::max(0.0, K_norm[static_cast<std::size_t>(i) * n + i].real()
+                                          - inv_denom * std::norm(zi)),
+                        0.0);
+                    for (int j = i + 1; j < n; ++j) {
+                        const cplx upd = inv_denom * zi * std::conj(z_vec[j]);
+                        K_norm[static_cast<std::size_t>(i) * n + j] -= upd;
+                        K_norm[static_cast<std::size_t>(j) * n + i] -= std::conj(upd);
+                    }
+                }
+            }
+        }
+
+        // Rescale K_cal = (lambda_med + eps) * D^-1 K_norm D^-1 so eigenvalues stay O(1) in FP32.
         const double norm_scale = lambda_med + eps;
         std::size_t op_base = static_cast<std::size_t>(f) * N * N * 2;
 
@@ -749,20 +838,8 @@ bool KltSpatialFilterEngine::solve_from_accumulated(
             const int ei = idx[i];
             for (int j = i; j < n; ++j) {
                 const int ej = idx[j];
-                cplx k_norm_ij(0.0, 0.0);
-                for (int m = 0; m < n_comp; ++m) {
-                    if (sigma_inv[m] == 0.0)
-                        continue;
-                    k_norm_ij += sigma_inv[m]
-                                 * U_perp[static_cast<std::size_t>(i) * n_comp + m]
-                                 * std::conj(U_perp[static_cast<std::size_t>(j) * n_comp + m]);
-                }
-                for (int q = 0; q < r; ++q) {
-                    k_norm_ij += prot_weight * Q_prot[static_cast<std::size_t>(i) * r + q]
-                                 * std::conj(Q_prot[static_cast<std::size_t>(j) * r + q]);
-                }
-
-                const cplx k_ij = k_norm_ij * (norm_scale * d_inv[i] * d_inv[j]);
+                const cplx k_ij = K_norm[static_cast<std::size_t>(i) * n + j]
+                                  * (norm_scale * d_inv[i] * d_inv[j]);
                 const std::size_t off_ij = op_base + (static_cast<std::size_t>(ei) * N + ej) * 2;
                 if (i == j) {
                     out_snap.operators_re_im[off_ij] = static_cast<float>(k_ij.real());

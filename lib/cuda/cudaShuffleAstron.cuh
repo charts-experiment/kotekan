@@ -46,6 +46,8 @@ private:
     std::size_t _time_chunk_size = 256;
 
     std::uint64_t _applied_mask_generation = 0;
+    bool _mask_uploaded = false;
+    std::vector<std::uint8_t> _h_antenna_mask;
     std::uint8_t* _d_antenna_mask = nullptr;
 };
 

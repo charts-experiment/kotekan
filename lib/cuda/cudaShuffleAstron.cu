@@ -226,22 +226,24 @@ cudaEvent_t cudaShuffleAstron::execute(cudaPipelineState& pipestate,
         const auto tracker_cfg = kotekan::cudaDirectBeamTrackerCommand::get_shared_config();
         const std::uint64_t combined_gen =
             mask_cfg.mask_generation ^ (tracker_cfg.mask_generation << 16);
-        if (_applied_mask_generation != combined_gen) {
+        if (!_mask_uploaded || _applied_mask_generation != combined_gen) {
             const auto ant_mask = kotekan::cudaAntennaMaskCommand::get_current_mask();
             const auto tracker_mask =
                 kotekan::cudaDirectBeamTrackerCommand::get_shared_antenna_mask();
-            std::vector<std::uint8_t> h_mask(static_cast<std::size_t>(_num_elements), 1U);
+            _h_antenna_mask.assign(static_cast<std::size_t>(_num_elements), 1U);
             for (int e = 0; e < _num_elements && e < static_cast<int>(kotekan::MAX_MASK_ANTENNAS);
                  ++e) {
                 bool alive = (ant_mask[static_cast<std::size_t>(e)] != 0U);
                 if (tracker_cfg.calibration_mask_initialized) {
                     alive = alive && (tracker_mask[static_cast<std::size_t>(e)] != 0U);
                 }
-                h_mask[static_cast<std::size_t>(e)] = alive ? 1U : 0U;
+                _h_antenna_mask[static_cast<std::size_t>(e)] = alive ? 1U : 0U;
             }
-            CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(_d_antenna_mask, h_mask.data(), h_mask.size(),
-                                                    cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(_d_antenna_mask, _h_antenna_mask.data(),
+                                                    _h_antenna_mask.size(), cudaMemcpyHostToDevice,
+                                                    stream));
             _applied_mask_generation = combined_gen;
+            _mask_uploaded = true;
         }
     }
 
