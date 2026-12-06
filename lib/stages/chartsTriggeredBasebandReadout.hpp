@@ -5,8 +5,12 @@
 #include "basebandReadoutManager.hpp"
 #include "json.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -30,6 +34,15 @@ public:
     /// Return stream frontiers and event capture/disk-write status.
     nlohmann::json status();
 
+    /**
+     * @brief Copy selected antennas from consecutive [frequency, raw element] rows.
+     *
+     * Row r of @p dst holds `src[r * elements + elements - 1 - selected[a]]` for each a.
+     * Uses AVX-512 VBMI byte permutes when built for it and @p elements is 64.
+     */
+    static void gather_antennas(uint8_t* dst, const uint8_t* src, size_t rows, int elements,
+                                const std::vector<int>& selected);
+
 private:
     struct RetainedFrame {
         int id;
@@ -45,11 +58,18 @@ private:
         int output_id = 0;
         std::deque<RetainedFrame> frames;
         bool running = true;
+        /// Input frame being copied without the lock; ingest defers releasing it.
+        int copying = -1;
+        bool release_copied = false;
     };
 
     void ingest(size_t stream);
+    void release(Stream& stream, int frame_id);
     void readout();
     void extract(kotekan::basebandDumpStatus&, std::mutex&);
+    void extract_stream(size_t index, kotekan::basebandDumpStatus& event, std::mutex& event_mutex,
+                        std::chrono::steady_clock::time_point deadline, std::atomic<bool>& abort,
+                        std::exception_ptr& error);
     void fail(kotekan::basebandDumpStatus&, std::mutex&, const std::string&);
 
     int64_t samples_per_frame;

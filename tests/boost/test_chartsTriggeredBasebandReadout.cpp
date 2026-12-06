@@ -339,3 +339,26 @@ BOOST_AUTO_TEST_CASE(writer_failure_does_not_stop_input_or_subsequent_captures) 
     p.inspect(2, 12, 2);
     BOOST_CHECK_EQUAL(p.correlation_frames, 4);
 }
+
+BOOST_AUTO_TEST_CASE(gather_matches_raw_element_order_for_64_elements) {
+    // 64 raw elements per row takes the AVX-512 path when the build supports it.
+    const size_t rows = 1001;
+    std::vector<uint8_t> src(rows * 64);
+    for (size_t i = 0; i < src.size(); ++i)
+        src[i] = (i * 131 + 7) & 255;
+    std::vector<int> all(64);
+    for (int a = 0; a < 64; ++a)
+        all[a] = 63 - a;
+    const std::vector<std::vector<int>> selections = {
+        {0, 1, 2, 3, 4, 5, 6, 7, 32, 33, 34, 35, 36, 37, 38, 61}, {63, 0, 17}, all};
+    for (const auto& selected : selections) {
+        // Trailing guard bytes catch stores past the last row.
+        std::vector<uint8_t> dst(rows * selected.size() + 64, 0xAA);
+        chartsTriggeredBasebandReadout::gather_antennas(dst.data(), src.data(), rows, 64, selected);
+        for (size_t row = 0; row < rows; ++row)
+            for (size_t a = 0; a < selected.size(); ++a)
+                BOOST_REQUIRE_EQUAL(dst[row * selected.size() + a], src[row * 64 + 63 - selected[a]]);
+        for (size_t i = rows * selected.size(); i < dst.size(); ++i)
+            BOOST_REQUIRE_EQUAL(dst[i], 0xAA);
+    }
+}

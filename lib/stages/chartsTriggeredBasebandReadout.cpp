@@ -10,7 +10,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
+#include <immintrin.h>
 #include <limits>
+#include <pthread.h>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -246,12 +249,12 @@ void chartsTriggeredBasebandReadout::ingest(size_t index) {
             // Sequence resets invalidate retained history, not an unrelated correlation consumer.
             if (!stream.frames.empty() && meta->get_fpga_seq_num() <= stream.frames.back().start) {
                 for (const auto& frame : stream.frames)
-                    stream.input->mark_frame_empty(unique_name, frame.id);
+                    release(stream, frame.id);
                 stream.frames.clear();
             }
             stream.frames.push_back({id, meta->get_fpga_seq_num()});
             if (stream.frames.size() > static_cast<size_t>(retained_frames)) {
-                stream.input->mark_frame_empty(unique_name, stream.frames.front().id);
+                release(stream, stream.frames.front().id);
                 stream.frames.pop_front();
             }
         }
@@ -259,15 +262,26 @@ void chartsTriggeredBasebandReadout::ingest(size_t index) {
         id = (id + 1) % stream.input->num_frames;
     }
     {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);
         stream.running = false;
         accepting = false;
+        // Do not unregister while the readout still copies from this input.
+        while (stream.copying >= 0)
+            data_ready.wait(lock);
         for (const auto& frame : stream.frames)
             stream.input->mark_frame_empty(unique_name, frame.id);
         stream.frames.clear();
     }
     stream.input->unregister_consumer(unique_name, true);
     data_ready.notify_all();
+}
+
+void chartsTriggeredBasebandReadout::release(Stream& stream, int frame_id) {
+    // Called with the lock held. A frame still being copied is released by the readout.
+    if (frame_id == stream.copying)
+        stream.release_copied = true;
+    else
+        stream.input->mark_frame_empty(unique_name, frame_id);
 }
 
 void chartsTriggeredBasebandReadout::main_thread() {
@@ -311,7 +325,6 @@ void chartsTriggeredBasebandReadout::readout() {
 
 void chartsTriggeredBasebandReadout::extract(basebandDumpStatus& event, std::mutex& event_mutex) {
     const auto request = event.request;
-    const int64_t end = request.start_fpga + request.length_fpga;
     size_t total_stride = 0;
     for (const auto& stream : streams)
         total_stride += stream.output_stride;
@@ -324,103 +337,165 @@ void chartsTriggeredBasebandReadout::extract(basebandDumpStatus& event, std::mut
             std::chrono::system_clock::now());
     }
     const auto deadline = std::chrono::steady_clock::now()
-                          + std::chrono::duration<double>(request.length_fpga / spectrum_rate
-                                                          + capture_timeout);
-    std::vector<int64_t> cursor(streams.size(), request.start_fpga);
-    std::vector<int64_t> filled(streams.size(), 0);
-    std::vector<uint8_t*> outputs(streams.size(), nullptr);
-    size_t remaining = streams.size();
-    while (remaining) {
-        if (stop_thread)
-            throw std::runtime_error("capture cancelled during shutdown");
-        if (std::chrono::steady_clock::now() >= deadline)
-            throw std::runtime_error("timed out waiting for requested spectra");
-        bool progressed = false;
-        for (size_t i = 0; i < streams.size(); ++i) {
-            if (cursor[i] == end)
-                continue;
-            auto& stream = streams[i];
-            std::unique_lock<std::mutex> lock(mutex);
-            if (!stream.running)
-                throw std::runtime_error("input stream stopped before capture completed");
-            auto frame = std::find_if(stream.frames.begin(), stream.frames.end(), [&](const RetainedFrame& f) {
-                return f.start <= cursor[i] && cursor[i] < f.start + samples_per_frame;
-            });
-            if (frame == stream.frames.end()) {
-                if (!stream.frames.empty() && cursor[i] < stream.frames.back().start + samples_per_frame)
-                    throw std::runtime_error("requested spectra expired or input has a sequence gap");
-                continue;
+                          + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                              std::chrono::duration<double>(request.length_fpga / spectrum_rate
+                                                            + capture_timeout));
+    // One worker per stream: a single core cannot copy all frequencies in real time.
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    for (int core : get_cpu_affinity())
+        CPU_SET(core, &cpuset);
+    std::atomic<bool> abort{false};
+    std::vector<std::exception_ptr> errors(streams.size());
+    std::vector<std::thread> workers;
+    for (size_t i = 0; i < streams.size(); ++i) {
+        workers.emplace_back(&chartsTriggeredBasebandReadout::extract_stream, this, i,
+                             std::ref(event), std::ref(event_mutex), deadline, std::ref(abort),
+                             std::ref(errors[i]));
+        pthread_setaffinity_np(workers.back().native_handle(), sizeof(cpu_set_t), &cpuset);
+    }
+    for (auto& worker : workers)
+        worker.join();
+    for (const auto& error : errors) {
+        if (error)
+            std::rethrow_exception(error);
+    }
+}
+
+void chartsTriggeredBasebandReadout::extract_stream(size_t index, basebandDumpStatus& event,
+                                                    std::mutex& event_mutex,
+                                                    std::chrono::steady_clock::time_point deadline,
+                                                    std::atomic<bool>& abort,
+                                                    std::exception_ptr& error) {
+    auto& stream = streams[index];
+    const auto request = event.request;
+    const int64_t end = request.start_fpga + request.length_fpga;
+    int64_t cursor = request.start_fpga;
+    int64_t filled = 0;
+    uint8_t* output = nullptr;
+    try {
+        while (cursor != end) {
+            if (stop_thread)
+                throw std::runtime_error("capture cancelled during shutdown");
+            if (abort)
+                return;
+            if (std::chrono::steady_clock::now() >= deadline)
+                throw std::runtime_error("timed out waiting for requested spectra");
+            {
+                std::lock_guard<std::mutex> lock(event_mutex);
+                if (event.state == basebandDumpStatus::State::ERROR)
+                    return; // The disk writer has reported a failure.
             }
-            const auto input_meta = get_charts_metadata(stream.input, frame->id);
-            const int64_t offset = cursor[i] - frame->start;
-            if (!outputs[i]) {
-                // Never wait on disk while retaining the input buffer lock.
-                if (!stream.output->is_frame_empty(stream.output_id))
-                    throw std::runtime_error("baseband output full; capture incomplete");
-                outputs[i] = stream.output->wait_for_empty_frame(unique_name, stream.output_id);
-                if (!outputs[i])
-                    throw std::runtime_error("baseband output shutting down");
-                stream.output->allocate_new_metadata_object(stream.output_id);
-                auto meta = std::static_pointer_cast<BasebandMetadata>(stream.output->get_metadata(stream.output_id));
-                meta->event_id = request.event_id;
-                meta->freq_id = stream.freq_id;
-                meta->event_start_fpga = request.start_fpga;
-                meta->event_end_fpga = end;
-                // CHARTS time0_fpga is Unix microseconds at the input frame start.
-                meta->time0_fpga = input_meta->get_time0_fpga()
-                    + std::llround(offset * 1e6 / spectrum_rate);
-                meta->time0_ctime = meta->time0_fpga / 1e6;
-                meta->time0_ctime_offset = 0;
-                meta->first_packet_recv_time = 0;
-                meta->frame_fpga_seq = cursor[i];
-                meta->valid_to = 0;
-                meta->fpga0_ns = 0;
-                meta->num_elements = selected_antennas.size();
-                meta->reserved = -1;
-            }
-            // Bound lock hold time even when input frames contain many spectra.
-            const int64_t count = std::min({end - cursor[i], samples_per_frame - offset,
-                                           output_spectra - filled[i], int64_t(4096)});
-            const uint8_t* source = stream.input->frames[frame->id] + offset * stream.input_stride;
-            uint8_t* destination = outputs[i] + filled[i] * stream.output_stride;
-            for (int64_t t = 0; t < count; ++t) {
-                for (size_t f = 0; f < stream.frequencies; ++f) {
-                    for (size_t a = 0; a < selected_antennas.size(); ++a)
-                        destination[t * stream.output_stride + f * selected_antennas.size() + a]
-                            = source[t * stream.input_stride + f * elements
-                                     + elements - 1 - selected_antennas[a]];
+            int64_t count;
+            const uint8_t* source;
+            uint8_t* destination;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                if (!stream.running)
+                    throw std::runtime_error("input stream stopped before capture completed");
+                auto frame = std::find_if(stream.frames.begin(), stream.frames.end(),
+                                          [&](const RetainedFrame& f) {
+                                              return f.start <= cursor
+                                                     && cursor < f.start + samples_per_frame;
+                                          });
+                if (frame == stream.frames.end()) {
+                    if (!stream.frames.empty()
+                        && cursor < stream.frames.back().start + samples_per_frame)
+                        throw std::runtime_error(
+                            "requested spectra expired or input has a sequence gap");
+                    data_ready.wait_for(lock, std::chrono::milliseconds(20));
+                    continue;
                 }
+                const auto input_meta = get_charts_metadata(stream.input, frame->id);
+                const int64_t offset = cursor - frame->start;
+                if (!output) {
+                    // Never wait on disk while retaining the input buffer lock.
+                    if (!stream.output->is_frame_empty(stream.output_id))
+                        throw std::runtime_error("baseband output full; capture incomplete");
+                    output = stream.output->wait_for_empty_frame(unique_name, stream.output_id);
+                    if (!output)
+                        throw std::runtime_error("baseband output shutting down");
+                    stream.output->allocate_new_metadata_object(stream.output_id);
+                    auto meta = std::static_pointer_cast<BasebandMetadata>(
+                        stream.output->get_metadata(stream.output_id));
+                    meta->event_id = request.event_id;
+                    meta->freq_id = stream.freq_id;
+                    meta->event_start_fpga = request.start_fpga;
+                    meta->event_end_fpga = end;
+                    // CHARTS time0_fpga is Unix microseconds at the input frame start.
+                    meta->time0_fpga =
+                        input_meta->get_time0_fpga() + std::llround(offset * 1e6 / spectrum_rate);
+                    meta->time0_ctime = meta->time0_fpga / 1e6;
+                    meta->time0_ctime_offset = 0;
+                    meta->first_packet_recv_time = 0;
+                    meta->frame_fpga_seq = cursor;
+                    meta->valid_to = 0;
+                    meta->fpga0_ns = 0;
+                    meta->num_elements = selected_antennas.size();
+                    meta->reserved = -1;
+                }
+                // Bound how long one input frame stays pinned.
+                count = std::min(
+                    {end - cursor, samples_per_frame - offset, output_spectra - filled, int64_t(4096)});
+                source = stream.input->frames[frame->id] + offset * stream.input_stride;
+                destination = output + filled * stream.output_stride;
+                stream.copying = frame->id;
             }
-            cursor[i] += count;
-            filled[i] += count;
-            const bool last = cursor[i] == end;
-            if (filled[i] == output_spectra || last) {
-                auto meta = std::static_pointer_cast<BasebandMetadata>(stream.output->get_metadata(stream.output_id));
-                meta->valid_to = filled[i];
-                if (filled[i] < output_spectra)
-                    std::memset(outputs[i] + filled[i] * stream.output_stride, 0,
-                                (output_spectra - filled[i]) * stream.output_stride);
+            // Copy without the lock so ingest and the REST status are not blocked.
+            gather_antennas(destination, source, count * stream.frequencies, elements,
+                            selected_antennas);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (stream.release_copied)
+                    stream.input->mark_frame_empty(unique_name, stream.copying);
+                stream.release_copied = false;
+                stream.copying = -1;
+            }
+            data_ready.notify_all();
+            cursor += count;
+            filled += count;
+            if (filled == output_spectra || cursor == end) {
+                auto meta = std::static_pointer_cast<BasebandMetadata>(
+                    stream.output->get_metadata(stream.output_id));
+                meta->valid_to = filled;
+                if (filled < output_spectra)
+                    std::memset(output + filled * stream.output_stride, 0,
+                                (output_spectra - filled) * stream.output_stride);
                 {
                     std::lock_guard<std::mutex> event_lock(event_mutex);
-                    event.bytes_staged += filled[i] * stream.output_stride;
+                    event.bytes_staged += filled * stream.output_stride;
                 }
                 stream.output->mark_frame_full(unique_name, stream.output_id);
                 stream.output_id = (stream.output_id + 1) % stream.output->num_frames;
-                outputs[i] = nullptr;
-                filled[i] = 0;
-                if (last)
-                    --remaining;
+                output = nullptr;
+                filled = 0;
             }
-            progressed = true;
         }
-        if (!progressed) {
-            std::unique_lock<std::mutex> lock(mutex);
-            data_ready.wait_for(lock, std::chrono::milliseconds(20));
-        }
-        {
-            std::lock_guard<std::mutex> lock(event_mutex);
-            if (event.state == basebandDumpStatus::State::ERROR)
-                return; // The disk writer has reported a failure.
-        }
+    } catch (...) {
+        error = std::current_exception();
+        abort = true;
     }
+}
+
+void chartsTriggeredBasebandReadout::gather_antennas(uint8_t* dst, const uint8_t* src, size_t rows,
+                                                     int elements,
+                                                     const std::vector<int>& selected) {
+    const size_t count = selected.size();
+#ifdef __AVX512VBMI__
+    if (elements == 64) {
+        alignas(64) uint8_t lanes[64] = {};
+        for (size_t a = 0; a < count; ++a)
+            lanes[a] = static_cast<uint8_t>(63 - selected[a]);
+        const __m512i index = _mm512_load_si512(lanes);
+        const __mmask64 keep = count == 64 ? ~__mmask64(0) : (__mmask64(1) << count) - 1;
+        for (size_t row = 0; row < rows; ++row) {
+            const __m512i raw = _mm512_loadu_si512(src + row * 64);
+            _mm512_mask_storeu_epi8(dst + row * count, keep, _mm512_permutexvar_epi8(index, raw));
+        }
+        return;
+    }
+#endif
+    for (size_t row = 0; row < rows; ++row)
+        for (size_t a = 0; a < count; ++a)
+            dst[row * count + a] = src[row * elements + elements - 1 - selected[a]];
 }
