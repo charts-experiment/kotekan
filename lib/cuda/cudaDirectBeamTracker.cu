@@ -872,8 +872,7 @@ template <
     int TIME_UNROLL,
     bool INTERPOLATE,
     bool COOPERATIVE_SMEM,
-    DirectInputFormat INPUT_FMT = DirectInputFormat::INT4X2,
-    bool OUTPUT_FP16 = false>
+    DirectInputFormat INPUT_FMT = DirectInputFormat::INT4X2>
 __global__ void __launch_bounds__(128, 4)
 direct_beamformer_blackwell_kernel(
     void* __restrict__ voltages_out,
@@ -885,7 +884,8 @@ direct_beamformer_blackwell_kernel(
     const std::size_t time_chunk_size,
     const std::size_t num_active_beams,
     const std::size_t max_beams_stride,
-    const std::size_t total_work_units) {
+    const std::size_t total_work_units,
+    const bool output_fp16) {
 
     constexpr int WARPS_PER_BLOCK = 4;
     constexpr unsigned int ELEM_PER_LANE = static_cast<unsigned int>(N_ELEM / 32);
@@ -1101,7 +1101,7 @@ direct_beamformer_blackwell_kernel(
                             for (int p = 0; p < N_POL; ++p) {
                                 const std::size_t dst_idx =
                                     out_base_offset + out_step_offset + k * voltage_stride + b * N_POL + p;
-                                if constexpr (OUTPUT_FP16) {
+                                if (output_fp16) {
                                     reinterpret_cast<__half2*>(voltages_out)[dst_idx] =
                                         __float22half2_rn(make_float2(s_r[b][k][p], s_i[b][k][p]));
                                 } else {
@@ -1197,7 +1197,7 @@ direct_beamformer_blackwell_kernel(
                         for (int p = 0; p < N_POL; ++p) {
                             const std::size_t dst_idx =
                                 out_base_offset + out_step_offset + b * N_POL + p;
-                            if constexpr (OUTPUT_FP16) {
+                            if (output_fp16) {
                                 reinterpret_cast<__half2*>(voltages_out)[dst_idx] =
                                     __float22half2_rn(make_float2(s_r[b][p], s_i[b][p]));
                             } else {
@@ -1522,7 +1522,7 @@ direct_beamformer_power_only_kernel(
 // -----------------------------------------------------------------------------
 namespace {
 
-template <DirectInputFormat INPUT_FMT, int B_TILE, bool OUTPUT_FP16 = false>
+template <DirectInputFormat INPUT_FMT, int B_TILE>
 __global__ void __launch_bounds__(B_TILE * 4, 2)
 direct_beamformer_wmma_kernel(
     void* __restrict__ voltages_out,
@@ -1531,7 +1531,8 @@ direct_beamformer_wmma_kernel(
     const std::size_t n_time,
     const std::size_t n_freq,
     const std::size_t active_beams,
-    const std::size_t max_beams_stride) {
+    const std::size_t max_beams_stride,
+    const bool output_fp16) {
 
     constexpr int T_CHUNK = 256;
     constexpr int T_TILE = 32;
@@ -1676,7 +1677,7 @@ direct_beamformer_wmma_kernel(
             const std::size_t bg = b0 + static_cast<std::size_t>(lb);
             if (tg < n_time && bg < active_beams) {
                 const std::size_t dst_idx = (tg * out_row_stride) + f * max_beams_stride + bg;
-                if constexpr (OUTPUT_FP16) {
+                if (output_fp16) {
                     reinterpret_cast<__half2*>(voltages_out)[dst_idx] =
                         __float22half2_rn(make_float2(smem_io.out.r[lt][lb], smem_io.out.i[lt][lb]));
                 } else {
@@ -1703,7 +1704,7 @@ direct_beamformer_wmma_kernel(
                             si = fmaf(wx, ey, fmaf(wy, ex, si));
                         }
                         const std::size_t dst_idx = (tg * out_row_stride) + f * max_beams_stride + bg;
-                        if constexpr (OUTPUT_FP16) {
+                        if (output_fp16) {
                             reinterpret_cast<__half2*>(voltages_out)[dst_idx] =
                                 __float22half2_rn(make_float2(sr, si));
                         } else {
@@ -2016,7 +2017,6 @@ void set_l2_persisting_weights_policy(cudaStream_t stream, const void* ptr, std:
 
 namespace {
 
-template <bool OUTPUT_FP16>
 void launch_direct_beamformer_impl(
     const int4x2_t* d_packed,
     const float2* d_weights,
@@ -2034,7 +2034,8 @@ void launch_direct_beamformer_impl(
     std::size_t n_pol,
     DirectPolLayout pol_layout,
     DirectInputFormat input_format,
-    bool enable_tensor_core) {
+    bool enable_tensor_core,
+    bool output_fp16) {
 
     if (num_active_beams == 0) return;
 
@@ -2054,10 +2055,10 @@ void launch_direct_beamformer_impl(
                 static_cast<unsigned int>((n_time + 255) / 256),
                 static_cast<unsigned int>(n_freq),
                 static_cast<unsigned int>((active_beams + BT - 1) / BT));
-            direct_beamformer_wmma_kernel<F_O, BT, OUTPUT_FP16>
+            direct_beamformer_wmma_kernel<F_O, BT>
                 <<<grid_wmma, BT * 4, 0, stream>>>(
                     d_voltages_out, d_weights, packed_bytes, n_time, n_freq, active_beams,
-                    stride_beams);
+                    stride_beams, output_fp16);
         };
         auto dispatch_wmma_tile = [&](auto fmt_tag) {
             if (active_beams <= 16) {
@@ -2122,16 +2123,23 @@ void launch_direct_beamformer_impl(
         constexpr int T_U = (B_T == 4) ? 4 : 8;
 
         const int t_unroll_sel = (time_unroll >= 8 && B_T <= 2) ? 8 : 4;
-        if (t_unroll_sel == 8 && T_U == 8) {
-            direct_beamformer_blackwell_kernel<N_E, N_P, L_O, B_T, 8, I_P, C_S, F_O, OUTPUT_FP16>
-                <<<grid_dim, block_dim, 0, stream>>>(
-                    d_voltages_out, d_weights, d_step_weights, packed_bytes, n_time, n_freq,
-                    time_chunk_size, active_beams, stride_beams, total_work_units);
+        if constexpr (T_U == 8) {
+            if (t_unroll_sel == 8) {
+                direct_beamformer_blackwell_kernel<N_E, N_P, L_O, B_T, 8, I_P, C_S, F_O>
+                    <<<grid_dim, block_dim, 0, stream>>>(
+                        d_voltages_out, d_weights, d_step_weights, packed_bytes, n_time, n_freq,
+                        time_chunk_size, active_beams, stride_beams, total_work_units, output_fp16);
+            } else {
+                direct_beamformer_blackwell_kernel<N_E, N_P, L_O, B_T, 4, I_P, C_S, F_O>
+                    <<<grid_dim, block_dim, 0, stream>>>(
+                        d_voltages_out, d_weights, d_step_weights, packed_bytes, n_time, n_freq,
+                        time_chunk_size, active_beams, stride_beams, total_work_units, output_fp16);
+            }
         } else {
-            direct_beamformer_blackwell_kernel<N_E, N_P, L_O, B_T, 4, I_P, C_S, F_O, OUTPUT_FP16>
+            direct_beamformer_blackwell_kernel<N_E, N_P, L_O, B_T, 4, I_P, C_S, F_O>
                 <<<grid_dim, block_dim, 0, stream>>>(
                     d_voltages_out, d_weights, d_step_weights, packed_bytes, n_time, n_freq,
-                    time_chunk_size, active_beams, stride_beams, total_work_units);
+                    time_chunk_size, active_beams, stride_beams, total_work_units, output_fp16);
         }
     };
 
@@ -2149,8 +2157,12 @@ void launch_direct_beamformer_impl(
     };
 
     auto dispatch_smem = [&](auto elem_tag, auto pol_tag, auto layout_tag, auto b_tile_tag, auto interp_tag) {
-        if (use_coop_smem) {
-            dispatch_fmt(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag, std::true_type{});
+        if constexpr (decltype(elem_tag)::value >= 64) {
+            if (use_coop_smem) {
+                dispatch_fmt(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag, std::true_type{});
+            } else {
+                dispatch_fmt(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag, std::false_type{});
+            }
         } else {
             dispatch_fmt(elem_tag, pol_tag, layout_tag, b_tile_tag, interp_tag, std::false_type{});
         }
@@ -2165,9 +2177,19 @@ void launch_direct_beamformer_impl(
     };
 
     auto dispatch_b_tile = [&](auto elem_tag, auto pol_tag, auto layout_tag) {
-        if (b_tile == 4) dispatch_interp(elem_tag, pol_tag, layout_tag, std::integral_constant<int, 4>{});
-        else if (b_tile == 2) dispatch_interp(elem_tag, pol_tag, layout_tag, std::integral_constant<int, 2>{});
-        else dispatch_interp(elem_tag, pol_tag, layout_tag, std::integral_constant<int, 1>{});
+        if constexpr (decltype(elem_tag)::value <= 128) {
+            if (b_tile == 4) {
+                dispatch_interp(elem_tag, pol_tag, layout_tag, std::integral_constant<int, 4>{});
+                return;
+            }
+        }
+        if constexpr (decltype(elem_tag)::value <= 256) {
+            if (b_tile == 2) {
+                dispatch_interp(elem_tag, pol_tag, layout_tag, std::integral_constant<int, 2>{});
+                return;
+            }
+        }
+        dispatch_interp(elem_tag, pol_tag, layout_tag, std::integral_constant<int, 1>{});
     };
 
     auto dispatch_pol = [&](auto elem_tag) {
@@ -2216,10 +2238,10 @@ void launch_direct_beamformer(
     DirectPolLayout pol_layout,
     DirectInputFormat input_format,
     bool enable_tensor_core) {
-    launch_direct_beamformer_impl<false>(
+    launch_direct_beamformer_impl(
         d_packed, d_weights, d_step_weights, d_voltages, n_time, n_freq, n_ant, num_active_beams,
         max_beams_stride, time_chunk_size, time_unroll, beam_tile_size, stream, n_pol, pol_layout,
-        input_format, enable_tensor_core);
+        input_format, enable_tensor_core, false);
 }
 
 void launch_direct_beamformer_fp16(
@@ -2240,10 +2262,10 @@ void launch_direct_beamformer_fp16(
     DirectPolLayout pol_layout,
     DirectInputFormat input_format,
     bool enable_tensor_core) {
-    launch_direct_beamformer_impl<true>(
+    launch_direct_beamformer_impl(
         d_packed, d_weights, d_step_weights, d_voltages_fp16, n_time, n_freq, n_ant,
         num_active_beams, max_beams_stride, time_chunk_size, time_unroll, beam_tile_size, stream,
-        n_pol, pol_layout, input_format, enable_tensor_core);
+        n_pol, pol_layout, input_format, enable_tensor_core, true);
 }
 
 void launch_generate_steering_weights_tapered(
