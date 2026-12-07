@@ -54,10 +54,11 @@ struct MvdrParams {
 /// Frame indices k with guard < |k - t| <= half_window inside [0, last_index].
 std::vector<int64_t> window_indices(int64_t t, int64_t last_index, int half_window, int guard);
 
-/// Read complex gains from a NumPy .npy file of shape (n_freq_file, num_elements) or
-/// (n_freq_file, subset_size) with antenna_subset, dtype complex64 or complex128,
-/// little-endian, C order (charts-utils cal_pipeline_gpu --save-avg-gains). Returns channels
-/// [first_channel, first_channel + num_freq) row-major for all num_elements antennas.
+/// Read complex gains from a NumPy .npy file of shape (n_freq_file, num_elements), or
+/// (n_freq_file, n_cols) with an antenna_subset of n_cols distinct logical antennas (column
+/// j holds antenna antenna_subset[j]), dtype complex64 or complex128, little-endian, C order.
+/// Any other shape throws. Returns channels [first_channel, first_channel + num_freq)
+/// row-major for all num_elements antennas; antennas outside the subset get gain 0 (dropped).
 /// When conjugate_gains is false (default), reads format-2 voltage-domain gains
 /// (v_obs = g v) directly; set true only for legacy format-1 charts-utils files that
 /// stored conj(g_v).

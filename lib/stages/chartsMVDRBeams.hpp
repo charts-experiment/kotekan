@@ -21,9 +21,9 @@
  * weights d / N and the MVDR weights (F + delta I)^-1 d / (d^H (F + delta I)^-1 d), and
  * outputs the beam power w^H R(t) w. Weights are recomputed at the first frame with at
  * least cov_min_frames frames in its window and then every update_every frames.
- * Optional complex antenna gains (charts-utils .npy, x_obs = g x; applied in the voltage
- * domain as g_v = conj(g), see chartsMvdr.hpp) are removed as G_v^-1 R G_v^-H; elements
- * with NaN or zero gain are dropped from that channel.
+ * Optional complex antenna gains (voltage-domain v_obs = g_v v, charts-utils gains format 2,
+ * see chartsMvdr.hpp) are removed as G_v^-1 R G_v^-H; elements with NaN or zero gain are
+ * dropped from that channel.
  *
  * The stage holds input frames t - H ... t + H (H = cov_half_window), so its latency is
  * H frames and in_buf needs at least 2 H + 2 frames. Output frame t is produced when frame
@@ -54,6 +54,9 @@
  * @conf beams               Array of [l, m]. Look directions (direction cosines).
  * @conf gains_file          String. Optional complex gains .npy (n_freq_file, num_elements),
  *                                   format-2 voltage-domain gains (v_obs = g v) by default.
+ * @conf gains_antennas      Array of int. Logical antenna of each column of a gains file with
+ *                                   fewer than num_elements columns (default: none; such a
+ *                                   file is then refused).
  * @conf gains_first_channel Int.    Row of the gains file for channel 0 (default 0).
  * @conf conjugate_gains     Bool.   Conjugate gains on load (default false for format-2
  *                                   voltage-domain g; set true for legacy format-1 conj(g)).

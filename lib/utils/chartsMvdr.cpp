@@ -165,31 +165,29 @@ std::vector<cplx> load_gains_npy(const std::string& path, int first_channel, int
         throw std::runtime_error("charts_mvdr: gains must be a 2D array (n_freq, n_ant): " + path);
 
     std::vector<int> col_map;
-    if (cols == num_elements) {
-        if (!antenna_subset.empty() && static_cast<long>(antenna_subset.size()) == cols) {
-            col_map = antenna_subset;
-        } else {
-            col_map.resize(cols);
-            for (long c = 0; c < cols; ++c)
-                col_map[c] = static_cast<int>(c);
-        }
-    } else if (!antenna_subset.empty() && static_cast<long>(antenna_subset.size()) == cols) {
+    if (!antenna_subset.empty() && static_cast<long>(antenna_subset.size()) == cols) {
         col_map = antenna_subset;
-    } else if (antenna_subset.empty() && cols == 4 && num_elements == 64) {
-        col_map.assign(std::begin(kotekan::charts::constants::calibrated_antennas_sun_transit),
-                       std::end(kotekan::charts::constants::calibrated_antennas_sun_transit));
+    } else if (antenna_subset.empty() && cols == num_elements) {
+        col_map.resize(cols);
+        for (long c = 0; c < cols; ++c)
+            col_map[c] = static_cast<int>(c);
     } else {
         throw std::runtime_error("charts_mvdr: gains file " + path + " has " + std::to_string(cols)
-                                 + " columns, expected " + std::to_string(num_elements)
-                                 + " or matching antenna_subset of size "
-                                 + std::to_string(antenna_subset.size()));
+                                 + " columns: expected " + std::to_string(num_elements)
+                                 + " (one per input) without an antenna subset, or an antenna "
+                                   "subset with one entry per column (got "
+                                 + std::to_string(antenna_subset.size()) + ")");
     }
+    std::vector<char> seen(static_cast<std::size_t>(num_elements), 0);
 
     for (int ant : col_map) {
         if (ant < 0 || ant >= num_elements)
             throw std::runtime_error("charts_mvdr: antenna index " + std::to_string(ant)
                                      + " in col_map out of range [0, "
                                      + std::to_string(num_elements) + ") for gains file " + path);
+        if (seen[ant]++)
+            throw std::runtime_error("charts_mvdr: antenna " + std::to_string(ant)
+                                     + " repeated in the antenna subset for gains file " + path);
     }
 
     if (first_channel < 0 || first_channel + num_freq > rows)

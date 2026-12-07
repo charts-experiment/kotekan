@@ -58,13 +58,18 @@ chartsMVDRBeams::chartsMVDRBeams(Config& config, const std::string& unique_name,
             config.get_default<bool>(unique_name, "conjugate_gains", false);
         const std::string order =
             config.get_default<std::string>(unique_name, "antenna_order", "descending");
+        const auto gains_antennas =
+            config.get_default<std::vector<int>>(unique_name, "gains_antennas", {});
         // The file is indexed by logical antenna; the engine works in correlator element order.
         p.gains = charts_mvdr::gains_to_elements(
-            charts_mvdr::load_gains_npy(gains_file, first, p.num_freq, p.num_elements, {},
-                                        conjugate_gains),
+            charts_mvdr::load_gains_npy(gains_file, first, p.num_freq, p.num_elements,
+                                        gains_antennas, conjugate_gains),
             p.num_freq, charts_mvdr::element_to_antenna(p.num_elements, order));
-        INFO("Loaded gains from {:s} (rows {:d}-{:d}, antenna order {:s}, conjugate={})", gains_file,
-             first, first + p.num_freq - 1, order, conjugate_gains);
+        INFO("Loaded gains from {:s} (rows {:d}-{:d}, {:s}, antenna order {:s}, conjugate={})",
+             gains_file, first, first + p.num_freq - 1,
+             gains_antennas.empty() ? std::string("one column per input")
+                                    : std::to_string(gains_antennas.size()) + " antennas",
+             order, conjugate_gains);
     }
 
     half_window = config.get_default<int>(unique_name, "cov_half_window", 40);

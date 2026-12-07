@@ -499,3 +499,7 @@ target_link_libraries(test_chartsAccumulate PRIVATE kotekan_core kotekan_metadat
                                                     libexternal)
 target_include_directories(test_chartsAccumulate PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages
                                                          ${KOTEKAN_SOURCE_DIR}/lib/metadata)
+
+# test_chartsMvdr - gains loader and correlation-domain MVDR engine behind chartsMVDRBeams
+add_executable(test_chartsMvdr test_chartsMvdr.cpp)
+target_link_libraries(test_chartsMvdr PRIVATE kotekan_utils)

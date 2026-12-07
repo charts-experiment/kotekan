@@ -60,6 +60,7 @@ def create_mvdr_yaml(
     loading_ref: str = "noise",
     gains_file: Optional[Path] = None,
     conjugate_gains: Optional[bool] = None,
+    gains_antennas: Optional[Sequence[int]] = None,
     antenna_order: str = "descending",
     write_correlation: bool = True,
     buffer_depth: int = 2,
@@ -119,6 +120,9 @@ def create_mvdr_yaml(
         gains = f'\n  gains_file: "{Path(gains_file).as_posix()}"\n  antenna_order: {antenna_order}'
         if conjugate_gains is not None:
             gains += f"\n  conjugate_gains: {'true' if conjugate_gains else 'false'}"
+        if gains_antennas:
+            ants = json.dumps([int(a) for a in gains_antennas])
+            gains += f"\n  gains_antennas: {ants}"
 
     corr_dump = ""
     if write_correlation:

@@ -61,7 +61,13 @@ def test_options(tmp_path):
     assert cfg["mvdr_beams"]["gains_file"].endswith("g.npy")
     assert cfg["mvdr_beams"]["conjugate_gains"] is False
     assert cfg["mvdr_beams"]["antenna_order"] == "descending"
+    assert "gains_antennas" not in cfg["mvdr_beams"]
     assert "correlator_dump" not in cfg
+
+
+def test_gains_antennas(tmp_path):
+    cfg = _make(tmp_path, gains_file=tmp_path / "g.npy", gains_antennas=[0, 1, 32, 33])
+    assert cfg["mvdr_beams"]["gains_antennas"] == [0, 1, 32, 33]
 
 
 def test_rejects_bad_positions(tmp_path):
