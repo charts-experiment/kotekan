@@ -37,6 +37,60 @@ std::string write_npy(const std::string& name, int rows, int cols, const std::ve
     return path;
 }
 
+/// One correlation frame in the cudaCorrelatorAstron layout (block size 2) from integer
+/// covariances R[f] (n x n, R_ij = sum v_i conj(v_j)); the kernel stores S = conj(R).
+std::vector<int32_t> astron_frame(const std::vector<std::vector<cplx>>& R, int n) {
+    const int bs = 2, n_rec = n / bs, n_blk = n_rec * (n_rec + 1) / 2;
+    std::vector<int32_t> out;
+    for (const auto& Rf : R) {
+        std::vector<int32_t> ch(static_cast<std::size_t>(n_blk) * bs * bs * 2);
+        for (int ry = 0; ry < n_rec; ++ry)
+            for (int rx = 0; rx <= ry; ++rx)
+                for (int py = 0; py < bs; ++py)
+                    for (int px = 0; px < bs; ++px) {
+                        const std::size_t blk = static_cast<std::size_t>(ry) * (ry + 1) / 2 + rx;
+                        const std::size_t idx = ((blk * bs + py) * bs + px) * 2;
+                        const cplx r = Rf[(ry * bs + py) * n + rx * bs + px];
+                        ch[idx] = static_cast<int32_t>(std::lround(r.real()));
+                        ch[idx + 1] = static_cast<int32_t>(std::lround(-r.imag()));
+                    }
+        out.insert(out.end(), ch.begin(), ch.end());
+    }
+    return out;
+}
+
+charts_mvdr::MvdrParams four_element_params(int num_freq) {
+    charts_mvdr::MvdrParams p;
+    p.num_elements = 4;
+    p.num_freq = num_freq;
+    p.samples_per_frame = 1.0;
+    for (int f = 0; f < num_freq; ++f)
+        p.freqs_hz.push_back(400e6 + 0.3e6 * f);
+    p.pos_x_m = {0.0, -0.6, 0.0, -0.6};
+    p.pos_y_m = {0.0, 0.0, 0.6, 0.6};
+    p.beam_l = {0.1, -0.3};
+    p.beam_m = {0.2, 0.0};
+    return p;
+}
+
+/// Eigenvalues {2, 3, 3, 6}: block [[5, 1+i], [1-i, 4]] (eigenvalues 6, 3) and diag(3, 2).
+std::vector<cplx> known_covariance() {
+    std::vector<cplx> R(16, cplx(0.0, 0.0));
+    R[0] = 5.0;
+    R[1] = cplx(1.0, 1.0);
+    R[4] = cplx(1.0, -1.0);
+    R[5] = 4.0;
+    R[10] = 3.0;
+    R[15] = 2.0;
+    return R;
+}
+
+std::vector<uint8_t> weights_of(const charts_mvdr::MvdrEngine& e, int64_t frame) {
+    std::vector<uint8_t> w(e.weights_frame_size());
+    e.write_weights(w.data(), frame, 1);
+    return w;
+}
+
 } // namespace
 
 BOOST_AUTO_TEST_CASE(narrow_gains_file_needs_an_antenna_subset) {
@@ -119,5 +173,33 @@ BOOST_AUTO_TEST_CASE(interpolate_missing_gains_recovers_a_delay) {
         BOOST_CHECK(std::isnan(g[f * A + 1].real()));
         if (f != 10)
             BOOST_CHECK(std::isnan(g[f * A + 2].real()));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(loading_ref_min_uses_the_smallest_eigenvalue) {
+    BOOST_CHECK(charts_mvdr::parse_loading_ref("min") == charts_mvdr::LoadingRef::min);
+    BOOST_CHECK_THROW(charts_mvdr::parse_loading_ref("median"), std::invalid_argument);
+    const auto frame = astron_frame({known_covariance()}, 4);
+    const std::vector<const int32_t*> window = {frame.data(), frame.data()};
+    // delta = 3 in all three engines
+    auto p_min = four_element_params(1), p_noise = p_min, p_abs = p_min;
+    p_min.loading_ref = charts_mvdr::LoadingRef::min;
+    p_min.loading = 1.5;
+    p_noise.loading_ref = charts_mvdr::LoadingRef::noise;
+    p_noise.loading = 1.0;
+    p_abs.loading_ref = charts_mvdr::LoadingRef::absolute;
+    p_abs.loading = 3.0;
+    charts_mvdr::MvdrEngine e_min(p_min), e_noise(p_noise), e_abs(p_abs);
+    BOOST_REQUIRE(e_min.update(window));
+    BOOST_REQUIRE(e_noise.update(window));
+    BOOST_REQUIRE(e_abs.update(window));
+    const auto w_min = weights_of(e_min, 0), w_noise = weights_of(e_noise, 0),
+               w_abs = weights_of(e_abs, 0);
+    const float* a = reinterpret_cast<const float*>(w_min.data() + 16);
+    const float* b = reinterpret_cast<const float*>(w_noise.data() + 16);
+    const float* c = reinterpret_cast<const float*>(w_abs.data() + 16);
+    for (int i = 0; i < 2 * 2 * 4; ++i) {
+        BOOST_CHECK_SMALL(a[i] - c[i], 1e-6f);
+        BOOST_CHECK_SMALL(b[i] - c[i], 1e-6f);
     }
 }

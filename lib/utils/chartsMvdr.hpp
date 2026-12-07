@@ -34,7 +34,7 @@ namespace charts_mvdr {
 
 using cplx = std::complex<double>;
 
-enum class LoadingRef { noise, trace, absolute };
+enum class LoadingRef { noise, min, trace, absolute };
 
 LoadingRef parse_loading_ref(const std::string& name);
 

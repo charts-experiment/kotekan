@@ -74,7 +74,9 @@
  * @conf cov_min_frames      Int.    Minimum frames in the window for an update (default H - g).
  * @conf update_every        Int.    Update period in frames (default 1).
  * @conf loading             Double. Diagonal loading in units of loading_ref (default 10).
- * @conf loading_ref         String. noise (median eigenvalue of F), trace or absolute.
+ * @conf loading_ref         String. noise (median eigenvalue of F), min (smallest eigenvalue
+ *                                   of F: for small arrays, where interference lifts the
+ *                                   median), trace or absolute.
  * @conf wng_warn_db         Double. Warn when WNG = N ||w||^2 exceeds this (default 3 dB).
  * @conf wng_log_period      Int.    Repeat an unchanged WNG warning at most every this many
  *                                   updates (default 100).

@@ -106,11 +106,14 @@ double median_sorted(const std::vector<double>& v) {
 LoadingRef parse_loading_ref(const std::string& name) {
     if (name == "noise")
         return LoadingRef::noise;
+    if (name == "min")
+        return LoadingRef::min;
     if (name == "trace")
         return LoadingRef::trace;
     if (name == "absolute")
         return LoadingRef::absolute;
-    throw std::invalid_argument("loading_ref must be one of noise, trace, absolute; got " + name);
+    throw std::invalid_argument("loading_ref must be one of noise, min, trace, absolute; got "
+                                + name);
 }
 
 std::vector<cplx> load_gains_npy(const std::string& path, int first_channel, int num_freq,
@@ -738,7 +741,11 @@ bool MvdrEngine::update(const std::vector<const int32_t*>& frames) {
             delta = p_.loading * tr / n;
         } else if (p_.loading != 0.0) {
             std::vector<cplx> tmp(Fm);
-            delta = p_.loading * median_sorted(hermitian_eigenvalues(tmp, n));
+            const auto ev = hermitian_eigenvalues(tmp, n);
+            // Rounding can leave the smallest eigenvalue of a singular F slightly negative.
+            delta = p_.loading
+                    * (p_.loading_ref == LoadingRef::min ? std::max(ev.front(), 0.0)
+                                                         : median_sorted(ev));
         }
         for (int i = 0; i < n; ++i)
             Fm[i * n + i] += delta;
