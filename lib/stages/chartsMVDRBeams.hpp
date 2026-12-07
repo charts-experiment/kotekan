@@ -107,6 +107,7 @@ private:
     int64_t flush_after_frames;
     int wng_log_period;
     long last_wng_count = -1;
+    int last_failed_count = 0;
     int updates_since_wng_log = 0;
     int out_frame_id = 0;
     int weights_frame_id = 0;

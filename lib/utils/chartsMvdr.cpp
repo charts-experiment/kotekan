@@ -718,6 +718,7 @@ bool MvdrEngine::update(const std::vector<const int32_t*>& frames) {
     std::vector<std::vector<cplx>> w_new(F);
     const int N = p_.num_elements;
     std::vector<cplx> full;
+    int failed = 0, updated = 0;
     for (int f = 0; f < F; ++f) {
         unpack_astron(sum.data() + static_cast<std::size_t>(f) * floats_per_freq_, N, p_.block_size,
                       scale, full);
@@ -754,8 +755,13 @@ bool MvdrEngine::update(const std::vector<const int32_t*>& frames) {
         for (int i = 0; i < n; ++i)
             for (int b = 0; b < n_beam_; ++b)
                 X[i * n_beam_ + b] = steer_[f][b * n + i];
-        if (!cholesky_solve(Fm, X, n, n_beam_))
-            return false;
+        if (!cholesky_solve(Fm, X, n, n_beam_)) {
+            // Keep this channel's previous weights (none before the first success).
+            w_new[f] = w_mvdr_[f];
+            ++failed;
+            continue;
+        }
+        ++updated;
         w_new[f].resize(static_cast<std::size_t>(n_beam_) * n);
         for (int b = 0; b < n_beam_; ++b) {
             cplx den = 0.0;
@@ -765,6 +771,9 @@ bool MvdrEngine::update(const std::vector<const int32_t*>& frames) {
                 w_new[f][b * n + i] = X[i * n_beam_ + b] / den;
         }
     }
+    failed_channels_ = failed;
+    if (updated == 0 && failed > 0)
+        return false;
     w_mvdr_.swap(w_new);
     has_weights_ = true;
     return true;
@@ -797,7 +806,7 @@ void MvdrEngine::beam_power(const int32_t* frame, float* out) const {
         };
         for (int b = 0; b < n_beam_; ++b) {
             dft[b] = static_cast<float>(quad(&steer_[f][b * n], 1.0 / n));
-            mv[b] = has_weights_ ? static_cast<float>(quad(&w_mvdr_[f][b * n], 1.0)) : nan;
+            mv[b] = w_mvdr_[f].empty() ? nan : static_cast<float>(quad(&w_mvdr_[f][b * n], 1.0));
         }
     }
 }

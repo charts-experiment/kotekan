@@ -203,3 +203,39 @@ BOOST_AUTO_TEST_CASE(loading_ref_min_uses_the_smallest_eigenvalue) {
         BOOST_CHECK_SMALL(b[i] - c[i], 1e-6f);
     }
 }
+
+BOOST_AUTO_TEST_CASE(a_failed_channel_does_not_block_the_others) {
+    // Channel 1 has F = 0 (all samples blanked); with loading_ref min, delta = 0 there and the
+    // Cholesky factorization fails. Channel 0 must still get weights.
+    auto p = four_element_params(2);
+    p.loading_ref = charts_mvdr::LoadingRef::min;
+    p.loading = 1.0;
+    const std::vector<cplx> zero(16, cplx(0.0, 0.0));
+    const auto good = astron_frame({known_covariance(), known_covariance()}, 4);
+    const auto blank = astron_frame({known_covariance(), zero}, 4);
+    std::vector<float> power(2 * 2 * 2);
+    const float* mvdr = power.data() + 2 * 2; // plane 1: [freq][beam]
+
+    charts_mvdr::MvdrEngine e(p);
+    BOOST_CHECK(e.update({blank.data(), blank.data()}));
+    BOOST_CHECK_EQUAL(e.failed_channels(), 1);
+    BOOST_CHECK(e.has_weights());
+    e.beam_power(good.data(), power.data());
+    BOOST_CHECK(std::isfinite(mvdr[0]) && std::isfinite(mvdr[1]));
+    BOOST_CHECK(std::isnan(mvdr[2]) && std::isnan(mvdr[3]));
+
+    // Weights from a good window, then a blanked one: channel 1 keeps the previous weights.
+    BOOST_REQUIRE(e.update({good.data(), good.data()}));
+    BOOST_CHECK_EQUAL(e.failed_channels(), 0);
+    const auto w_good = weights_of(e, 0);
+    BOOST_CHECK(e.update({blank.data(), blank.data()}));
+    BOOST_CHECK_EQUAL(e.failed_channels(), 1);
+    const auto w_after = weights_of(e, 0);
+    BOOST_CHECK(w_good == w_after); // channel 0 recomputed from the same F, channel 1 kept
+
+    // Every channel failing leaves the weights unchanged and reports it.
+    const auto all_blank = astron_frame({zero, zero}, 4);
+    BOOST_CHECK(!e.update({all_blank.data(), all_blank.data()}));
+    BOOST_CHECK_EQUAL(e.failed_channels(), 2);
+    BOOST_CHECK(weights_of(e, 0) == w_good);
+}

@@ -139,11 +139,18 @@ public:
     }
 
     /// Recompute the MVDR weights from the sum of the given frames (F = sum / (n K_s)).
-    /// Returns false (weights unchanged) if a covariance is not positive definite.
+    /// A channel whose loaded covariance is not positive definite keeps its previous weights
+    /// (none before its first success: MVDR power NaN there). Returns false, weights
+    /// unchanged, if every such factorization failed.
     bool update(const std::vector<const int32_t*>& frames);
 
+    /// Channels whose factorization failed in the last update.
+    int failed_channels() const {
+        return failed_channels_;
+    }
+
     /// Beam power of one frame: out[2][num_freq][num_beams], plane 0 DFT, plane 1 MVDR
-    /// (NaN until the first update), power per sample.
+    /// (NaN in a channel without weights), power per sample.
     void beam_power(const int32_t* frame, float* out) const;
 
     /// WNG = N ||w||^2 of the current MVDR weights, [num_freq][num_beams] (0 without weights).
@@ -168,6 +175,7 @@ private:
     std::vector<std::vector<cplx>> steer_;    // per channel [beam][good element]
     std::vector<std::vector<cplx>> w_mvdr_;   // per channel [beam][good element]
     bool has_weights_ = false;
+    int failed_channels_ = 0;
 };
 
 } // namespace charts_mvdr

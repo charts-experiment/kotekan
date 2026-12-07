@@ -138,8 +138,18 @@ bool chartsMVDRBeams::process(int64_t t, int64_t last_index) {
         frames.reserve(k.size());
         for (int64_t i : k)
             frames.push_back(reinterpret_cast<const int32_t*>(in_buf->frames[i % nf]));
-        if (!engine->update(frames)) {
-            WARN("Frame {:d}: covariance not positive definite, weights not updated", t);
+        const bool updated = engine->update(frames);
+        const int n_failed = engine->failed_channels();
+        if (n_failed != last_failed_count) {
+            WARN("Frame {:d}: loaded covariance not positive definite in {:d} channels (previous "
+                 "weights kept there)",
+                 t, n_failed);
+            last_failed_count = n_failed;
+        }
+        if (!updated) {
+            WARN("Frame {:d}: covariance not positive definite in every channel, weights not "
+                 "updated",
+                 t);
         } else {
             const auto wng = engine->wng();
             const float thr = std::pow(10.0f, static_cast<float>(wng_warn_db) / 10.0f);
