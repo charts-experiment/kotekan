@@ -166,12 +166,13 @@ def main():
         if len(raw_files) != 2:
             failures.append(f"{event_dir}: expected 2 stream files, found {len(raw_files)}")
         else:
-            expected_chunks = math.ceil(expected_L / args.output_spectra_per_frame)
+            output_spf = int(desc.get("output_spectra_per_frame", args.output_spectra_per_frame))
+            expected_chunks = math.ceil(expected_L / output_spf)
             for rf in raw_files:
                 with rf.open("rb") as fh:
                     meta0 = METADATA_STRUCT.unpack(fh.read(METADATA_SIZE))
                 n_ant = meta0[11]
-                chunk_bytes = METADATA_SIZE + args.output_spectra_per_frame * (N_FREQ // 2) * n_ant
+                chunk_bytes = METADATA_SIZE + output_spf * (N_FREQ // 2) * n_ant
                 expected_size = expected_chunks * chunk_bytes
                 actual_size = rf.stat().st_size
                 if actual_size != expected_size:

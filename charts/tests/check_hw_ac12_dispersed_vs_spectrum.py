@@ -62,7 +62,7 @@ def normative_window(q, dm, dm_error, ref_freq_mhz, toa_spectrum, toa_error_s, w
     return f, start_q, end_q
 
 
-def load_raw_channels(event_dir: Path, n_streams_expected=2):
+def load_raw_channels(event_dir: Path, n_streams_expected=2, chunk_spectra_override=None):
     raw_files = sorted(
         (int(p.stem.split("_")[-1]), p) for p in event_dir.glob("baseband_*_*.data")
     )
@@ -82,7 +82,12 @@ def load_raw_channels(event_dir: Path, n_streams_expected=2):
             L = event_end - event_start
             valid0 = first_meta[9]
             n_ant = first_meta[11]
-            chunk_spectra = valid0 if valid0 < L else (size - METADATA_SIZE) // (local_nf * n_ant)
+            if chunk_spectra_override is not None:
+                chunk_spectra = int(chunk_spectra_override)
+            elif valid0 < L:
+                chunk_spectra = valid0
+            else:
+                chunk_spectra = (size - METADATA_SIZE) // (local_nf * n_ant)
             record_bytes = METADATA_SIZE + chunk_spectra * local_nf * n_ant
             if size % record_bytes != 0:
                 raise RuntimeError(f"{path}: size {size} not a multiple of record_bytes {record_bytes}")
@@ -151,7 +156,9 @@ def main():
     failures = []
     desc = json.loads((args.e2_dir / "dispersion.json").read_text())
     e1_ch, e1_seq = load_raw_channels(args.e1_dir)
-    e2_ch, _ = load_raw_channels(args.e2_dir)
+    e2_ch, _ = load_raw_channels(
+        args.e2_dir, chunk_spectra_override=desc.get("output_spectra_per_frame")
+    )
 
     S = min(e1_seq.values())
     L = int(desc["capture_spectra"])

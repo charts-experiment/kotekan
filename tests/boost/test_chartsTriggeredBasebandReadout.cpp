@@ -711,7 +711,8 @@ struct DispersedPipeline {
 
     void wait_event_status(uint64_t event_id, const std::string& target) {
         eventually([&] {
-            for (const auto& ev : readout->status()["events"]) {
+            const json state = readout->status();
+            for (const auto& ev : state["events"]) {
                 if (ev["event_id"].get<uint64_t>() == event_id)
                     return ev["status"].get<std::string>() == target;
             }
@@ -720,7 +721,8 @@ struct DispersedPipeline {
     }
 
     json find_event_status(uint64_t event_id) {
-        for (const auto& ev : readout->status()["events"]) {
+        const json state = readout->status();
+        for (const auto& ev : state["events"]) {
             if (ev["event_id"].get<uint64_t>() == event_id)
                 return ev;
         }
@@ -912,18 +914,31 @@ BOOST_AUTO_TEST_CASE(dispersed_waits_for_future_frames_and_times_out) {
     p.wait_event_status(301, "done");
     eventually([&] { return !p.readout->status()["extracting"].get<bool>(); });
 
-    // Timeout path: newest retained is 72; trigger with toa=56 so channel 0 needs [63, 81) (> 72)
-    // and never supply the missing frames.
+    // Timeout path (Clarification 1): newest retained is N = 72. Trigger with DM = 15.0 and
+    // toa = 70 so channel 3 starts inside history (< 72) while channel 0 ends at E = 127, giving
+    // E - N = 55 > L = 29. Deadline is max(L, E - N) / R + capture_timeout = 0.65 s (longer than
+    // L / R + capture_timeout = 0.39 s). Never supply the missing frames.
+    const auto exp_timeout = compute_expected_plan(
+        opts.freq_ids, opts.freqs_per_stream, opts.freq_start_mhz, opts.freq_step_mhz, 15.0, 0.0,
+        450.0, 70, 0.0, 0.05, 0.0, opts.spectra_per_second);
+    const int64_t N = 72;
+    const int64_t E = exp_timeout.channels[0].start + exp_timeout.capture_spectra;
+    BOOST_REQUIRE_LT(exp_timeout.channels.back().start, N);
+    BOOST_REQUIRE_GT(E - N, exp_timeout.capture_spectra);
+
+    const auto t_trigger = std::chrono::steady_clock::now();
     p.readout->trigger({{"event_id", 302},
                         {"mode", "dispersed"},
-                        {"dm", 5.0},
-                        {"dm_error", 0.2},
+                        {"dm", 15.0},
                         {"ref_freq_mhz", 450.0},
-                        {"toa_spectrum", 56},
-                        {"toa_error_s", 0.01},
-                        {"width_s", 0.05},
-                        {"pad_s", 0.01}});
+                        {"toa_spectrum", 70},
+                        {"width_s", 0.05}});
     p.wait_event_status(302, "error");
+    const double elapsed_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t_trigger).count();
+    const double old_deadline_s =
+        exp_timeout.capture_spectra / opts.spectra_per_second + opts.capture_timeout;
+    BOOST_CHECK_GT(elapsed_s, old_deadline_s);
     eventually([&] { return !p.readout->status()["extracting"].get<bool>(); });
     BOOST_CHECK(!p.find_event_status(302)["reason"].get<std::string>().empty());
 }
@@ -1227,6 +1242,7 @@ BOOST_AUTO_TEST_CASE(dispersed_writes_dispersion_json_and_resolves_toa_unix_ns) 
         BOOST_CHECK_CLOSE(desc1["pad_s"].get<double>(), 0.01, 1e-6);
         BOOST_CHECK_EQUAL(desc1["capture_spectra"].get<int64_t>(), exp1.capture_spectra);
         BOOST_CHECK_CLOSE(desc1["spectra_per_second"].get<double>(), 100.0, 1e-6);
+        BOOST_CHECK_EQUAL(desc1["output_spectra_per_frame"].get<int64_t>(), opts.chunk_spectra);
         BOOST_CHECK_CLOSE(desc1["k_dm"].get<double>(), k_dm, 1e-9);
         check_channels_json(desc1["channels"], exp1);
 
@@ -1259,6 +1275,7 @@ BOOST_AUTO_TEST_CASE(dispersed_writes_dispersion_json_and_resolves_toa_unix_ns) 
         json desc2;
         std::ifstream(dir2 / "dispersion.json") >> desc2;
         BOOST_CHECK_EQUAL(desc2["toa_spectrum"].get<int64_t>(), expected_toa);
+        BOOST_CHECK_EQUAL(desc2["output_spectra_per_frame"].get<int64_t>(), opts.chunk_spectra);
         BOOST_CHECK_EQUAL(desc2["dm_error"].get<double>(), 0.0);
         BOOST_CHECK_EQUAL(desc2["toa_error_s"].get<double>(), 0.0);
         BOOST_CHECK_EQUAL(desc2["pad_s"].get<double>(), 0.0);

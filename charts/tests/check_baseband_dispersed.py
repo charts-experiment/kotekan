@@ -114,6 +114,7 @@ def write_synthetic_event_dir(
     capture_spectra: int,
     min_start: int,
     params: dict,
+    include_output_spectra_per_frame: bool = True,
 ):
     out_dir.mkdir(parents=True, exist_ok=True)
     n_ant = len(selected_antennas)
@@ -130,33 +131,31 @@ def write_synthetic_event_dir(
             indent=2,
         )
     )
-    (out_dir / "dispersion.json").write_text(
-        json.dumps(
+    dispersion_doc = {
+        "event_id": event_id,
+        "mode": "dispersed",
+        "dm": params["dm"],
+        "dm_error": params["dm_error"],
+        "ref_freq_mhz": params["ref_freq_mhz"],
+        "toa_spectrum": params["toa_spectrum"],
+        "toa_error_s": params["toa_error_s"],
+        "width_s": params["width_s"],
+        "pad_s": params["pad_s"],
+        "capture_spectra": capture_spectra,
+        "spectra_per_second": params["spectra_per_second"],
+        "k_dm": K_DM,
+        "channels": [
             {
-                "event_id": event_id,
-                "mode": "dispersed",
-                "dm": params["dm"],
-                "dm_error": params["dm_error"],
-                "ref_freq_mhz": params["ref_freq_mhz"],
-                "toa_spectrum": params["toa_spectrum"],
-                "toa_error_s": params["toa_error_s"],
-                "width_s": params["width_s"],
-                "pad_s": params["pad_s"],
-                "capture_spectra": capture_spectra,
-                "spectra_per_second": params["spectra_per_second"],
-                "k_dm": K_DM,
-                "channels": [
-                    {
-                        "freq_id": ch["freq_id"],
-                        "freq_mhz": ch["freq_mhz"],
-                        "start_spectrum": ch["start_spectrum"],
-                    }
-                    for ch in channels
-                ],
-            },
-            indent=2,
-        )
-    )
+                "freq_id": ch["freq_id"],
+                "freq_mhz": ch["freq_mhz"],
+                "start_spectrum": ch["start_spectrum"],
+            }
+            for ch in channels
+        ],
+    }
+    if include_output_spectra_per_frame:
+        dispersion_doc["output_spectra_per_frame"] = chunk_spectra
+    (out_dir / "dispersion.json").write_text(json.dumps(dispersion_doc, indent=2))
 
     us_per_spectrum = round(1e6 / params["spectra_per_second"])
     base_time0_us = 1_700_000_000_000_000
@@ -223,7 +222,9 @@ def read_raw_event_for_reference(event_dir: Path):
             first_meta = METADATA_STRUCT.unpack(fh.read(METADATA_SIZE))
             valid0 = first_meta[9]
             n_ant = first_meta[11]
-            if valid0 < L:
+            if "output_spectra_per_frame" in desc:
+                chunk_spectra = int(desc["output_spectra_per_frame"])
+            elif valid0 < L:
                 chunk_spectra = valid0
             else:
                 chunk_spectra = (size - METADATA_SIZE) // (local_nf * n_ant)
@@ -363,6 +364,78 @@ def test_merge_split_vs_combined_synthetic():
         assert int(np.asarray(merged["toa_spectrum"]).item()) == params["toa_spectrum"]
 
 
+def test_dimension_inference_fallback_and_single_chunk():
+    """Verify Clarification 5: fallback without output_spectra_per_frame, and single-chunk with it."""
+    rng = np.random.default_rng(20261209)
+    params = {
+        "dm": 5.0,
+        "dm_error": 0.2,
+        "ref_freq_mhz": 450.0,
+        "toa_spectrum": 40,
+        "toa_error_s": 0.01,
+        "width_s": 0.05,
+        "pad_s": 0.01,
+        "spectra_per_second": 100.0,
+    }
+    raw_by_freq = {q: rng.integers(0, 256, size=(90, 2), dtype=np.uint8) for q in range(4)}
+    ch_a, L_a, min_a = compute_normative_plan([0], 2, 300.0, 50.0, **params)
+    ch_b, L_b, min_b = compute_normative_plan([2], 2, 300.0, 50.0, **params)
+    L_short = min(L_a, L_b)
+    expected_data = np.stack(
+        [
+            decode_4bit_complex(
+                raw_by_freq[ch["freq_id"]][
+                    ch["start_spectrum"] : ch["start_spectrum"] + L_short, :
+                ]
+            )
+            for ch in sorted(ch_a + ch_b, key=lambda c: c["freq_id"])
+        ],
+        axis=0,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="charts-ac11-dims-") as tmp:
+        tmp_path = Path(tmp)
+
+        # 1. Multi-chunk without output_spectra_per_frame in dispersion.json (fallback to valid_to).
+        dir_a = tmp_path / "fallback_a" / "baseband_raw_910"
+        dir_b = tmp_path / "fallback_b" / "baseband_raw_910"
+        write_synthetic_event_dir(
+            dir_a, 910, [0], 2, [0, 2], 5, raw_by_freq, ch_a, L_a, min_a, params,
+            include_output_spectra_per_frame=False,
+        )
+        write_synthetic_event_dir(
+            dir_b, 910, [2], 2, [0, 2], 5, raw_by_freq, ch_b, L_b, min_b, params,
+            include_output_spectra_per_frame=False,
+        )
+        out_fb = tmp_path / "fallback.npz"
+        proc_fb = run_reader([dir_a, dir_b], out_fb)
+        assert proc_fb.returncode == 0, (
+            f"fallback without output_spectra_per_frame failed (rc={proc_fb.returncode}):\n"
+            f"stdout:\n{proc_fb.stdout}\nstderr:\n{proc_fb.stderr}"
+        )
+        assert np.array_equal(np.load(out_fb)["data"], expected_data)
+
+        # 2. Single-chunk capture where L < output_spectra_per_frame (padded tail in chunk 0).
+        big_chunk = max(L_a, L_b) + 10
+        dir_sa = tmp_path / "single_a" / "baseband_raw_911"
+        dir_sb = tmp_path / "single_b" / "baseband_raw_911"
+        write_synthetic_event_dir(
+            dir_sa, 911, [0], 2, [0, 2], big_chunk, raw_by_freq, ch_a, L_a, min_a, params,
+            include_output_spectra_per_frame=True,
+        )
+        write_synthetic_event_dir(
+            dir_sb, 911, [2], 2, [0, 2], big_chunk, raw_by_freq, ch_b, L_b, min_b, params,
+            include_output_spectra_per_frame=True,
+        )
+        out_sc = tmp_path / "single_chunk.npz"
+        proc_sc = run_reader([dir_sa, dir_sb], out_sc)
+        assert proc_sc.returncode == 0, (
+            f"single-chunk with output_spectra_per_frame failed (rc={proc_sc.returncode}):\n"
+            f"stdout:\n{proc_sc.stdout}\nstderr:\n{proc_sc.stderr}"
+        )
+        assert np.array_equal(np.load(out_sc)["data"], expected_data)
+
+
 def test_reject_duplicate_freq_id_and_mismatched_event_id():
     assert READER_SCRIPT.is_file(), f"reader script not found: {READER_SCRIPT}"
     rng = np.random.default_rng(20261208)
@@ -484,6 +557,10 @@ def main():
 
     checks = [
         ("test_merge_split_vs_combined_synthetic", test_merge_split_vs_combined_synthetic),
+        (
+            "test_dimension_inference_fallback_and_single_chunk",
+            test_dimension_inference_fallback_and_single_chunk,
+        ),
         (
             "test_reject_duplicate_freq_id_and_mismatched_event_id",
             test_reject_duplicate_freq_id_and_mismatched_event_id,
