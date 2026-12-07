@@ -23,7 +23,7 @@
  * least cov_min_frames frames in its window and then every update_every frames.
  * Optional complex antenna gains (voltage-domain v_obs = g_v v, charts-utils gains format 2,
  * see chartsMvdr.hpp) are removed as G_v^-1 R G_v^-H; elements with NaN or zero gain are
- * dropped from that channel.
+ * dropped from that channel (see interpolate_gains).
  *
  * The stage holds input frames t - H ... t + H (H = cov_half_window), so its latency is
  * H frames and in_buf needs at least 2 H + 2 frames. Output frame t is produced when frame
@@ -57,6 +57,10 @@
  * @conf gains_antennas      Array of int. Logical antenna of each column of a gains file with
  *                                   fewer than num_elements columns (default: none; such a
  *                                   file is then refused).
+ * @conf interpolate_gains   Bool.   Fill channels without a gain solution (NaN, e.g. RFI
+ *                                   channels flagged by the calibration) along the channels
+ *                                   of this frame, linear in amplitude and unwrapped phase;
+ *                                   otherwise every element is dropped there (default false).
  * @conf gains_first_channel Int.    Row of the gains file for channel 0 (default 0).
  * @conf conjugate_gains     Bool.   Conjugate gains on load (default false for format-2
  *                                   voltage-domain g; set true for legacy format-1 conj(g)).

@@ -67,6 +67,16 @@ std::vector<cplx> load_gains_npy(const std::string& path, int first_channel, int
                                  const std::vector<int>& antenna_subset = {},
                                  bool conjugate_gains = false);
 
+/// Fill missing gains (non-finite or zero) of gains [freq][antenna] in place, per antenna, along
+/// the channel index: amplitude and unwrapped phase linear between solved channels; outside
+/// the solved range the amplitude of the nearest solved channel and the phase of a straight
+/// line fitted to the n_edge solved channels closest to that edge (the edge delay). Antennas
+/// with fewer than two solved channels are left unchanged. The phase across a gap of n channels
+/// is recovered only if it changes by less than pi, i.e. a relative delay below 1 / (2 n df)
+/// (22 ns for 75 channels of 0.3 MHz). Same rule as charts-mvdr
+/// tracking.interpolate_gains(edge="linear"). Returns the number of channels changed.
+int interpolate_missing_gains(std::vector<cplx>& gains, int num_freq, int num_ant, int n_edge = 20);
+
 /// Logical antenna of each correlator element: e (ascending) or n - 1 - e (descending, the
 /// order of CHARTS baseband frames and the cudaDirectBeamTracker default).
 std::vector<int> element_to_antenna(int n, const std::string& antenna_order);

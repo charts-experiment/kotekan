@@ -68,6 +68,9 @@ def test_options(tmp_path):
 def test_gains_antennas(tmp_path):
     cfg = _make(tmp_path, gains_file=tmp_path / "g.npy", gains_antennas=[0, 1, 32, 33])
     assert cfg["mvdr_beams"]["gains_antennas"] == [0, 1, 32, 33]
+    assert "interpolate_gains" not in cfg["mvdr_beams"]
+    cfg = _make(tmp_path, gains_file=tmp_path / "g.npy", interpolate_gains=True)
+    assert cfg["mvdr_beams"]["interpolate_gains"] is True
 
 
 def test_rejects_bad_positions(tmp_path):

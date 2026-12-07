@@ -14,6 +14,7 @@ namespace {
 
 constexpr double speed_of_light_m_per_s = 299792458.0;
 constexpr double two_pi = 6.283185307179586476925286766559;
+constexpr double pi = 0.5 * two_pi;
 
 /// Eigenvalues of a real symmetric tridiagonal matrix (implicit QL, Numerical Recipes tqli
 /// without eigenvectors). d: diagonal, e[i]: element (i, i+1), e[n-1] unused.
@@ -217,6 +218,84 @@ std::vector<cplx> load_gains_npy(const std::string& path, int first_channel, int
     if (!in)
         throw std::runtime_error("charts_mvdr: truncated gains file: " + path);
     return out;
+}
+
+int interpolate_missing_gains(std::vector<cplx>& gains, int num_freq, int num_ant, int n_edge) {
+    if (static_cast<long>(gains.size()) != static_cast<long>(num_freq) * num_ant)
+        throw std::invalid_argument("charts_mvdr: gains must have num_freq * num_ant values");
+    auto solved = [](const cplx& g) {
+        return std::isfinite(g.real()) && std::isfinite(g.imag()) && std::abs(g) > 0.0;
+    };
+    std::vector<char> changed(static_cast<std::size_t>(num_freq), 0);
+    for (int a = 0; a < num_ant; ++a) {
+        std::vector<double> x, amp, ph;
+        for (int f = 0; f < num_freq; ++f) {
+            const cplx g = gains[static_cast<std::size_t>(f) * num_ant + a];
+            if (solved(g)) {
+                x.push_back(f);
+                amp.push_back(std::abs(g));
+                ph.push_back(std::arg(g));
+            }
+        }
+        const int n = static_cast<int>(x.size());
+        if (n < 2 || n == num_freq)
+            continue;
+        // Unwrap as numpy.unwrap.
+        double correction = 0.0;
+        for (int i = 1; i < n; ++i) {
+            const double d = ph[i] - (ph[i - 1] - correction);
+            double dmod = d + pi - two_pi * std::floor((d + pi) / two_pi) - pi;
+            if (dmod == -pi && d > 0.0)
+                dmod = pi;
+            if (std::fabs(d) >= pi)
+                correction += dmod - d;
+            ph[i] += correction;
+        }
+        // Straight line through the k solved channels closest to each edge.
+        const int k = std::min(std::max(n_edge, 2), n);
+        auto fit = [&](int i0, double& slope, double& icpt) {
+            double mx = 0.0, my = 0.0;
+            for (int i = i0; i < i0 + k; ++i) {
+                mx += x[i];
+                my += ph[i];
+            }
+            mx /= k;
+            my /= k;
+            double sxy = 0.0, sxx = 0.0;
+            for (int i = i0; i < i0 + k; ++i) {
+                sxy += (x[i] - mx) * (ph[i] - my);
+                sxx += (x[i] - mx) * (x[i] - mx);
+            }
+            slope = sxy / sxx;
+            icpt = my - slope * mx;
+        };
+        double s_lo, c_lo, s_hi, c_hi;
+        fit(0, s_lo, c_lo);
+        fit(n - k, s_hi, c_hi);
+        int j = 0; // x[j] <= f < x[j + 1] inside the solved range
+        for (int f = 0; f < num_freq; ++f) {
+            cplx& g = gains[static_cast<std::size_t>(f) * num_ant + a];
+            if (solved(g))
+                continue;
+            double fa, fp;
+            if (f < x[0]) {
+                fa = amp[0];
+                fp = c_lo + s_lo * f;
+            } else if (f > x[n - 1]) {
+                fa = amp[n - 1];
+                fp = c_hi + s_hi * f;
+            } else {
+                while (x[j + 1] < f)
+                    ++j;
+                const double t = (f - x[j]) / (x[j + 1] - x[j]);
+                fa = amp[j] + t * (amp[j + 1] - amp[j]);
+                fp = ph[j] + t * (ph[j + 1] - ph[j]);
+            }
+            g = std::polar(fa, fp);
+            changed[f] = 1;
+        }
+    }
+    return static_cast<int>(std::count(changed.begin(), changed.end(), 1));
 }
 
 std::vector<int> element_to_antenna(int n, const std::string& antenna_order) {

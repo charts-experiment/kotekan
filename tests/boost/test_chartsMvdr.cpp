@@ -91,3 +91,33 @@ BOOST_AUTO_TEST_CASE(full_width_gains_file) {
         BOOST_CHECK_SMALL(std::abs(gp[a] - cplx(7 - a, a - 7)), 1e-6);
     std::remove(path.c_str());
 }
+
+BOOST_AUTO_TEST_CASE(interpolate_missing_gains_recovers_a_delay) {
+    // Antenna 0: one turn per 42 channels (the phase wraps across the band, but changes by
+    // less than pi across the gap, the condition for unwrapping) and linear amplitude, missing
+    // at both edges and in a block. The rule is exact for the phase everywhere and for the
+    // amplitude inside the solved range; at the edges it keeps the amplitude of the nearest
+    // solved channel.
+    // Antenna 1: no solution at all; antenna 2: a single solved channel.
+    const int F = 64, A = 3;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<cplx> truth(F), g(static_cast<std::size_t>(F) * A, cplx(nan, nan));
+    for (int f = 0; f < F; ++f) {
+        truth[f] = std::polar(2.0 + 0.01 * f, -2.0 * M_PI * f / 42.0 + 0.7);
+        const bool missing = f < 3 || f > 58 || (f >= 20 && f < 37);
+        if (!missing)
+            g[f * A + 0] = truth[f];
+    }
+    g[10 * A + 2] = cplx(1.0, 1.0);
+    const int changed = charts_mvdr::interpolate_missing_gains(g, F, A);
+    BOOST_CHECK_EQUAL(changed, 3 + 5 + 17);
+    for (int f = 0; f < F; ++f) {
+        const int nearest = f < 3 ? 3 : (f > 58 ? 58 : f);
+        BOOST_CHECK_SMALL(std::remainder(std::arg(g[f * A + 0]) - std::arg(truth[f]), 2 * M_PI),
+                          1e-9);
+        BOOST_CHECK_SMALL(std::abs(g[f * A + 0]) - std::abs(truth[nearest]), 1e-9);
+        BOOST_CHECK(std::isnan(g[f * A + 1].real()));
+        if (f != 10)
+            BOOST_CHECK(std::isnan(g[f * A + 2].real()));
+    }
+}

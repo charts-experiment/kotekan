@@ -61,6 +61,7 @@ def create_mvdr_yaml(
     gains_file: Optional[Path] = None,
     conjugate_gains: Optional[bool] = None,
     gains_antennas: Optional[Sequence[int]] = None,
+    interpolate_gains: bool = False,
     antenna_order: str = "descending",
     write_correlation: bool = True,
     buffer_depth: int = 2,
@@ -123,6 +124,8 @@ def create_mvdr_yaml(
         if gains_antennas:
             ants = json.dumps([int(a) for a in gains_antennas])
             gains += f"\n  gains_antennas: {ants}"
+        if interpolate_gains:
+            gains += "\n  interpolate_gains: true"
 
     corr_dump = ""
     if write_correlation:
