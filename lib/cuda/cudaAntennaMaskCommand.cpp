@@ -1089,20 +1089,44 @@ void cudaAntennaMaskCommand::finalize_frame() {
     float effective_dead_th = current_cfg.dead_power_threshold;
 
     if (num_valid_freqs >= 4) {
+        int n_high_pwr = 0;
+        for (int a = 0; a < _num_elements; ++a) {
+            if (elem_passband_p[a] > 0.5f) {
+                n_high_pwr++;
+            }
+        }
+
+        // Exact max-of-M Rayleigh noise floor matching inspect_channel_coherence_kernel
+        // when RFSoC equalizes empty/unplugged slots to ~0 dB (power > 0.5).
+        const float coh_T = static_cast<float>(std::min<int>(_samples_per_data_set, 256));
+        float rayleigh_mean = 0.0f;
+        if (n_high_pwr >= 4) {
+            const float M = static_cast<float>(std::max(2, n_high_pwr - 8));
+            const float sqrt_logM = std::sqrt(std::max(0.5f, std::log(M)));
+            rayleigh_mean = (sqrt_logM + 0.2886f / sqrt_logM) / std::sqrt(coh_T);
+        }
+        const float seed_cut = std::max(0.025f, rayleigh_mean + 0.005f);
+
         std::vector<float> coh_alive;
         std::vector<float> pb_alive;
+        std::vector<float> pb_alive_all;
         std::vector<float> coh_noise;
         coh_alive.reserve(_num_elements);
         pb_alive.reserve(_num_elements);
+        pb_alive_all.reserve(_num_elements);
         coh_noise.reserve(_num_elements);
 
+        // Include all elements (even manually masked empty slots) when measuring the noise floor.
         for (int a = 0; a < _num_elements; ++a) {
-            if (current_cfg.manual_mask[a] == 0 || elem_passband_p[a] <= 1e-3f) {
+            if (elem_passband_p[a] <= 1e-3f) {
                 continue;
             }
-            if (elem_coh[a] >= 0.025f) {
+            if (elem_coh[a] > seed_cut) {
                 coh_alive.push_back(elem_coh[a]);
-                pb_alive.push_back(elem_passband_p[a]);
+                pb_alive_all.push_back(elem_passband_p[a]);
+                if (current_cfg.manual_mask[a] != 0) {
+                    pb_alive.push_back(elem_passband_p[a]);
+                }
             } else {
                 coh_noise.push_back(elem_coh[a]);
             }
@@ -1111,17 +1135,27 @@ void cudaAntennaMaskCommand::finalize_frame() {
         if (coh_alive.size() >= 3) {
             has_coherent_sky = true;
             const float med_coh_alive = compute_median(coh_alive);
-            const float med_pb_alive = compute_median(pb_alive);
+            const float med_pb_alive =
+                compute_median(pb_alive.empty() ? pb_alive_all : pb_alive);
 
-            float noise_coh_p90 = 0.0f;
             if (!coh_noise.empty()) {
                 std::sort(coh_noise.begin(), coh_noise.end());
-                noise_coh_p90 = coh_noise[(9 * coh_noise.size()) / 10];
+                const float noise_p95 = coh_noise[(95 * coh_noise.size()) / 100];
+                const float noise_med = compute_median(coh_noise);
+                std::vector<float> noise_devs(coh_noise.size());
+                for (std::size_t i = 0; i < coh_noise.size(); ++i) {
+                    noise_devs[i] = std::abs(coh_noise[i] - noise_med);
+                }
+                const float noise_mad = compute_median(noise_devs);
+                const float emp_floor =
+                    std::max(noise_p95 + std::max(0.005f, 3.0f * noise_mad), 0.020f);
+                const float mid_gap = 0.5f * (noise_p95 + med_coh_alive);
+                coh_thresh = std::min(mid_gap, std::max(emp_floor, noise_p95 + 0.004f));
+            } else {
+                const float min_alive = *std::min_element(coh_alive.begin(), coh_alive.end());
+                coh_thresh =
+                    std::min(std::max(0.020f, rayleigh_mean + 0.005f), 0.75f * min_alive);
             }
-
-            const float low_bound = std::max(0.020f, 3.0f * noise_coh_p90);
-            const float high_bound = std::max(low_bound, 0.045f);
-            coh_thresh = std::min(high_bound, std::max(low_bound, 0.25f * med_coh_alive));
 
             const float adaptive_pb_floor = std::max(0.20f, 0.25f * med_pb_alive);
             effective_dead_th = std::min(current_cfg.dead_power_threshold, adaptive_pb_floor);
