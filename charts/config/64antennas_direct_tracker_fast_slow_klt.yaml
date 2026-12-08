@@ -1,0 +1,657 @@
+---
+# ==============================================================================
+# CHARTS 64-Antenna Dual-NIC 100GbE DPDK Fast/Slow Pipeline (RFI + KLT + Direct Tracker)
+# ==============================================================================
+# Fast Path (51.2 ms GPU stream per 336-ch subband):
+#   Stage 0: Dual 100GbE DPDK RFSoC Ingestion + zeroSamples
+#   Stage 1: GPU Antenna Health Inspection & Blanking (cudaAntennaMaskCommand)
+#   Stage 2: Literature-Backed Single-Pass RFI Detection & Excision
+#            (Ravi 2026 Multi-Depth SK + FRB-Guarded Array-Burst EMA + Persistence Lock,
+#             Buch et al. 2025 Noise-Replacement/Zero-Blanking)
+#   Stage 3: Masked Astron Correlator Shuffle + Valid Counts (cudaShuffleAstron + cudaCorrelatorAstron)
+#   Stage 5: Fused FP16 Direct Beam Tracker (cudaDirectBeamTrackerCommand, 8 beams max)
+#
+# Slow Path (~2.0 s async CPU thread per subband):
+#   Stage 4: KLT + Protected Subspace (chartsKltSpatialFilter) consuming Astron visibilities
+#            and valid_counts, protecting the Sun and live tracked beams, and publishing
+#            Hermitian operators K(f) and spatial-managed channels lock-free to Fast Path.
+#   Stage 7: Host Traceability Metadata (chartsTraceabilityMetadata) logging antenna bitmap,
+#            RFI flagged fraction, KLT modes, and beamformer weight norms via FastSlowBridge.
+# ==============================================================================
+
+type: config
+log_level: info
+
+cpu_affinity: [6, 7, 8, 9]
+
+# ------------------------------------------------------------------------------
+# Array Dimensions & Real-Time Sampling Parameters
+# ------------------------------------------------------------------------------
+num_elements: 64
+n_channels_per_packet: 168
+local_subbands_per_packet: 2
+num_local_freq: 336
+spacing_m: 0.6
+
+sample_period_s: 3.333333333333e-6
+samples_per_data_set: 15360
+frame_arrival_period: 0.0512
+bytes_per_dataset: n_channels_per_packet * local_subbands_per_packet * samples_per_data_set
+capture_n_frames: 1687500
+
+# Memory Queues
+buffer_depth: 12
+gpu_buffer_depth: 3
+klt_integration_frames: 40         # 40 * 51.2 ms = 2.048 s covariance cadence
+
+# Correlator Parameters (Astron WMMA N^2 Engine)
+num_data_sets: 1
+block_size: 2
+num_blocks: 528
+elements_per_thread_block: 32
+sizeof_int: 4
+data_format: "cuda_wmma"
+
+# Direct Beam Tracker Parameters
+max_direct_beams: 8
+initial_active_direct_beams: 4
+sizeof_complex_half: 4
+
+# ------------------------------------------------------------------------------
+# Metadata Pool
+# ------------------------------------------------------------------------------
+main_pool:
+    kotekan_metadata_pool: chartsMetadata
+    num_metadata_objects: buffer_depth * 15
+
+# ------------------------------------------------------------------------------
+# Host Buffers
+# ------------------------------------------------------------------------------
+network_capture_buf_0:
+    kotekan_buffer: standard
+    num_frames: buffer_depth
+    frame_size: bytes_per_dataset * num_elements
+    numa_node: 0
+    metadata_pool: main_pool
+    zero_new_frames: true
+    mlock_frames: false
+
+mask_buffer_zeros_0:
+    kotekan_buffer: standard
+    num_frames: buffer_depth
+    frame_size: samples_per_data_set
+    numa_node: 0
+    metadata_pool: main_pool
+
+network_capture_buf_1:
+    kotekan_buffer: standard
+    num_frames: buffer_depth
+    frame_size: bytes_per_dataset * num_elements
+    numa_node: 0
+    metadata_pool: main_pool
+    zero_new_frames: true
+    mlock_frames: false
+
+mask_buffer_zeros_1:
+    kotekan_buffer: standard
+    num_frames: buffer_depth
+    frame_size: samples_per_data_set
+    numa_node: 0
+    metadata_pool: main_pool
+
+# Formed complex32 (2x float16) beams: 15360 * 336 * 8 * 4 = 165,150,720 bytes
+host_formed_beams_buffer_0:
+    kotekan_buffer: standard
+    num_frames: buffer_depth
+    frame_size: samples_per_data_set * num_local_freq * max_direct_beams * sizeof_complex_half
+    numa_node: 0
+    metadata_pool: main_pool
+    zero_new_frames: false
+    mlock_frames: false
+
+host_formed_beams_buffer_1:
+    kotekan_buffer: standard
+    num_frames: buffer_depth
+    frame_size: samples_per_data_set * num_local_freq * max_direct_beams * sizeof_complex_half
+    numa_node: 0
+    metadata_pool: main_pool
+    zero_new_frames: false
+    mlock_frames: false
+
+# Astron raw visibility buffers (D2H transfer for Slow Path KLT, 5.68 MB per frame)
+host_correlation_buffer_0:
+    kotekan_buffer: standard
+    num_frames: buffer_depth
+    frame_size: num_local_freq * num_blocks * (block_size * block_size) * 2 * num_data_sets * sizeof_int
+    numa_node: 0
+    metadata_pool: main_pool
+    zero_new_frames: true
+    mlock_frames: false
+
+host_correlation_buffer_1:
+    kotekan_buffer: standard
+    num_frames: buffer_depth
+    frame_size: num_local_freq * num_blocks * (block_size * block_size) * 2 * num_data_sets * sizeof_int
+    numa_node: 0
+    metadata_pool: main_pool
+    zero_new_frames: true
+    mlock_frames: false
+
+# Exact valid unflagged sample counts per coarse channel (336 * uint32_t = 1,344 bytes)
+host_valid_counts_buffer_0:
+    kotekan_buffer: standard
+    num_frames: buffer_depth
+    frame_size: num_local_freq * sizeof_int
+    numa_node: 0
+    metadata_pool: main_pool
+    zero_new_frames: true
+    mlock_frames: false
+
+host_valid_counts_buffer_1:
+    kotekan_buffer: standard
+    num_frames: buffer_depth
+    frame_size: num_local_freq * sizeof_int
+    numa_node: 0
+    metadata_pool: main_pool
+    zero_new_frames: true
+    mlock_frames: false
+
+# ------------------------------------------------------------------------------
+# Stage 0: DPDK Ingestion (Dual 100GbE Intel E810-C) + ZeroSamples
+# ------------------------------------------------------------------------------
+dpdk:
+    kotekan_stage: dpdkCore
+    lcore_start_delay: 1
+    lcore_cpu_map: [3, 5]
+    main_lcore_cpu: 4
+    lcore_port_map:
+        - [0]
+        - [1]
+    pcie_block_list:
+        - "0000:70:00.0"
+    max_rx_pkt_len: 9000
+    rx_ring_size: 4096
+    num_mbufs: 65536
+    mbuf_data_size: 9216
+
+    handlers:
+        - dpdk_handler: rfsocHandlerShuffle
+          out_buffer: network_capture_buf_0
+          alignment: 15360
+          mask_buf: mask_buffer_zeros_0
+          first_subband: 0
+          coarse_freq_start: 0
+          num_local_freq: 336
+
+        - dpdk_handler: rfsocHandlerShuffle
+          out_buffer: network_capture_buf_1
+          alignment: 15360
+          mask_buf: mask_buffer_zeros_1
+          first_subband: 2
+          coarse_freq_start: 336
+          num_local_freq: 336
+
+zero_samples_0:
+    kotekan_stage: zeroSamples
+    out_buf: network_capture_buf_0
+    lost_samples_buf: mask_buffer_zeros_0
+    zero_value: 0
+    sample_size: 21504
+
+zero_samples_1:
+    kotekan_stage: zeroSamples
+    out_buf: network_capture_buf_1
+    lost_samples_buf: mask_buffer_zeros_1
+    zero_value: 0
+    sample_size: 21504
+
+# ------------------------------------------------------------------------------
+# Fast Path GPU Processing (NVIDIA RTX 5090 GPU 0)
+# ------------------------------------------------------------------------------
+gpu:
+    profiling: true
+    kernel_path: "lib/cuda/kernels"
+    frame_arrival_period: 0.0512
+
+    commands_0: &command_list_0
+        - name: cudaInputData
+          in_buf: host_voltage
+          gpu_mem: voltage_0
+
+        - name: cudaSyncInput
+
+        # Stage 1: Antenna Health Inspection & Blanking
+        - name: cudaAntennaMaskCommand
+          gpu_mem_voltage: voltage_0
+          num_elements: 64
+          num_local_freq: 336
+          samples_per_data_set: 15360
+          buffer_depth: 3
+          sample_stride: 4
+          antenna_order: "descending"
+          int4x2_real_high_nibble: true
+          auto_detect_enabled: true
+          blank_voltages_enabled: true
+          dead_power_threshold: 5.0
+          sat_power_threshold: 80.0
+          clip_fraction_threshold: 0.15
+          revival_frames: 5
+          subband: 0
+          freq_start_hz: 300000000.0
+
+        # Stage 2: Literature-Backed Temporal/Spectral RFI Mitigation
+        - name: cudaRfiMitigationCommand
+          gpu_mem_voltage: voltage_0
+          gpu_mem_rfi_mask: rfi_mask_0
+          num_elements: 64
+          num_local_freq: 336
+          samples_per_data_set: 15360
+          buffer_depth: 3
+          time_chunk_size: 256
+          sample_stride: 1
+          antenna_order: "descending"
+          int4x2_real_high_nibble: true
+          enabled: true
+          blank_voltages_enabled: true
+          excision_mode: "zero_blank"
+          enable_sk_check: true
+          sk_sigma_threshold: 4.5
+          enable_multidepth_sk: true
+          multidepth_sk_sigma_threshold: 5.0
+          enable_time_burst_check: true
+          burst_sigma_threshold: 5.0
+          enable_array_burst_detector: true
+          array_burst_sigma_threshold: 5.0
+          array_burst_min_occupancy: 0.90
+          array_burst_ema_alpha: 0.0017
+          enable_freq_mad_check: true
+          freq_window_half_width: 8
+          mad_sigma_threshold: 6.0
+          enable_saturation_check: true
+          saturation_fraction_threshold: 0.02
+          enable_morphology_sir: true
+          enable_freq_shoulder_check: true
+          freq_shoulder_half_width: 2
+          shoulder_sigma_threshold: 2.5
+          enable_persistent_ema: true
+          enable_ema_freq_prewhite: true
+          ema_alpha: 0.02
+          enable_persistence_lock: true
+          persistence_trigger_frames: 3
+          persistence_hold_frames: 5
+          persistence_trigger_fraction: 0.50
+          accept_dynamic_spatial_managed: true
+          freq_start_hz: 300000000.0
+          freq_step_hz: 300000.0
+
+        # Stage 3: Masked Correlator Shuffle + Valid Counts + Astron WMMA Correlator
+        - name: cudaShuffleAstron
+          gpu_mem_voltage: voltage_0
+          gpu_mem_ordered_voltage: ordered_voltage_0
+          gpu_mem_rfi_mask: rfi_mask_0
+          gpu_mem_valid_counts: valid_counts_0
+          apply_antenna_mask: true
+          apply_rfi_mask_to_correlator: true
+          time_chunk_size: 256
+          num_elements: 64
+          num_local_freq: 336
+          samples_per_data_set: 15360
+          num_data_sets: 1
+          block_size: 2
+          num_blocks: 528
+          buffer_depth: 3
+
+        - name: cudaCorrelatorAstron
+          gpu_mem_voltage: ordered_voltage_0
+          gpu_mem_correlation_matrix: correlation_matrix_0
+          num_elements: 64
+          num_local_freq: 336
+          samples_per_data_set: 15360
+          num_data_sets: 1
+          block_size: 2
+          num_blocks: 528
+          elements_per_thread_block: 32
+          buffer_depth: 3
+
+        # Stage 5: Fused FP16 Direct Astrometric Beam Tracker with Stage 4 KLT Weights
+        - name: cudaDirectBeamTrackerCommand
+          gpu_mem_voltage: voltage_0
+          gpu_mem_formed_beams: formed_beams_0
+          gpu_mem_rfi_mask: rfi_mask_0
+          num_elements: 64
+          num_local_freq: 336
+          samples_per_data_set: 15360
+          spacing_m: 0.6
+          antenna_order: "descending"
+          int4x2_real_high_nibble: true
+          max_beams: 8
+          initial_active_beams: 4
+          buffer_depth: 3
+          time_chunk_size: 256
+          time_unroll: 4
+          beam_tile_size: 4
+          enable_cuda_graph: false
+          enable_grid_mode: false
+          enable_tensor_core: true
+          output_fp16: true
+          enable_klt_spatial_filter: true
+          apply_calibration_gains: true
+          gains_first_channel: 0
+          site_lat_deg: -33.4211146
+          site_lon_deg: -70.8634710
+          site_alt_m: 458.0
+          freq_start_hz: 300000000.0
+          freq_step_hz: 300000.0
+          rest_prefix: "/direct_tracker"
+          # Target 0: Sgr A*
+          source_ra_deg: 266.4168
+          source_dec_deg: -29.0078
+          # Target 1: Vela Pulsar
+          source_ra_deg_1: 128.8361
+          source_dec_deg_1: -45.1764
+          # Target 2: Zenith drift scan
+          source_l0_2: 0.0
+          source_m0_2: 0.0
+          # Target 3: Centaurus A
+          source_ra_deg_3: 201.3651
+          source_dec_deg_3: -43.0191
+
+        - name: cudaSyncOutput
+
+        - name: cudaOutputData
+          in_buf: host_voltage
+          gpu_mem: formed_beams_0
+          out_buf: host_formed_beams
+
+        - name: cudaOutputData
+          in_buf: host_voltage
+          gpu_mem: correlation_matrix_0
+          out_buf: host_correlation
+
+        - name: cudaOutputData
+          in_buf: host_voltage
+          gpu_mem: valid_counts_0
+          out_buf: host_valid_counts
+
+    commands_1: &command_list_1
+        - name: cudaInputData
+          in_buf: host_voltage
+          gpu_mem: voltage_1
+
+        - name: cudaSyncInput
+
+        - name: cudaAntennaMaskCommand
+          gpu_mem_voltage: voltage_1
+          num_elements: 64
+          num_local_freq: 336
+          samples_per_data_set: 15360
+          buffer_depth: 3
+          sample_stride: 4
+          antenna_order: "descending"
+          int4x2_real_high_nibble: true
+          auto_detect_enabled: true
+          blank_voltages_enabled: true
+          dead_power_threshold: 5.0
+          sat_power_threshold: 80.0
+          clip_fraction_threshold: 0.15
+          revival_frames: 5
+          subband: 1
+          freq_start_hz: 400800000.0
+
+        - name: cudaRfiMitigationCommand
+          gpu_mem_voltage: voltage_1
+          gpu_mem_rfi_mask: rfi_mask_1
+          num_elements: 64
+          num_local_freq: 336
+          samples_per_data_set: 15360
+          buffer_depth: 3
+          time_chunk_size: 256
+          sample_stride: 1
+          antenna_order: "descending"
+          int4x2_real_high_nibble: true
+          enabled: true
+          blank_voltages_enabled: true
+          excision_mode: "zero_blank"
+          enable_sk_check: true
+          sk_sigma_threshold: 4.5
+          enable_multidepth_sk: true
+          multidepth_sk_sigma_threshold: 5.0
+          enable_time_burst_check: true
+          burst_sigma_threshold: 5.0
+          enable_array_burst_detector: true
+          array_burst_sigma_threshold: 5.0
+          array_burst_min_occupancy: 0.90
+          array_burst_ema_alpha: 0.0017
+          enable_freq_mad_check: true
+          freq_window_half_width: 8
+          mad_sigma_threshold: 6.0
+          enable_saturation_check: true
+          saturation_fraction_threshold: 0.02
+          enable_morphology_sir: true
+          enable_freq_shoulder_check: true
+          freq_shoulder_half_width: 2
+          shoulder_sigma_threshold: 2.5
+          enable_persistent_ema: true
+          enable_ema_freq_prewhite: true
+          ema_alpha: 0.02
+          enable_persistence_lock: true
+          persistence_trigger_frames: 3
+          persistence_hold_frames: 5
+          persistence_trigger_fraction: 0.50
+          accept_dynamic_spatial_managed: true
+          freq_start_hz: 400800000.0
+          freq_step_hz: 300000.0
+
+        - name: cudaShuffleAstron
+          gpu_mem_voltage: voltage_1
+          gpu_mem_ordered_voltage: ordered_voltage_1
+          gpu_mem_rfi_mask: rfi_mask_1
+          gpu_mem_valid_counts: valid_counts_1
+          apply_antenna_mask: true
+          apply_rfi_mask_to_correlator: true
+          time_chunk_size: 256
+          num_elements: 64
+          num_local_freq: 336
+          samples_per_data_set: 15360
+          num_data_sets: 1
+          block_size: 2
+          num_blocks: 528
+          buffer_depth: 3
+
+        - name: cudaCorrelatorAstron
+          gpu_mem_voltage: ordered_voltage_1
+          gpu_mem_correlation_matrix: correlation_matrix_1
+          num_elements: 64
+          num_local_freq: 336
+          samples_per_data_set: 15360
+          num_data_sets: 1
+          block_size: 2
+          num_blocks: 528
+          elements_per_thread_block: 32
+          buffer_depth: 3
+
+        - name: cudaDirectBeamTrackerCommand
+          gpu_mem_voltage: voltage_1
+          gpu_mem_formed_beams: formed_beams_1
+          gpu_mem_rfi_mask: rfi_mask_1
+          num_elements: 64
+          num_local_freq: 336
+          samples_per_data_set: 15360
+          spacing_m: 0.6
+          antenna_order: "descending"
+          int4x2_real_high_nibble: true
+          max_beams: 8
+          initial_active_beams: 4
+          buffer_depth: 3
+          time_chunk_size: 256
+          time_unroll: 4
+          beam_tile_size: 4
+          enable_cuda_graph: false
+          enable_grid_mode: false
+          enable_tensor_core: true
+          output_fp16: true
+          enable_klt_spatial_filter: true
+          apply_calibration_gains: true
+          gains_first_channel: 336
+          site_lat_deg: -33.4211146
+          site_lon_deg: -70.8634710
+          site_alt_m: 458.0
+          freq_start_hz: 400800000.0
+          freq_step_hz: 300000.0
+          rest_prefix: "/direct_tracker"
+          source_ra_deg: 266.4168
+          source_dec_deg: -29.0078
+          source_ra_deg_1: 128.8361
+          source_dec_deg_1: -45.1764
+          source_l0_2: 0.0
+          source_m0_2: 0.0
+          source_ra_deg_3: 201.3651
+          source_dec_deg_3: -43.0191
+
+        - name: cudaSyncOutput
+
+        - name: cudaOutputData
+          in_buf: host_voltage
+          gpu_mem: formed_beams_1
+          out_buf: host_formed_beams
+
+        - name: cudaOutputData
+          in_buf: host_voltage
+          gpu_mem: correlation_matrix_1
+          out_buf: host_correlation
+
+        - name: cudaOutputData
+          in_buf: host_voltage
+          gpu_mem: valid_counts_1
+          out_buf: host_valid_counts
+
+    gpu_0:
+        kotekan_stage: cudaProcess
+        gpu_id: 0
+        cuda_stream_base: 0
+        num_cuda_streams: 6
+        buffer_depth: 3
+        commands: *command_list_0
+        in_buffers:
+            host_voltage: network_capture_buf_0
+        out_buffers:
+            host_formed_beams: host_formed_beams_buffer_0
+            host_correlation: host_correlation_buffer_0
+            host_valid_counts: host_valid_counts_buffer_0
+
+    gpu_1:
+        kotekan_stage: cudaProcess
+        gpu_id: 0
+        cuda_stream_base: 1
+        num_cuda_streams: 6
+        buffer_depth: 3
+        commands: *command_list_1
+        in_buffers:
+            host_voltage: network_capture_buf_1
+        out_buffers:
+            host_formed_beams: host_formed_beams_buffer_1
+            host_correlation: host_correlation_buffer_1
+            host_valid_counts: host_valid_counts_buffer_1
+
+# ------------------------------------------------------------------------------
+# Stage 4: Online Async Slow Path (KLT + Protected Subspace)
+# ------------------------------------------------------------------------------
+klt_spatial_filter_0:
+    kotekan_stage: chartsKltSpatialFilter
+    in_buf: host_correlation_buffer_0
+    valid_counts_buf: host_valid_counts_buffer_0
+    num_elements: 64
+    num_local_freq: 336
+    block_size: 2
+    samples_per_data_set: 15360
+    integration_frames: klt_integration_frames
+    update_period_frames: klt_integration_frames
+    freq_start_hz: 300000000.0
+    freq_step_hz: 300000.0
+    spacing_m: 0.6
+    antenna_order: "descending"
+    tracker_rest_prefix: "/direct_tracker"
+    site_lat_deg: -33.4211146
+    site_lon_deg: -70.8634710
+    enabled: true
+    filter_mode: "klt_protected"
+    hard_null_rfi_modes: true
+    rfi_eigenvalue_ratio_threshold: 10.0
+    mode_eigenvalue_ratio_threshold: 6.0
+    max_null_modes: 4
+    diagonal_loading: 0.05
+    max_wng_db: 6.0
+    min_valid_sample_fraction: 0.10
+    protect_sun: true
+    protect_tracked_beams: true
+    auto_manage_rfi_channels: true
+
+klt_spatial_filter_1:
+    kotekan_stage: chartsKltSpatialFilter
+    in_buf: host_correlation_buffer_1
+    valid_counts_buf: host_valid_counts_buffer_1
+    num_elements: 64
+    num_local_freq: 336
+    block_size: 2
+    samples_per_data_set: 15360
+    integration_frames: klt_integration_frames
+    update_period_frames: klt_integration_frames
+    freq_start_hz: 400800000.0
+    freq_step_hz: 300000.0
+    spacing_m: 0.6
+    antenna_order: "descending"
+    tracker_rest_prefix: "/direct_tracker"
+    site_lat_deg: -33.4211146
+    site_lon_deg: -70.8634710
+    enabled: true
+    filter_mode: "klt_protected"
+    hard_null_rfi_modes: true
+    rfi_eigenvalue_ratio_threshold: 10.0
+    mode_eigenvalue_ratio_threshold: 6.0
+    max_null_modes: 4
+    diagonal_loading: 0.05
+    max_wng_db: 6.0
+    min_valid_sample_fraction: 0.10
+    protect_sun: true
+    protect_tracked_beams: true
+    auto_manage_rfi_channels: true
+
+# ------------------------------------------------------------------------------
+# Beam Output Inspection Sinks (Stage 5 Output)
+# ------------------------------------------------------------------------------
+inspect_beams_0:
+    kotekan_stage: restInspectFrame
+    in_buf: host_formed_beams_buffer_0
+    len: 4194304
+
+inspect_beams_1:
+    kotekan_stage: restInspectFrame
+    in_buf: host_formed_beams_buffer_1
+    len: 4194304
+
+# ------------------------------------------------------------------------------
+# Stage 7: Lightweight Per-Frame Traceability Metadata
+# ------------------------------------------------------------------------------
+traceability_0:
+    kotekan_stage: chartsTraceabilityMetadata
+    in_buf: host_valid_counts_buffer_0
+    tracker_rest_prefix: "/direct_tracker"
+    num_elements: 64
+    freq_start_hz: 300000000.0
+    num_local_freq: 336
+    output_path: ""
+    emit_every_n_frames: 1
+    ring_capacity: 128
+    include_per_channel: false
+
+traceability_1:
+    kotekan_stage: chartsTraceabilityMetadata
+    in_buf: host_valid_counts_buffer_1
+    tracker_rest_prefix: "/direct_tracker"
+    num_elements: 64
+    freq_start_hz: 400800000.0
+    num_local_freq: 336
+    output_path: ""
+    emit_every_n_frames: 1
+    ring_capacity: 128
+    include_per_channel: false

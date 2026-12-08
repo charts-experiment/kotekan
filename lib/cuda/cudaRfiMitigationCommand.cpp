@@ -1,6 +1,7 @@
 #include "cudaRfiMitigationCommand.hpp"
 
 #include "chartsConstants.hpp"
+#include "chartsFastSlowBridge.hpp"
 #include "chartsMetadata.hpp"
 #include "chordMetadata.hpp"
 #include "cudaAntennaMaskCommand.hpp"
@@ -49,7 +50,11 @@ cudaRfiMitigationCommand::cudaRfiMitigationCommand(Config& config, const std::st
 
     _gpu_mem_voltage = config.get_default<std::string>(unique_name, "gpu_mem_voltage", "voltage_0");
     _gpu_mem_rfi_mask = config.get_default<std::string>(unique_name, "gpu_mem_rfi_mask", "");
+    _gpu_mem_valid_counts =
+        config.get_default<std::string>(unique_name, "gpu_mem_valid_counts", "");
     _antenna_order = config.get_default<std::string>(unique_name, "antenna_order", "descending");
+    _int4x2_real_high_nibble =
+        config.get_default<bool>(unique_name, "int4x2_real_high_nibble", true);
 
     const bool is_subband_1 = (_gpu_mem_voltage.find("_1") != std::string::npos);
     const double default_f0 =
@@ -96,6 +101,8 @@ cudaRfiMitigationCommand::cudaRfiMitigationCommand(Config& config, const std::st
     init_cfg.enabled = config.get_default<bool>(unique_name, "enabled", true);
     init_cfg.blank_voltages_enabled =
         config.get_default<bool>(unique_name, "blank_voltages_enabled", true);
+    init_cfg.excision_mode = parse_rfi_excision_mode(
+        config.get_default<std::string>(unique_name, "excision_mode", "zero_blank"));
     init_cfg.time_chunk_size = static_cast<std::size_t>(
         std::max<int32_t>(16, config.get_default<int32_t>(unique_name, "time_chunk_size", 256)));
     init_cfg.sample_stride = static_cast<std::size_t>(
@@ -105,10 +112,26 @@ cudaRfiMitigationCommand::cudaRfiMitigationCommand(Config& config, const std::st
     init_cfg.sk_sigma_threshold =
         config.get_default<float>(unique_name, "sk_sigma_threshold", 4.5f);
 
+    init_cfg.enable_multidepth_sk =
+        config.get_default<bool>(unique_name, "enable_multidepth_sk", true);
+    init_cfg.multidepth_sk_sigma_threshold =
+        config.get_default<float>(unique_name, "multidepth_sk_sigma_threshold", 5.0f);
+
     init_cfg.enable_time_burst_check =
         config.get_default<bool>(unique_name, "enable_time_burst_check", true);
     init_cfg.burst_sigma_threshold =
         config.get_default<float>(unique_name, "burst_sigma_threshold", 5.0f);
+
+    init_cfg.enable_array_burst_detector =
+        config.get_default<bool>(unique_name, "enable_array_burst_detector", true);
+    init_cfg.array_burst_sigma_threshold =
+        config.get_default<float>(unique_name, "array_burst_sigma_threshold", 5.0f);
+    init_cfg.array_burst_min_occupancy = std::min<float>(
+        1.0f, std::max<float>(0.1f, config.get_default<float>(unique_name,
+                                                               "array_burst_min_occupancy", 0.90f)));
+    init_cfg.array_burst_ema_alpha = std::min<float>(
+        1.0f, std::max<float>(1.0e-5f, config.get_default<float>(unique_name,
+                                                                 "array_burst_ema_alpha", 0.0017f)));
 
     init_cfg.enable_freq_mad_check =
         config.get_default<bool>(unique_name, "enable_freq_mad_check", true);
@@ -138,17 +161,36 @@ cudaRfiMitigationCommand::cudaRfiMitigationCommand(Config& config, const std::st
     init_cfg.ema_alpha = std::min<float>(
         1.0f, std::max<float>(1.0e-4f, config.get_default<float>(unique_name, "ema_alpha", 0.02f)));
 
+    init_cfg.enable_persistence_lock =
+        config.get_default<bool>(unique_name, "enable_persistence_lock", true);
+    init_cfg.persistence_trigger_frames = static_cast<std::uint16_t>(
+        std::max<int>(1, config.get_default<int>(unique_name, "persistence_trigger_frames", 3)));
+    init_cfg.persistence_hold_frames = static_cast<std::uint16_t>(
+        std::max<int>(0, config.get_default<int>(unique_name, "persistence_hold_frames", 5)));
+    init_cfg.persistence_trigger_fraction = std::min<float>(
+        1.0f, std::max<float>(0.05f, config.get_default<float>(unique_name,
+                                                               "persistence_trigger_fraction", 0.50f)));
+
     auto notch_flat =
         config.get_default<std::vector<double>>(unique_name, "static_notch_bands_mhz", {});
     for (std::size_t i = 0; i + 1 < notch_flat.size(); i += 2) {
         init_cfg.static_notch_bands_mhz.emplace_back(notch_flat[i], notch_flat[i + 1]);
     }
+    auto spatial_flat =
+        config.get_default<std::vector<double>>(unique_name, "spatial_managed_bands_mhz", {});
+    for (std::size_t i = 0; i + 1 < spatial_flat.size(); i += 2) {
+        init_cfg.spatial_managed_bands_mhz.emplace_back(spatial_flat[i], spatial_flat[i + 1]);
+    }
+    init_cfg.accept_dynamic_spatial_managed =
+        config.get_default<bool>(unique_name, "accept_dynamic_spatial_managed", true);
 
     _num_chunks =
         (static_cast<std::size_t>(_samples_per_data_set) + init_cfg.time_chunk_size - 1)
         / init_cfg.time_chunk_size;
     _last_channel_stats.resize(static_cast<std::size_t>(_num_local_freq));
     _h_static_notch.assign(static_cast<std::size_t>(_num_local_freq), 0);
+    _h_spatial_managed.assign(static_cast<std::size_t>(_num_local_freq), 0);
+    _h_dynamic_spatial_managed.assign(static_cast<std::size_t>(_num_local_freq), 0);
     _pending_channel_gains.assign(static_cast<std::size_t>(_num_local_freq), 1.0f);
     _exec_channel_gains.assign(static_cast<std::size_t>(_num_local_freq), 1.0f);
 
@@ -183,12 +225,19 @@ cudaRfiMitigationCommand::cudaRfiMitigationCommand(Config& config, const std::st
 
                 reply["enabled"] = cfg.enabled;
                 reply["blank_voltages_enabled"] = cfg.blank_voltages_enabled;
+                reply["excision_mode"] = rfi_excision_mode_to_string(cfg.excision_mode);
                 reply["time_chunk_size"] = cfg.time_chunk_size;
                 reply["sample_stride"] = cfg.sample_stride;
                 reply["enable_sk_check"] = cfg.enable_sk_check;
                 reply["sk_sigma_threshold"] = cfg.sk_sigma_threshold;
+                reply["enable_multidepth_sk"] = cfg.enable_multidepth_sk;
+                reply["multidepth_sk_sigma_threshold"] = cfg.multidepth_sk_sigma_threshold;
                 reply["enable_time_burst_check"] = cfg.enable_time_burst_check;
                 reply["burst_sigma_threshold"] = cfg.burst_sigma_threshold;
+                reply["enable_array_burst_detector"] = cfg.enable_array_burst_detector;
+                reply["array_burst_sigma_threshold"] = cfg.array_burst_sigma_threshold;
+                reply["array_burst_min_occupancy"] = cfg.array_burst_min_occupancy;
+                reply["array_burst_ema_alpha"] = cfg.array_burst_ema_alpha;
                 reply["enable_freq_mad_check"] = cfg.enable_freq_mad_check;
                 reply["freq_window_half_width"] = cfg.freq_window_half_width;
                 reply["mad_sigma_threshold"] = cfg.mad_sigma_threshold;
@@ -202,11 +251,21 @@ cudaRfiMitigationCommand::cudaRfiMitigationCommand(Config& config, const std::st
                 reply["enable_persistent_ema"] = cfg.enable_persistent_ema;
                 reply["enable_ema_freq_prewhite"] = cfg.enable_ema_freq_prewhite;
                 reply["ema_alpha"] = cfg.ema_alpha;
+                reply["enable_persistence_lock"] = cfg.enable_persistence_lock;
+                reply["persistence_trigger_frames"] = cfg.persistence_trigger_frames;
+                reply["persistence_hold_frames"] = cfg.persistence_hold_frames;
+                reply["persistence_trigger_fraction"] = cfg.persistence_trigger_fraction;
+                reply["accept_dynamic_spatial_managed"] = cfg.accept_dynamic_spatial_managed;
                 nlohmann::json notch_arr = nlohmann::json::array();
                 for (const auto& [lo_mhz, hi_mhz] : cfg.static_notch_bands_mhz) {
                     notch_arr.push_back({lo_mhz, hi_mhz});
                 }
                 reply["static_notch_bands_mhz"] = notch_arr;
+                nlohmann::json spatial_arr = nlohmann::json::array();
+                for (const auto& [lo_mhz, hi_mhz] : cfg.spatial_managed_bands_mhz) {
+                    spatial_arr.push_back({lo_mhz, hi_mhz});
+                }
+                reply["spatial_managed_bands_mhz"] = spatial_arr;
 
                 int total_channels = 0;
                 int flagged_channels = 0;
@@ -321,16 +380,55 @@ cudaRfiMitigationCommand::cudaRfiMitigationCommand(Config& config, const std::st
                         if (j.contains("blank_voltages_enabled"))
                             _shared_config.blank_voltages_enabled =
                                 j["blank_voltages_enabled"].get<bool>();
+                        if (j.contains("excision_mode"))
+                            _shared_config.excision_mode =
+                                parse_rfi_excision_mode(j["excision_mode"].get<std::string>());
                         if (j.contains("enable_sk_check"))
                             _shared_config.enable_sk_check = j["enable_sk_check"].get<bool>();
                         if (j.contains("sk_sigma_threshold"))
                             _shared_config.sk_sigma_threshold = j["sk_sigma_threshold"].get<float>();
+                        if (j.contains("enable_multidepth_sk"))
+                            _shared_config.enable_multidepth_sk =
+                                j["enable_multidepth_sk"].get<bool>();
+                        if (j.contains("multidepth_sk_sigma_threshold"))
+                            _shared_config.multidepth_sk_sigma_threshold =
+                                j["multidepth_sk_sigma_threshold"].get<float>();
                         if (j.contains("enable_time_burst_check"))
                             _shared_config.enable_time_burst_check =
                                 j["enable_time_burst_check"].get<bool>();
                         if (j.contains("burst_sigma_threshold"))
                             _shared_config.burst_sigma_threshold =
                                 j["burst_sigma_threshold"].get<float>();
+                        if (j.contains("enable_array_burst_detector"))
+                            _shared_config.enable_array_burst_detector =
+                                j["enable_array_burst_detector"].get<bool>();
+                        if (j.contains("array_burst_sigma_threshold"))
+                            _shared_config.array_burst_sigma_threshold =
+                                j["array_burst_sigma_threshold"].get<float>();
+                        if (j.contains("array_burst_min_occupancy"))
+                            _shared_config.array_burst_min_occupancy = std::min<float>(
+                                1.0f,
+                                std::max<float>(0.1f, j["array_burst_min_occupancy"].get<float>()));
+                        if (j.contains("array_burst_ema_alpha"))
+                            _shared_config.array_burst_ema_alpha = std::min<float>(
+                                1.0f,
+                                std::max<float>(1.0e-5f, j["array_burst_ema_alpha"].get<float>()));
+                        if (j.contains("enable_persistence_lock"))
+                            _shared_config.enable_persistence_lock =
+                                j["enable_persistence_lock"].get<bool>();
+                        if (j.contains("persistence_trigger_frames"))
+                            _shared_config.persistence_trigger_frames = static_cast<std::uint16_t>(
+                                std::max<int>(1, j["persistence_trigger_frames"].get<int>()));
+                        if (j.contains("persistence_hold_frames"))
+                            _shared_config.persistence_hold_frames = static_cast<std::uint16_t>(
+                                std::max<int>(0, j["persistence_hold_frames"].get<int>()));
+                        if (j.contains("persistence_trigger_fraction"))
+                            _shared_config.persistence_trigger_fraction = std::min<float>(
+                                1.0f, std::max<float>(
+                                          0.05f, j["persistence_trigger_fraction"].get<float>()));
+                        if (j.contains("accept_dynamic_spatial_managed"))
+                            _shared_config.accept_dynamic_spatial_managed =
+                                j["accept_dynamic_spatial_managed"].get<bool>();
                         if (j.contains("enable_freq_mad_check"))
                             _shared_config.enable_freq_mad_check =
                                 j["enable_freq_mad_check"].get<bool>();
@@ -388,6 +486,25 @@ cudaRfiMitigationCommand::cudaRfiMitigationCommand(Config& config, const std::st
                                 }
                             }
                             _shared_config.static_notch_bands_mhz = std::move(new_notches);
+                        }
+                        if (j.contains("spatial_managed_bands_mhz")
+                            && j["spatial_managed_bands_mhz"].is_array()) {
+                            std::vector<std::pair<double, double>> new_spatial;
+                            const auto& arr = j["spatial_managed_bands_mhz"];
+                            if (!arr.empty() && arr.front().is_array()) {
+                                for (const auto& pair_item : arr) {
+                                    if (pair_item.is_array() && pair_item.size() >= 2) {
+                                        new_spatial.emplace_back(pair_item[0].get<double>(),
+                                                                 pair_item[1].get<double>());
+                                    }
+                                }
+                            } else {
+                                for (std::size_t k = 0; k + 1 < arr.size(); k += 2) {
+                                    new_spatial.emplace_back(arr[k].get<double>(),
+                                                             arr[k + 1].get<double>());
+                                }
+                            }
+                            _shared_config.spatial_managed_bands_mhz = std::move(new_spatial);
                         }
                         if (j.contains("reset_ema") && j["reset_ema"].get<bool>()) {
                             _ema_reset_generation++;
@@ -512,6 +629,10 @@ cudaRfiMitigationCommand::cudaRfiMitigationCommand(Config& config, const std::st
         gpu_buffers_used.push_back(std::make_tuple(_gpu_mem_rfi_mask, false, true, true));
         device.register_gpu_memory_name(_gpu_mem_rfi_mask);
     }
+    if (!_gpu_mem_valid_counts.empty()) {
+        gpu_buffers_used.push_back(std::make_tuple(_gpu_mem_valid_counts, false, true, true));
+        device.register_gpu_memory_name(_gpu_mem_valid_counts);
+    }
 
     allocate_device_buffers();
 }
@@ -530,23 +651,51 @@ void cudaRfiMitigationCommand::allocate_device_buffers() {
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_chunk_power, n_cells * sizeof(float)));
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_chunk_sk, n_cells * sizeof(float)));
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_chunk_sat_frac, n_cells * sizeof(float)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_chunk_arr_s1, n_cells * sizeof(float)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_chunk_arr_s2, n_cells * sizeof(float)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_chunk_neff, n_cells * sizeof(float)));
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_static_notch, _num_local_freq * sizeof(std::uint8_t)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_spatial_managed, _num_local_freq * sizeof(std::uint8_t)));
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_channel_gains, _num_local_freq * sizeof(float)));
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_chunk_rfi_mask, n_cells * sizeof(std::uint8_t)));
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_channel_stats, _num_local_freq * sizeof(RfiChannelStats)));
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_exempt_channels, _num_local_freq * sizeof(std::uint8_t)));
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_ema_power, _num_local_freq * sizeof(float)));
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_ema_mad, _num_local_freq * sizeof(float)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_array_burst_ema_mean, sizeof(float)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_array_burst_ema_mad, sizeof(float)));
+    CHECK_CUDA_ERROR_NON_OO(
+        cudaMalloc(&_d_persist_hit_count, _num_local_freq * sizeof(std::uint16_t)));
+    CHECK_CUDA_ERROR_NON_OO(
+        cudaMalloc(&_d_persist_hold_rem, _num_local_freq * sizeof(std::uint16_t)));
+    CHECK_CUDA_ERROR_NON_OO(
+        cudaMalloc(&_d_persist_reason, _num_local_freq * sizeof(std::uint8_t)));
+    CHECK_CUDA_ERROR_NON_OO(
+        cudaMalloc(&_d_valid_counts, _num_local_freq * sizeof(std::uint32_t)));
     CHECK_CUDA_ERROR_NON_OO(
         cudaMallocHost(&_h_channel_stats, _num_local_freq * sizeof(RfiChannelStats)));
 
     CHECK_CUDA_ERROR_NON_OO(cudaMemset(_d_chunk_power, 0, n_cells * sizeof(float)));
     CHECK_CUDA_ERROR_NON_OO(cudaMemset(_d_chunk_sk, 0, n_cells * sizeof(float)));
     CHECK_CUDA_ERROR_NON_OO(cudaMemset(_d_chunk_sat_frac, 0, n_cells * sizeof(float)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMemset(_d_chunk_arr_s1, 0, n_cells * sizeof(float)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMemset(_d_chunk_arr_s2, 0, n_cells * sizeof(float)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMemset(_d_chunk_neff, 0, n_cells * sizeof(float)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMemset(_d_spatial_managed, 0, _num_local_freq * sizeof(std::uint8_t)));
     CHECK_CUDA_ERROR_NON_OO(cudaMemset(_d_channel_gains, 0, _num_local_freq * sizeof(float)));
     CHECK_CUDA_ERROR_NON_OO(cudaMemset(_d_chunk_rfi_mask, 0, n_cells * sizeof(std::uint8_t)));
     CHECK_CUDA_ERROR_NON_OO(cudaMemset(_d_ema_power, 0, _num_local_freq * sizeof(float)));
     CHECK_CUDA_ERROR_NON_OO(cudaMemset(_d_ema_mad, 0, _num_local_freq * sizeof(float)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMemset(_d_array_burst_ema_mean, 0, sizeof(float)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMemset(_d_array_burst_ema_mad, 0, sizeof(float)));
+    CHECK_CUDA_ERROR_NON_OO(
+        cudaMemset(_d_persist_hit_count, 0, _num_local_freq * sizeof(std::uint16_t)));
+    CHECK_CUDA_ERROR_NON_OO(
+        cudaMemset(_d_persist_hold_rem, 0, _num_local_freq * sizeof(std::uint16_t)));
+    CHECK_CUDA_ERROR_NON_OO(
+        cudaMemset(_d_persist_reason, 0, _num_local_freq * sizeof(std::uint8_t)));
+    CHECK_CUDA_ERROR_NON_OO(
+        cudaMemset(_d_valid_counts, 0, _num_local_freq * sizeof(std::uint32_t)));
     CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(_d_exempt_channels, _h_exempt_channels.data(),
                                        _num_local_freq * sizeof(std::uint8_t),
                                        cudaMemcpyHostToDevice));
@@ -563,6 +712,7 @@ void cudaRfiMitigationCommand::allocate_device_buffers() {
     }
 
     rebuild_static_notch_mask(get_config());
+    rebuild_spatial_managed_mask(get_config());
 }
 
 void cudaRfiMitigationCommand::free_device_buffers() {
@@ -582,9 +732,25 @@ void cudaRfiMitigationCommand::free_device_buffers() {
         cudaFree(_d_chunk_sat_frac);
         _d_chunk_sat_frac = nullptr;
     }
+    if (_d_chunk_arr_s1) {
+        cudaFree(_d_chunk_arr_s1);
+        _d_chunk_arr_s1 = nullptr;
+    }
+    if (_d_chunk_arr_s2) {
+        cudaFree(_d_chunk_arr_s2);
+        _d_chunk_arr_s2 = nullptr;
+    }
+    if (_d_chunk_neff) {
+        cudaFree(_d_chunk_neff);
+        _d_chunk_neff = nullptr;
+    }
     if (_d_static_notch) {
         cudaFree(_d_static_notch);
         _d_static_notch = nullptr;
+    }
+    if (_d_spatial_managed) {
+        cudaFree(_d_spatial_managed);
+        _d_spatial_managed = nullptr;
     }
     if (_d_channel_gains) {
         cudaFree(_d_channel_gains);
@@ -606,6 +772,30 @@ void cudaRfiMitigationCommand::free_device_buffers() {
         cudaFree(_d_ema_mad);
         _d_ema_mad = nullptr;
     }
+    if (_d_array_burst_ema_mean) {
+        cudaFree(_d_array_burst_ema_mean);
+        _d_array_burst_ema_mean = nullptr;
+    }
+    if (_d_array_burst_ema_mad) {
+        cudaFree(_d_array_burst_ema_mad);
+        _d_array_burst_ema_mad = nullptr;
+    }
+    if (_d_persist_hit_count) {
+        cudaFree(_d_persist_hit_count);
+        _d_persist_hit_count = nullptr;
+    }
+    if (_d_persist_hold_rem) {
+        cudaFree(_d_persist_hold_rem);
+        _d_persist_hold_rem = nullptr;
+    }
+    if (_d_persist_reason) {
+        cudaFree(_d_persist_reason);
+        _d_persist_reason = nullptr;
+    }
+    if (_d_valid_counts) {
+        cudaFree(_d_valid_counts);
+        _d_valid_counts = nullptr;
+    }
     if (_d_channel_stats) {
         cudaFree(_d_channel_stats);
         _d_channel_stats = nullptr;
@@ -613,6 +803,38 @@ void cudaRfiMitigationCommand::free_device_buffers() {
     if (_h_channel_stats) {
         cudaFreeHost(_h_channel_stats);
         _h_channel_stats = nullptr;
+    }
+}
+
+void cudaRfiMitigationCommand::rebuild_spatial_managed_mask(const RfiMitigationConfig& cfg,
+                                                            cudaStream_t stream) {
+    _h_spatial_managed.assign(static_cast<std::size_t>(_num_local_freq), 0);
+    for (int f = 0; f < _num_local_freq; ++f) {
+        const double f_mhz = (_freq_start_hz + static_cast<double>(f) * _freq_step_hz) * 1.0e-6;
+        bool managed = false;
+        for (const auto& [lo_mhz, hi_mhz] : cfg.spatial_managed_bands_mhz) {
+            if (f_mhz >= lo_mhz && f_mhz <= hi_mhz) {
+                managed = true;
+                break;
+            }
+        }
+        if (!managed && cfg.accept_dynamic_spatial_managed
+            && f < static_cast<int>(_h_dynamic_spatial_managed.size())
+            && _h_dynamic_spatial_managed[static_cast<std::size_t>(f)] != 0) {
+            managed = true;
+        }
+        _h_spatial_managed[static_cast<std::size_t>(f)] = managed ? 1 : 0;
+    }
+    if (_d_spatial_managed == nullptr)
+        return;
+    if (stream != nullptr) {
+        CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(_d_spatial_managed, _h_spatial_managed.data(),
+                                                _num_local_freq * sizeof(std::uint8_t),
+                                                cudaMemcpyHostToDevice, stream));
+    } else {
+        CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(_d_spatial_managed, _h_spatial_managed.data(),
+                                           _num_local_freq * sizeof(std::uint8_t),
+                                           cudaMemcpyHostToDevice));
     }
 }
 
@@ -816,9 +1038,27 @@ cudaEvent_t cudaRfiMitigationCommand::execute(cudaPipelineState& /*pipestate*/,
         _applied_solar_exempt_gen = solar_gen;
     }
 
-    if (_applied_rfi_cfg_gen != cfg_gen) {
+    bool cfg_changed = (_applied_rfi_cfg_gen != cfg_gen);
+    if (cfg_changed) {
         rebuild_static_notch_mask(cfg, stream);
         _applied_rfi_cfg_gen = cfg_gen;
+    }
+
+    auto& bridge = charts_fast_slow::FastSlowBridge::instance();
+    const std::uint64_t dyn_sp_gen =
+        cfg.accept_dynamic_spatial_managed
+            ? bridge.latest_spatial_managed_generation(_freq_start_hz, _num_local_freq)
+            : 0ULL;
+    if (cfg_changed || dyn_sp_gen != _applied_spatial_managed_gen) {
+        if (cfg.accept_dynamic_spatial_managed && dyn_sp_gen > 0ULL) {
+            if (auto snap = bridge.get_spatial_managed_channels(_freq_start_hz, _num_local_freq)) {
+                _h_dynamic_spatial_managed = snap->managed_channels;
+            }
+        } else if (!cfg.accept_dynamic_spatial_managed) {
+            std::fill(_h_dynamic_spatial_managed.begin(), _h_dynamic_spatial_managed.end(), 0);
+        }
+        rebuild_spatial_managed_mask(cfg, stream);
+        _applied_spatial_managed_gen = dyn_sp_gen;
     }
     if (upload_gains_now && _d_channel_gains != nullptr) {
         CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(_d_channel_gains, _exec_channel_gains.data(),
@@ -865,6 +1105,24 @@ cudaEvent_t cudaRfiMitigationCommand::execute(cudaPipelineState& /*pipestate*/,
             CHECK_CUDA_ERROR_NON_OO(
                 cudaMemsetAsync(_d_ema_mad, 0, _num_local_freq * sizeof(float), stream));
         }
+        if (_d_array_burst_ema_mean) {
+            CHECK_CUDA_ERROR_NON_OO(cudaMemsetAsync(_d_array_burst_ema_mean, 0, sizeof(float), stream));
+        }
+        if (_d_array_burst_ema_mad) {
+            CHECK_CUDA_ERROR_NON_OO(cudaMemsetAsync(_d_array_burst_ema_mad, 0, sizeof(float), stream));
+        }
+        if (_d_persist_hit_count) {
+            CHECK_CUDA_ERROR_NON_OO(cudaMemsetAsync(
+                _d_persist_hit_count, 0, _num_local_freq * sizeof(std::uint16_t), stream));
+        }
+        if (_d_persist_hold_rem) {
+            CHECK_CUDA_ERROR_NON_OO(cudaMemsetAsync(
+                _d_persist_hold_rem, 0, _num_local_freq * sizeof(std::uint16_t), stream));
+        }
+        if (_d_persist_reason) {
+            CHECK_CUDA_ERROR_NON_OO(cudaMemsetAsync(
+                _d_persist_reason, 0, _num_local_freq * sizeof(std::uint8_t), stream));
+        }
         _applied_ema_reset_gen = ema_reset_gen;
     } else if (!ema_reset_chans.empty()) {
         for (int f_idx : ema_reset_chans) {
@@ -877,6 +1135,35 @@ cudaEvent_t cudaRfiMitigationCommand::execute(cudaPipelineState& /*pipestate*/,
                     CHECK_CUDA_ERROR_NON_OO(
                         cudaMemsetAsync(_d_ema_mad + f_idx, 0, sizeof(float), stream));
                 }
+                if (_d_persist_hit_count) {
+                    CHECK_CUDA_ERROR_NON_OO(cudaMemsetAsync(_d_persist_hit_count + f_idx, 0,
+                                                            sizeof(std::uint16_t), stream));
+                }
+                if (_d_persist_hold_rem) {
+                    CHECK_CUDA_ERROR_NON_OO(cudaMemsetAsync(_d_persist_hold_rem + f_idx, 0,
+                                                            sizeof(std::uint16_t), stream));
+                }
+            }
+        }
+    }
+
+    const DirectInputFormat input_format =
+        is_swapped_withoffset
+            ? DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET
+            : (_int4x2_real_high_nibble ? DirectInputFormat::INT4X2_SWAPPED
+                                        : DirectInputFormat::INT4X2);
+
+    std::uint32_t* d_out_vc_ptr = _d_valid_counts;
+    void* d_ring_vc = nullptr;
+    if (!_gpu_mem_valid_counts.empty()) {
+        const std::size_t vc_bytes =
+            static_cast<std::size_t>(_num_local_freq) * sizeof(std::uint32_t);
+        d_ring_vc = device.get_gpu_memory_array(_gpu_mem_valid_counts, gpu_frame_id,
+                                                _gpu_buffer_depth, vc_bytes);
+        if (d_ring_vc) {
+            d_out_vc_ptr = reinterpret_cast<std::uint32_t*>(d_ring_vc);
+            if (meta) {
+                device.claim_gpu_memory_array_metadata(_gpu_mem_valid_counts, gpu_frame_id, meta);
             }
         }
     }
@@ -886,27 +1173,39 @@ cudaEvent_t cudaRfiMitigationCommand::execute(cudaPipelineState& /*pipestate*/,
         const std::size_t stride = std::max<std::size_t>(1, cfg.sample_stride);
         const std::size_t eff_m = (cfg.time_chunk_size + stride - 1) / stride;
 
-        // Pass 1: Per-(chunk, freq) scale-invariant Spectral Kurtosis, mean power, and saturation
-        launch_inspect_rfi_chunks(d_voltages, _d_active_antennas, num_active, _d_chunk_power,
-                                  _d_chunk_sk, _d_chunk_sat_frac,
-                                  static_cast<std::size_t>(_samples_per_data_set),
-                                  static_cast<std::size_t>(_num_local_freq),
-                                  static_cast<std::size_t>(_num_elements), cfg.time_chunk_size,
-                                  stride, stream, is_swapped_withoffset);
+        RfiPersistentState persist_state;
+        persist_state.d_ema_power = _d_ema_power;
+        persist_state.d_ema_mad = _d_ema_mad;
+        persist_state.d_array_burst_ema_mean = _d_array_burst_ema_mean;
+        persist_state.d_array_burst_ema_mad = _d_array_burst_ema_mad;
+        persist_state.d_persist_hit_count = _d_persist_hit_count;
+        persist_state.d_persist_hold_rem = _d_persist_hold_rem;
+        persist_state.d_persist_reason = _d_persist_reason;
 
-        // Pass 2: Fused temporal burst MAD, iterative outlier-rejected passband MAD, SK & saturation
-        launch_evaluate_rfi_flags(_d_chunk_power, _d_chunk_sk, _d_chunk_sat_frac, _d_static_notch,
-                                  _d_channel_gains, _d_chunk_rfi_mask, _d_channel_stats, _num_chunks,
-                                  static_cast<std::size_t>(_num_local_freq), num_active, eff_m, cfg,
-                                  stream, _d_exempt_channels, _d_ema_power, _d_ema_mad);
+        // Pass 1: Coalesced SK, mean power, saturation & array autocorrelation moments
+        launch_inspect_rfi_chunks_v2(
+            d_voltages, _d_active_antennas, num_active, _d_chunk_power, _d_chunk_sk,
+            _d_chunk_sat_frac, _d_chunk_arr_s1, _d_chunk_arr_s2, _d_chunk_neff,
+            static_cast<std::size_t>(_samples_per_data_set),
+            static_cast<std::size_t>(_num_local_freq), static_cast<std::size_t>(_num_elements),
+            cfg.time_chunk_size, stride, stream, input_format);
 
-        // Pass 3: Optional in-place voltage blanking of flagged (chunk, freq) cells
+        // Pass 2: Multi-depth SK, array-burst EMA, persistence lock, spatial-managed handoff
+        launch_evaluate_rfi_flags_v2(
+            _d_chunk_power, _d_chunk_sk, _d_chunk_sat_frac, _d_chunk_arr_s1, _d_chunk_arr_s2,
+            _d_chunk_neff, _d_static_notch, _d_spatial_managed, _d_channel_gains,
+            _d_chunk_rfi_mask, _d_channel_stats, d_out_vc_ptr,
+            static_cast<std::size_t>(_samples_per_data_set), cfg.time_chunk_size, _num_chunks,
+            static_cast<std::size_t>(_num_local_freq), num_active, eff_m, cfg, stream,
+            _d_exempt_channels, persist_state);
+
+        // Pass 3: Optional in-place voltage excision (zero-blank or independent Gaussian noise)
         if (cfg.blank_voltages_enabled) {
-            launch_blank_rfi_chunks(d_voltages, _d_chunk_rfi_mask,
-                                    static_cast<std::size_t>(_samples_per_data_set),
-                                    static_cast<std::size_t>(_num_local_freq),
-                                    static_cast<std::size_t>(_num_elements), cfg.time_chunk_size,
-                                    stream, is_swapped_withoffset);
+            launch_excise_rfi_chunks(
+                d_voltages, _d_chunk_rfi_mask, _d_ema_power, _d_chunk_power,
+                static_cast<std::size_t>(_samples_per_data_set),
+                static_cast<std::size_t>(_num_local_freq), static_cast<std::size_t>(_num_elements),
+                cfg.time_chunk_size, cfg.excision_mode, input_format, _frame_counter, stream);
         }
 
         // Copy lightweight per-channel summary (336 * 24B = 8 KB) to pinned host for REST telemetry;
@@ -915,6 +1214,12 @@ cudaEvent_t cudaRfiMitigationCommand::execute(cudaPipelineState& /*pipestate*/,
                                                 _num_local_freq * sizeof(RfiChannelStats),
                                                 cudaMemcpyDeviceToHost, stream));
         _last_frame_enabled = true;
+    } else if (d_ring_vc != nullptr) {
+        std::vector<std::uint32_t> full_vc(static_cast<std::size_t>(_num_local_freq),
+                                           static_cast<std::uint32_t>(_samples_per_data_set));
+        CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(d_ring_vc, full_vc.data(),
+                                                full_vc.size() * sizeof(std::uint32_t),
+                                                cudaMemcpyHostToDevice, stream));
     }
 
     if (!_gpu_mem_rfi_mask.empty()) {
@@ -946,10 +1251,34 @@ void cudaRfiMitigationCommand::finalize_frame() {
     if (!_last_frame_enabled || !_h_channel_stats) {
         return;
     }
-    std::lock_guard<std::mutex> lk(_stats_mutex);
-    for (int f = 0; f < _num_local_freq; ++f) {
-        _last_channel_stats[static_cast<std::size_t>(f)] = _h_channel_stats[f];
+
+    auto rfi_snap = std::make_shared<charts_fast_slow::RfiSummarySnapshot>();
+    rfi_snap->frame_id = (_frame_counter > 0) ? (_frame_counter - 1ULL) : 0ULL;
+    rfi_snap->freq_start_hz = _freq_start_hz;
+    rfi_snap->num_freq = _num_local_freq;
+    rfi_snap->channel_flagged_fraction.resize(static_cast<std::size_t>(_num_local_freq), 0.0f);
+
+    double sum_frac = 0.0;
+    int flagged_ch = 0;
+    {
+        std::lock_guard<std::mutex> lk(_stats_mutex);
+        for (int f = 0; f < _num_local_freq; ++f) {
+            const auto& st = _h_channel_stats[f];
+            _last_channel_stats[static_cast<std::size_t>(f)] = st;
+            rfi_snap->channel_flagged_fraction[static_cast<std::size_t>(f)] =
+                st.flagged_chunk_fraction;
+            sum_frac += static_cast<double>(st.flagged_chunk_fraction);
+            if (st.flag_bits != 0U || st.flagged_chunk_fraction > 0.0f) {
+                flagged_ch++;
+            }
+        }
     }
+    rfi_snap->flagged_channels = flagged_ch;
+    rfi_snap->overall_flagged_fraction =
+        (_num_local_freq > 0) ? static_cast<float>(sum_frac / _num_local_freq) : 0.0f;
+
+    charts_fast_slow::FastSlowBridge::instance().publish_rfi_summary(_freq_start_hz,
+                                                                     _num_local_freq, rfi_snap);
 }
 
 } // namespace kotekan

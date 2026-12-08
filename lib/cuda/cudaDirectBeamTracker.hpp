@@ -395,6 +395,14 @@ void launch_direct_beamformer(const int4x2_t* d_packed, const float2* d_weights,
                               DirectInputFormat input_format = DirectInputFormat::INT4X2,
                               bool enable_tensor_core = true);
 
+void launch_direct_beamformer_fp16(
+    const int4x2_t* d_packed, const float2* d_weights, const float2* d_step_weights,
+    void* d_voltages_fp16, std::size_t n_time, std::size_t n_freq, std::size_t n_ant,
+    std::size_t num_active_beams, std::size_t max_beams_stride, std::size_t time_chunk_size = 256,
+    std::size_t time_unroll = 4, std::size_t beam_tile_size = 4, cudaStream_t stream = nullptr,
+    std::size_t n_pol = 1, DirectPolLayout pol_layout = DirectPolLayout::INTERLEAVED,
+    DirectInputFormat input_format = DirectInputFormat::INT4X2, bool enable_tensor_core = true);
+
 inline void launch_direct_beamformer(const int4x2_t* d_packed, const float2* d_weights,
                                      float2* d_voltages, std::size_t n_time, std::size_t n_freq,
                                      std::size_t n_ant, std::size_t num_active_beams,
@@ -449,6 +457,17 @@ void launch_generate_steering_weights_tapered(
     std::size_t num_beams, std::size_t n_freq, std::size_t n_elem, std::size_t n_time,
     bool enable_weight_bislc = false, float bislc_diag_loading = 1.0e-4f,
     cudaStream_t stream = nullptr, std::uint64_t beam_calibration_mask = ~0ULL);
+
+/**
+ * @brief Apply Stage 4 KLT + Protected Subspace Hermitian spatial filter operators K(f) to
+ *        steered beam weights with WNG guard and fallback to DAS on clean or over-constrained channels.
+ */
+void launch_apply_klt_spatial_filter_weights(
+    float2* d_weights, const DirectDirection3D* d_directions_start, const double* d_wavenumbers,
+    const float3* d_antenna_positions, const float* d_norm_taper, const float2* d_calibration_gains,
+    const float2* d_spatial_operators, const std::uint8_t* d_spatial_active, std::size_t num_beams,
+    std::size_t n_freq, std::size_t n_elem, float max_wng_linear, cudaStream_t stream = nullptr,
+    std::uint64_t beam_calibration_mask = ~0ULL);
 
 inline void launch_generate_steering_weights_tapered(
     float2* d_weights, const DirectDirection3D* d_directions, const double* d_wavenumbers,
@@ -529,6 +548,12 @@ void launch_reduce_beam_power(const float2* d_voltages, float* d_power, std::siz
                               std::size_t max_beams_stride, cudaStream_t stream = nullptr,
                               std::size_t n_pol = 1, const std::uint8_t* d_rfi_mask = nullptr,
                               std::size_t chunk_size = 256);
+
+void launch_reduce_beam_power_fp16(const void* d_voltages_fp16, float* d_power, std::size_t n_time,
+                                   std::size_t n_freq, std::size_t active_beams,
+                                   std::size_t max_beams_stride, cudaStream_t stream = nullptr,
+                                   std::size_t n_pol = 1, const std::uint8_t* d_rfi_mask = nullptr,
+                                   std::size_t chunk_size = 256);
 
 void launch_convert_complex64_to_complex32(const float2* d_in, void* d_out_fp16,
                                            std::size_t n_elements, cudaStream_t stream = nullptr);

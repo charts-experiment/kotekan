@@ -38,6 +38,8 @@ add_library(
     streamSingleDishVDIF.cpp
     accumulate.cpp
     chartsAccumulate.cpp
+    chartsKltSpatialFilterStage.cpp
+    chartsTraceabilityMetadataStage.cpp
     chartsMVDRBeams.cpp
     chartsFEngineSim.cpp
     bufferStatus.cpp
