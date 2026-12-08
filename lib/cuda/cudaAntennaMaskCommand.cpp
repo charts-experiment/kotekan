@@ -917,9 +917,8 @@ cudaEvent_t cudaAntennaMaskCommand::execute(cudaPipelineState& /*pipestate*/,
             }
         }
 
-        const bool run_coherence = is_authoritative_subband && (_num_elements <= 64)
-                                   && (_num_local_freq >= 4) && (_d_chan_power != nullptr)
-                                   && (_d_chan_coh != nullptr);
+        const bool run_coherence = (_num_elements <= 64) && (_num_local_freq >= 4)
+                                   && (_d_chan_power != nullptr) && (_d_chan_coh != nullptr);
 
         const DirectInputFormat input_format =
             is_swapped_withoffset
@@ -1090,46 +1089,42 @@ void cudaAntennaMaskCommand::finalize_frame() {
     float effective_dead_th = current_cfg.dead_power_threshold;
 
     if (num_valid_freqs >= 4) {
-        std::vector<float> all_coh;
-        std::vector<float> all_pb;
-        all_coh.reserve(_num_elements);
-        all_pb.reserve(_num_elements);
-        float max_coh = 0.0f;
+        std::vector<float> coh_alive;
+        std::vector<float> pb_alive;
+        std::vector<float> coh_noise;
+        coh_alive.reserve(_num_elements);
+        pb_alive.reserve(_num_elements);
+        coh_noise.reserve(_num_elements);
+
         for (int a = 0; a < _num_elements; ++a) {
-            if (current_cfg.manual_mask[a] != 0 && elem_passband_p[a] > 1e-3f) {
-                all_coh.push_back(elem_coh[a]);
-                all_pb.push_back(elem_passband_p[a]);
-                max_coh = std::max(max_coh, elem_coh[a]);
+            if (current_cfg.manual_mask[a] == 0 || elem_passband_p[a] <= 1e-3f) {
+                continue;
+            }
+            if (elem_coh[a] >= 0.025f) {
+                coh_alive.push_back(elem_coh[a]);
+                pb_alive.push_back(elem_passband_p[a]);
+            } else {
+                coh_noise.push_back(elem_coh[a]);
             }
         }
-        if (all_coh.size() >= 4) {
-            const float med_coh = compute_median(all_coh);
-            if (all_coh.size() < 32) {
-                // Explicitly configured sub-array (4..31 active elements): threshold strictly
-                // below the active median so RFI/sky coherence spikes cannot mask healthy chains.
-                if (med_coh > 0.02f) {
-                    has_coherent_sky = true;
-                    coh_thresh = 0.40f * med_coh;
-                    const float med_pb = compute_median(all_pb);
-                    effective_dead_th =
-                        std::max(current_cfg.dead_power_threshold, 0.25f * med_pb);
-                }
-            } else if (med_coh > 0.02f && max_coh > 2.0f * med_coh) {
-                // Unmasked 64-port discovery with a bimodal floating-port noise floor.
-                has_coherent_sky = true;
-                coh_thresh = std::max(1.15f * med_coh, 0.50f * (med_coh + max_coh));
 
-                std::vector<float> coh_pb;
-                coh_pb.reserve(all_pb.size());
-                for (std::size_t idx = 0; idx < all_coh.size(); ++idx) {
-                    if (all_coh[idx] >= coh_thresh) {
-                        coh_pb.push_back(all_pb[idx]);
-                    }
-                }
-                const float ref_pb =
-                    coh_pb.empty() ? compute_median(all_pb) : compute_median(coh_pb);
-                effective_dead_th = std::max(current_cfg.dead_power_threshold, 0.25f * ref_pb);
+        if (coh_alive.size() >= 3) {
+            has_coherent_sky = true;
+            const float med_coh_alive = compute_median(coh_alive);
+            const float med_pb_alive = compute_median(pb_alive);
+
+            float noise_coh_p90 = 0.0f;
+            if (!coh_noise.empty()) {
+                std::sort(coh_noise.begin(), coh_noise.end());
+                noise_coh_p90 = coh_noise[(9 * coh_noise.size()) / 10];
             }
+
+            const float low_bound = std::max(0.020f, 3.0f * noise_coh_p90);
+            const float high_bound = std::max(low_bound, 0.045f);
+            coh_thresh = std::min(high_bound, std::max(low_bound, 0.25f * med_coh_alive));
+
+            const float adaptive_pb_floor = std::max(0.20f, 0.25f * med_pb_alive);
+            effective_dead_th = std::min(current_cfg.dead_power_threshold, adaptive_pb_floor);
         }
     }
 
