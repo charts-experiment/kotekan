@@ -43,7 +43,7 @@ N_FREQ = int(cc.CHARTS_N_FREQ)
 SPECTRA_PER_SECOND = round(1.0 / float(cc.DELTA_TIME))
 F_TOP_MHZ = FREQ_START_MHZ + (N_FREQ - 1) * FREQ_STEP_MHZ
 LOST_PKT_RE = re.compile(
-    r'^kotekan_dpdk_rx_lost_packets_total\{([^}]*)\}\s+([0-9.eE+-]+)\s*$'
+    r'^kotekan_dpdk_rx_lost_packets_total\{([^}]*)\}\s+([0-9.eE+-]+)(?:\s+\d+)?\s*$'
 )
 
 

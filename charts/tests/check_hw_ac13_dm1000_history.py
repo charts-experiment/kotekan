@@ -42,7 +42,7 @@ WIDTH_S = 0.1
 TOA_ERROR_S = 0.016
 PAD_S = 0.05
 LOST_PKT_RE = re.compile(
-    r'^kotekan_dpdk_rx_lost_packets_total\{([^}]*)\}\s+([0-9.eE+-]+)\s*$'
+    r'^kotekan_dpdk_rx_lost_packets_total\{([^}]*)\}\s+([0-9.eE+-]+)(?:\s+\d+)?\s*$'
 )
 
 
