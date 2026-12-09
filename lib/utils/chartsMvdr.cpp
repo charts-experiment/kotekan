@@ -243,16 +243,20 @@ int interpolate_missing_gains(std::vector<cplx>& gains, int num_freq, int num_an
         const int n = static_cast<int>(x.size());
         if (n < 2 || n == num_freq)
             continue;
-        // Unwrap as numpy.unwrap.
+        // Unwrap as numpy.unwrap: the differences come from the raw phases. Taking them from
+        // the already corrected phases (minus the correction) adds rounding that grows with
+        // the correction and can turn an exact +-pi step (quarter-turn gains) into a 2 pi
+        // jump that numpy does not make.
+        const std::vector<double> raw = ph;
         double correction = 0.0;
         for (int i = 1; i < n; ++i) {
-            const double d = ph[i] - (ph[i - 1] - correction);
+            const double d = raw[i] - raw[i - 1];
             double dmod = d + pi - two_pi * std::floor((d + pi) / two_pi) - pi;
             if (dmod == -pi && d > 0.0)
                 dmod = pi;
             if (std::fabs(d) >= pi)
                 correction += dmod - d;
-            ph[i] += correction;
+            ph[i] = raw[i] + correction;
         }
         // Straight line through the k solved channels closest to each edge.
         const int k = std::min(std::max(n_edge, 2), n);

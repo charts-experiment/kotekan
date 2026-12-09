@@ -176,6 +176,28 @@ BOOST_AUTO_TEST_CASE(interpolate_missing_gains_recovers_a_delay) {
     }
 }
 
+BOOST_AUTO_TEST_CASE(interpolate_missing_gains_pi_step_after_wraps) {
+    // Quarter-turn gains (as tools/apply_test_gains.py in charts-mvdr writes): the phase
+    // advances by pi/2 per channel, wrapping twice, then the two solved channels around a gap
+    // differ by exactly +pi. numpy.unwrap takes a +pi step as +pi, so the gap is filled
+    // through phase 0 (gain +2 in the middle). Differences taken from the corrected phases
+    // (the rule before this test) round the step to slightly more than pi and fill the gap
+    // through pi instead (gain -2).
+    const int F = 20, gap0 = 10, gap1 = 12;
+    const cplx q[4] = {cplx(2, 0), cplx(0, 2), cplx(-2, 0), cplx(0, -2)};
+    std::vector<cplx> g(F);
+    for (int f = 0; f < gap0; ++f)
+        g[f] = q[(f + 2) % 4]; // channel 9 has phase -pi/2
+    for (int f = gap0; f <= gap1; ++f)
+        g[f] = cplx(std::numeric_limits<double>::quiet_NaN(), 0.0);
+    for (int f = gap1 + 1; f < F; ++f)
+        g[f] = q[(f - gap1) % 4]; // channel 13 has phase +pi/2
+    BOOST_CHECK_EQUAL(charts_mvdr::interpolate_missing_gains(g, F, 1), 3);
+    BOOST_CHECK_SMALL(std::abs(g[gap0] - std::polar(2.0, -M_PI / 4)), 1e-12);
+    BOOST_CHECK_SMALL(std::abs(g[gap0 + 1] - cplx(2.0, 0.0)), 1e-12);
+    BOOST_CHECK_SMALL(std::abs(g[gap1] - std::polar(2.0, M_PI / 4)), 1e-12);
+}
+
 BOOST_AUTO_TEST_CASE(loading_ref_min_uses_the_smallest_eigenvalue) {
     BOOST_CHECK(charts_mvdr::parse_loading_ref("min") == charts_mvdr::LoadingRef::min);
     BOOST_CHECK_THROW(charts_mvdr::parse_loading_ref("median"), std::invalid_argument);
