@@ -58,13 +58,22 @@ chartsMVDRBeams::chartsMVDRBeams(Config& config, const std::string& unique_name,
             config.get_default<bool>(unique_name, "conjugate_gains", false);
         const std::string order =
             config.get_default<std::string>(unique_name, "antenna_order", "descending");
+        const auto gains_antennas =
+            config.get_default<std::vector<int>>(unique_name, "gains_antennas", {});
+        auto gains = charts_mvdr::load_gains_npy(gains_file, first, p.num_freq, p.num_elements,
+                                                 gains_antennas, conjugate_gains);
+        if (config.get_default<bool>(unique_name, "interpolate_gains", false)) {
+            const int n = charts_mvdr::interpolate_missing_gains(gains, p.num_freq, p.num_elements);
+            INFO("Interpolated missing gains in {:d} of {:d} channels", n, p.num_freq);
+        }
         // The file is indexed by logical antenna; the engine works in correlator element order.
         p.gains = charts_mvdr::gains_to_elements(
-            charts_mvdr::load_gains_npy(gains_file, first, p.num_freq, p.num_elements, {},
-                                        conjugate_gains),
-            p.num_freq, charts_mvdr::element_to_antenna(p.num_elements, order));
-        INFO("Loaded gains from {:s} (rows {:d}-{:d}, antenna order {:s}, conjugate={})", gains_file,
-             first, first + p.num_freq - 1, order, conjugate_gains);
+            gains, p.num_freq, charts_mvdr::element_to_antenna(p.num_elements, order));
+        INFO("Loaded gains from {:s} (rows {:d}-{:d}, {:s}, antenna order {:s}, conjugate={})",
+             gains_file, first, first + p.num_freq - 1,
+             gains_antennas.empty() ? std::string("one column per input")
+                                    : std::to_string(gains_antennas.size()) + " antennas",
+             order, conjugate_gains);
     }
 
     half_window = config.get_default<int>(unique_name, "cov_half_window", 40);
@@ -129,8 +138,18 @@ bool chartsMVDRBeams::process(int64_t t, int64_t last_index) {
         frames.reserve(k.size());
         for (int64_t i : k)
             frames.push_back(reinterpret_cast<const int32_t*>(in_buf->frames[i % nf]));
-        if (!engine->update(frames)) {
-            WARN("Frame {:d}: covariance not positive definite, weights not updated", t);
+        const bool updated = engine->update(frames);
+        const int n_failed = engine->failed_channels();
+        if (n_failed != last_failed_count) {
+            WARN("Frame {:d}: loaded covariance not positive definite in {:d} channels (previous "
+                 "weights kept there)",
+                 t, n_failed);
+            last_failed_count = n_failed;
+        }
+        if (!updated) {
+            WARN("Frame {:d}: covariance not positive definite in every channel, weights not "
+                 "updated",
+                 t);
         } else {
             const auto wng = engine->wng();
             const float thr = std::pow(10.0f, static_cast<float>(wng_warn_db) / 10.0f);

@@ -21,9 +21,9 @@
  * weights d / N and the MVDR weights (F + delta I)^-1 d / (d^H (F + delta I)^-1 d), and
  * outputs the beam power w^H R(t) w. Weights are recomputed at the first frame with at
  * least cov_min_frames frames in its window and then every update_every frames.
- * Optional complex antenna gains (charts-utils .npy, x_obs = g x; applied in the voltage
- * domain as g_v = conj(g), see chartsMvdr.hpp) are removed as G_v^-1 R G_v^-H; elements
- * with NaN or zero gain are dropped from that channel.
+ * Optional complex antenna gains (voltage-domain v_obs = g_v v, charts-utils gains format 2,
+ * see chartsMvdr.hpp) are removed as G_v^-1 R G_v^-H; elements with NaN or zero gain are
+ * dropped from that channel (see interpolate_gains).
  *
  * The stage holds input frames t - H ... t + H (H = cov_half_window), so its latency is
  * H frames and in_buf needs at least 2 H + 2 frames. Output frame t is produced when frame
@@ -54,6 +54,13 @@
  * @conf beams               Array of [l, m]. Look directions (direction cosines).
  * @conf gains_file          String. Optional complex gains .npy (n_freq_file, num_elements),
  *                                   format-2 voltage-domain gains (v_obs = g v) by default.
+ * @conf gains_antennas      Array of int. Logical antenna of each column of a gains file with
+ *                                   fewer than num_elements columns (default: none; such a
+ *                                   file is then refused).
+ * @conf interpolate_gains   Bool.   Fill channels without a gain solution (NaN, e.g. RFI
+ *                                   channels flagged by the calibration) along the channels
+ *                                   of this frame, linear in amplitude and unwrapped phase;
+ *                                   otherwise every element is dropped there (default false).
  * @conf gains_first_channel Int.    Row of the gains file for channel 0 (default 0).
  * @conf conjugate_gains     Bool.   Conjugate gains on load (default false for format-2
  *                                   voltage-domain g; set true for legacy format-1 conj(g)).
@@ -67,7 +74,9 @@
  * @conf cov_min_frames      Int.    Minimum frames in the window for an update (default H - g).
  * @conf update_every        Int.    Update period in frames (default 1).
  * @conf loading             Double. Diagonal loading in units of loading_ref (default 10).
- * @conf loading_ref         String. noise (median eigenvalue of F), trace or absolute.
+ * @conf loading_ref         String. noise (median eigenvalue of F), min (smallest eigenvalue
+ *                                   of F: for small arrays, where interference lifts the
+ *                                   median), trace or absolute.
  * @conf wng_warn_db         Double. Warn when WNG = N ||w||^2 exceeds this (default 3 dB).
  * @conf wng_log_period      Int.    Repeat an unchanged WNG warning at most every this many
  *                                   updates (default 100).
@@ -98,6 +107,7 @@ private:
     int64_t flush_after_frames;
     int wng_log_period;
     long last_wng_count = -1;
+    int last_failed_count = 0;
     int updates_since_wng_log = 0;
     int out_frame_id = 0;
     int weights_frame_id = 0;

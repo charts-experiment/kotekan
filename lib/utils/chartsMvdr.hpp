@@ -34,7 +34,7 @@ namespace charts_mvdr {
 
 using cplx = std::complex<double>;
 
-enum class LoadingRef { noise, trace, absolute };
+enum class LoadingRef { noise, min, trace, absolute };
 
 LoadingRef parse_loading_ref(const std::string& name);
 
@@ -54,10 +54,11 @@ struct MvdrParams {
 /// Frame indices k with guard < |k - t| <= half_window inside [0, last_index].
 std::vector<int64_t> window_indices(int64_t t, int64_t last_index, int half_window, int guard);
 
-/// Read complex gains from a NumPy .npy file of shape (n_freq_file, num_elements) or
-/// (n_freq_file, subset_size) with antenna_subset, dtype complex64 or complex128,
-/// little-endian, C order (charts-utils cal_pipeline_gpu --save-avg-gains). Returns channels
-/// [first_channel, first_channel + num_freq) row-major for all num_elements antennas.
+/// Read complex gains from a NumPy .npy file of shape (n_freq_file, num_elements), or
+/// (n_freq_file, n_cols) with an antenna_subset of n_cols distinct logical antennas (column
+/// j holds antenna antenna_subset[j]), dtype complex64 or complex128, little-endian, C order.
+/// Any other shape throws. Returns channels [first_channel, first_channel + num_freq)
+/// row-major for all num_elements antennas; antennas outside the subset get gain 0 (dropped).
 /// When conjugate_gains is false (default), reads format-2 voltage-domain gains
 /// (v_obs = g v) directly; set true only for legacy format-1 charts-utils files that
 /// stored conj(g_v).
@@ -65,6 +66,16 @@ std::vector<cplx> load_gains_npy(const std::string& path, int first_channel, int
                                  int num_elements,
                                  const std::vector<int>& antenna_subset = {},
                                  bool conjugate_gains = false);
+
+/// Fill missing gains (non-finite or zero) of gains [freq][antenna] in place, per antenna, along
+/// the channel index: amplitude and unwrapped phase linear between solved channels; outside
+/// the solved range the amplitude of the nearest solved channel and the phase of a straight
+/// line fitted to the n_edge solved channels closest to that edge (the edge delay). Antennas
+/// with fewer than two solved channels are left unchanged. The phase across a gap of n channels
+/// is recovered only if it changes by less than pi, i.e. a relative delay below 1 / (2 n df)
+/// (22 ns for 75 channels of 0.3 MHz). Same rule as charts-mvdr
+/// tracking.interpolate_gains(edge="linear"). Returns the number of channels changed.
+int interpolate_missing_gains(std::vector<cplx>& gains, int num_freq, int num_ant, int n_edge = 20);
 
 /// Logical antenna of each correlator element: e (ascending) or n - 1 - e (descending, the
 /// order of CHARTS baseband frames and the cudaDirectBeamTracker default).
@@ -128,11 +139,18 @@ public:
     }
 
     /// Recompute the MVDR weights from the sum of the given frames (F = sum / (n K_s)).
-    /// Returns false (weights unchanged) if a covariance is not positive definite.
+    /// A channel whose loaded covariance is not positive definite keeps its previous weights
+    /// (none before its first success: MVDR power NaN there). Returns false, weights
+    /// unchanged, if every such factorization failed.
     bool update(const std::vector<const int32_t*>& frames);
 
+    /// Channels whose factorization failed in the last update.
+    int failed_channels() const {
+        return failed_channels_;
+    }
+
     /// Beam power of one frame: out[2][num_freq][num_beams], plane 0 DFT, plane 1 MVDR
-    /// (NaN until the first update), power per sample.
+    /// (NaN in a channel without weights), power per sample.
     void beam_power(const int32_t* frame, float* out) const;
 
     /// WNG = N ||w||^2 of the current MVDR weights, [num_freq][num_beams] (0 without weights).
@@ -157,6 +175,7 @@ private:
     std::vector<std::vector<cplx>> steer_;    // per channel [beam][good element]
     std::vector<std::vector<cplx>> w_mvdr_;   // per channel [beam][good element]
     bool has_weights_ = false;
+    int failed_channels_ = 0;
 };
 
 } // namespace charts_mvdr
