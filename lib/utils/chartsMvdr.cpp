@@ -12,9 +12,9 @@ namespace charts_mvdr {
 
 namespace {
 
-constexpr double speed_of_light_m_per_s = 299792458.0;
-constexpr double two_pi = 6.283185307179586476925286766559;
-constexpr double pi = 0.5 * two_pi;
+using kotekan::charts::constants::speed_of_light_m_per_s;
+using kotekan::charts::constants::two_pi;
+constexpr double pi = 0.5 * two_pi; // exact: equals M_PI and numpy.pi
 
 /// Eigenvalues of a real symmetric tridiagonal matrix (implicit QL, Numerical Recipes tqli
 /// without eigenvectors). d: diagonal, e[i]: element (i, i+1), e[n-1] unused.
