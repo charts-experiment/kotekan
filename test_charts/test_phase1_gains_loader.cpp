@@ -444,6 +444,119 @@ int main() {
         std::cout << "   Inverse-SEFD weights (|w0|/|w5|=" << (w0 / w5) << ", norm preserved) [PASS]\n";
     }
 
+    // -------------------------------------------------------------------------
+    // 7. Gain Weight Modes ("phase_only", "matched") & min_gain_amp Masking
+    // -------------------------------------------------------------------------
+    std::cout << "7. Testing gain_weight_mode (phase_only, matched) & min_gain_amp masking...\n";
+    {
+        auto elem_to_ant = charts_mvdr::element_to_antenna(64, "descending");
+        const int num_freq = 4;
+        const int num_ant = 64;
+        std::vector<std::complex<double>> g_mix(num_freq * num_ant, std::complex<double>(0.0, 0.0));
+        const std::vector<double> amps = {1.5, 0.5, 0.17, 2.0};
+        const std::vector<double> phases = {0.4, -1.1, 2.2, -0.75};
+        for (int f = 0; f < num_freq; ++f) {
+            for (std::size_t idx = 0; idx < active_antennas.size(); ++idx) {
+                const double a = amps[(idx + f) % amps.size()];
+                const double ph = phases[(idx + f) % phases.size()];
+                g_mix[f * num_ant + active_antennas[idx]] = std::polar(a, ph);
+            }
+        }
+
+        // 7a. "phase_only": unit amplitude, zero residual phase error on active antennas
+        int dropped_po = 0;
+        const auto corr_po = charts_mvdr::calibration_correctors(
+            g_mix, num_freq, num_ant, elem_to_ant, &dropped_po, "phase_only", 0.0f);
+        assert(dropped_po == num_freq * (num_ant - static_cast<int>(active_antennas.size())));
+        for (int f = 0; f < num_freq; ++f) {
+            for (int e = 0; e < num_ant; ++e) {
+                const int a = elem_to_ant[e];
+                const auto c = corr_po[static_cast<std::size_t>(f) * num_ant + e];
+                const auto g = g_mix[static_cast<std::size_t>(f) * num_ant + a];
+                if (std::abs(g) > 0.0) {
+                    assert(std::abs(std::abs(c) - 1.0f) < 1e-6f);
+                    const std::complex<double> prod = std::complex<double>(c.real(), c.imag()) * g;
+                    const double phase_deg = std::abs(std::arg(prod)) * 180.0 / M_PI;
+                    assert(phase_deg < 1e-4);
+                    (void)phase_deg;
+                } else {
+                    assert(c.real() == 0.0f && c.imag() == 0.0f);
+                }
+            }
+        }
+        std::cout << "   phase_only: unit amplitude, zero residual phase error [PASS]\n";
+
+        // 7b. "matched": conj(g) (amplitude == |g|, zero residual phase error)
+        int dropped_m = 0;
+        const auto corr_m = charts_mvdr::calibration_correctors(
+            g_mix, num_freq, num_ant, elem_to_ant, &dropped_m, "matched", 0.0f);
+        assert(dropped_m == dropped_po);
+        for (int f = 0; f < num_freq; ++f) {
+            for (int e = 0; e < num_ant; ++e) {
+                const int a = elem_to_ant[e];
+                const auto c = corr_m[static_cast<std::size_t>(f) * num_ant + e];
+                const auto g = g_mix[static_cast<std::size_t>(f) * num_ant + a];
+                if (std::abs(g) > 0.0) {
+                    assert(std::abs(std::abs(c) - static_cast<float>(std::abs(g))) < 1e-5f);
+                    const std::complex<double> prod = std::complex<double>(c.real(), c.imag()) * g;
+                    const double phase_deg = std::abs(std::arg(prod)) * 180.0 / M_PI;
+                    assert(phase_deg < 1e-4);
+                    (void)phase_deg;
+                } else {
+                    assert(c.real() == 0.0f && c.imag() == 0.0f);
+                }
+            }
+        }
+        std::cout << "   matched: amplitude == |g|, zero residual phase error [PASS]\n";
+
+        // 7c. min_gain_amp = 0.3 masks |g| = 0.17 (and <= 1e-12) cleanly across channels
+        int dropped_thr = 0;
+        const auto corr_thr = charts_mvdr::calibration_correctors(
+            g_mix, num_freq, num_ant, elem_to_ant, &dropped_thr, "phase_only", 0.3f);
+        // Each channel has 1 of the 4 active antennas at |g|=0.17 < 0.3
+        assert(dropped_thr == dropped_po + num_freq);
+        for (int f = 0; f < num_freq; ++f) {
+            double norm_sq = 0.0;
+            int alive_f = 0;
+            for (int e = 0; e < num_ant; ++e) {
+                const int a = elem_to_ant[e];
+                const auto c = corr_thr[static_cast<std::size_t>(f) * num_ant + e];
+                assert(std::isfinite(c.real()) && std::isfinite(c.imag()));
+                const double ag = std::abs(g_mix[static_cast<std::size_t>(f) * num_ant + a]);
+                if (ag > 0.0 && ag < 0.3) {
+                    assert(c.real() == 0.0f && c.imag() == 0.0f);
+                } else if (ag >= 0.3) {
+                    assert(std::abs(std::abs(c) - 1.0f) < 1e-6f);
+                    norm_sq += static_cast<double>(c.real()) * c.real() +
+                               static_cast<double>(c.imag()) * c.imag();
+                    ++alive_f;
+                }
+            }
+            assert(alive_f == 3);
+            assert(std::abs(norm_sq - 3.0) < 1e-5);
+        }
+
+        // Verify <= 1e-12 floor drops even with min_gain_amp=0.0 and invalid mode throws
+        std::vector<std::complex<double>> g_tiny(num_ant, std::complex<double>(0.0, 0.0));
+        g_tiny[0] = std::complex<double>(5e-13, 0.0);
+        int dropped_tiny = 0;
+        const auto corr_tiny = charts_mvdr::calibration_correctors(
+            g_tiny, 1, num_ant, elem_to_ant, &dropped_tiny, "inverse", 0.0f);
+        assert(dropped_tiny == 64);
+        assert(corr_tiny[63].real() == 0.0f && corr_tiny[63].imag() == 0.0f);
+
+        bool caught_bad_mode = false;
+        try {
+            (void)charts_mvdr::calibration_correctors(g_tiny, 1, num_ant, elem_to_ant,
+                                                      &dropped_tiny, "invalid_mode", 0.0f);
+        } catch (const std::invalid_argument&) {
+            caught_bad_mode = true;
+        }
+        assert(caught_bad_mode);
+        (void)caught_bad_mode;
+        std::cout << "   min_gain_amp=0.3 zeroed |g|=0.17 cleanly, 1e-12 floor & validation [PASS]\n";
+    }
+
     std::cout << "\n========================================================\n";
     std::cout << "[Phase 1] ALL UNIT TESTS PASSED SUCCESSFULLY!\n";
     std::cout << "========================================================\n";

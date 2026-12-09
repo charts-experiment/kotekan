@@ -3,7 +3,7 @@
 
 Simulates a 5-epoch calibrator transit across 64 antennas (56 active, 8 dead)
 with random cable delays (+/-15 ns), phase offsets, and amplitude scatter,
-correlates the quantized INT4X2_SWAPPED frames through real Kotekan
+correlates the quantized INT4X2 (low=Re, high=Im) frames through real Kotekan
 (cudaShuffleAstron + cudaCorrelatorAstron), solves complex gains via
 charts/solve_cal_gains.py, hot-reloads the solved .npy into a running Kotekan
 cudaDirectBeamTrackerCommand instance, and verifies >10 dB beamformer SNR gain.
@@ -46,11 +46,11 @@ DEAD_ANTS = [7, 15, 23, 31, 39, 47, 55, 63]
 REST_ADDR = "127.0.0.1:12055"
 
 
-def _pack_int4x2_swapped(re: np.ndarray, im: np.ndarray) -> np.ndarray:
-    """Pack signed [-7, +7] real/imag arrays into INT4X2_SWAPPED uint8 (high=Re, low=Im)."""
+def _pack_int4x2(re: np.ndarray, im: np.ndarray) -> np.ndarray:
+    """Pack signed [-7, +7] real/imag arrays into INT4X2 uint8 (low=Re, high=Im)."""
     re_q = np.clip(np.rint(re), -7, 7).astype(np.int32)
     im_q = np.clip(np.rint(im), -7, 7).astype(np.int32)
-    return (((re_q & 0x0F) << 4) | (im_q & 0x0F)).astype(np.uint8)
+    return (((im_q & 0x0F) << 4) | (re_q & 0x0F)).astype(np.uint8)
 
 
 def _write_raw_frame(path: Path, packed_u8: np.ndarray) -> None:
@@ -235,7 +235,7 @@ def run_test():
                 v_phys[:, :, ~active_mask] = 0.0
                 # Pack in descending raw element order (raw = 63 - phys)
                 v_raw = v_phys[:, :, ::-1]
-                packed = _pack_int4x2_swapped(v_raw.real, v_raw.imag)
+                packed = _pack_int4x2(v_raw.real, v_raw.imag)
                 _write_raw_frame(ep_dir / f"sim_ep{ep_idx}_{fid:07d}.bin", packed)
                 if ep_idx == 2 and fid == 0:
                     # Save center-transit baseband frames for beamformer hot-reload test
@@ -321,7 +321,7 @@ def run_test():
                 "samples_per_data_set": N_TIME,
                 "spacing_m": 0.6,
                 "antenna_order": "descending",
-                "int4x2_real_high_nibble": True,
+                "int4x2_real_high_nibble": False,
                 "max_beams": 4,
                 "initial_active_beams": 1,
                 "buffer_depth": 3,

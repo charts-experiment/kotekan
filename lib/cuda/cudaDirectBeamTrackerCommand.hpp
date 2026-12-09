@@ -5,6 +5,7 @@
 #include "bufferContainer.hpp"
 #include "chartsConstants.hpp"
 #include "chartsFastSlowBridge.hpp"
+#include "chartsMvdr.hpp"
 #include "cudaCommand.hpp"
 #include "cudaDeviceInterface.hpp"
 #include "cudaDirectBeamTracker.hpp"
@@ -32,6 +33,9 @@ struct TrackerGroup {
     bool endpoints_registered = false;
     std::string gains_file;
     std::string sefd_weights_file;
+    charts_mvdr::GainWeightMode gain_weight_mode = charts_mvdr::GainWeightMode::inverse;
+    float min_gain_amp = 0.0f;
+    bool gain_params_initialized = false;
     std::uint64_t gains_generation = 1;
 };
 
@@ -96,6 +100,12 @@ public:
     bool get_conjugate_gains() const {
         return _conjugate_gains;
     }
+    charts_mvdr::GainWeightMode get_gain_weight_mode() const {
+        return _gain_weight_mode;
+    }
+    float get_min_gain_amp() const {
+        return _min_gain_amp;
+    }
     bool is_klt_spatial_filter_enabled() const {
         return _enable_klt_spatial_filter;
     }
@@ -121,6 +131,8 @@ private:
     void upload_calibration_gains(const DirectBeamTrackerConfig& cfg,
                                   cudaStream_t stream = nullptr,
                                   std::uint64_t gains_gen = 1);
+    void apply_per_channel_weight_normalization(const DirectBeamTrackerConfig& cfg,
+                                                cudaStream_t stream = nullptr);
     void upload_wavenumbers(cudaStream_t stream = nullptr);
 
     std::string _rest_prefix = "/direct_tracker";
@@ -195,9 +207,13 @@ private:
     int32_t _gains_first_channel = 0;
     int32_t _loaded_gains_first_channel = -1;
     std::vector<int> _gains_antennas;
+    std::vector<float2> _h_base_correctors;
     std::vector<float2> _h_calibration_gains;
     bool _conjugate_gains = false;
-    bool _int4x2_real_high_nibble = true;
+    charts_mvdr::GainWeightMode _gain_weight_mode = charts_mvdr::GainWeightMode::inverse;
+    float _min_gain_amp = 0.0f;
+    std::uint64_t _applied_gains_taper_mask_gen = 0;
+    bool _int4x2_real_high_nibble = false;
 
     // Power reduction buffers
     float* _d_beam_power = nullptr;

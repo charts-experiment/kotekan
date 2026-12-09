@@ -38,6 +38,11 @@ enum class LoadingRef { noise, min, trace, absolute };
 
 LoadingRef parse_loading_ref(const std::string& name);
 
+enum class GainWeightMode { inverse, phase_only, matched };
+
+GainWeightMode parse_gain_weight_mode(const std::string& name);
+std::string gain_weight_mode_to_string(GainWeightMode mode);
+
 struct MvdrParams {
     int num_elements = 0;
     int num_freq = 0;
@@ -85,15 +90,23 @@ std::vector<int> element_to_antenna(int n, const std::string& antenna_order);
 std::vector<cplx> gains_to_elements(const std::vector<cplx>& gains, int num_freq,
                                     const std::vector<int>& elem_to_ant);
 
-/// Correctors c = 1 / g_v for a beamformer that multiplies its weights by c and forms
+/// Correctors c for a beamformer that multiplies its weights by c and forms
 /// y = sum_e w_e v_e (voltage-domain gains from load_gains_npy, v_obs = g_v v), laid out
-/// [freq][element]:
-/// element e takes the gain of antenna elem_to_ant[e]. Non-finite or zero gains give c = 0
-/// (the element is dropped). gains is [freq][antenna] with num_ant antennas.
+/// [freq][element]: element e takes the gain of antenna elem_to_ant[e].
+/// gain_weight_mode selects: "inverse" (1 / g_v), "phase_only" (conj(g_v) / |g_v|),
+/// or "matched" (conj(g_v)). Non-finite gains, |g_v| <= 1e-12, or |g_v| < min_gain_amp
+/// give c = 0 and increment num_dropped.
+std::vector<std::complex<float>> calibration_correctors(
+    const std::vector<cplx>& gains, int num_freq, int num_ant,
+    const std::vector<int>& elem_to_ant, int* num_dropped = nullptr,
+    GainWeightMode gain_weight_mode = GainWeightMode::inverse, float min_gain_amp = 0.0f);
+
 std::vector<std::complex<float>> calibration_correctors(const std::vector<cplx>& gains,
                                                         int num_freq, int num_ant,
                                                         const std::vector<int>& elem_to_ant,
-                                                        int* num_dropped = nullptr);
+                                                        int* num_dropped,
+                                                        const std::string& gain_weight_mode,
+                                                        float min_gain_amp = 0.0f);
 
 /// Read per-antenna or per-(freq, antenna) SEFD weights (Jy) from a NumPy .npy file of shape
 /// (n_ant,), (n_freq, n_ant), or subset columns with antenna_subset, dtype float32 or float64,

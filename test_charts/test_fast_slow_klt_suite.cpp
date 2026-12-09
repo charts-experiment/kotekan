@@ -25,11 +25,11 @@ using cplx = std::complex<double>;
 constexpr double kTwoPi = kotekan::charts::constants::two_pi;
 constexpr double kC = kotekan::charts::constants::speed_of_light_m_per_s;
 
-inline kotekan::int4x2_t pack_int4x2_swapped(int re, int im) {
+inline kotekan::int4x2_t pack_int4x2(int re, int im) {
     re = std::max(-7, std::min(7, re));
     im = std::max(-7, std::min(7, im));
     kotekan::int4x2_t p;
-    p.val = static_cast<std::uint8_t>(((re & 0x0F) << 4) | (im & 0x0F));
+    p.val = static_cast<std::uint8_t>(((im & 0x0F) << 4) | (re & 0x0F));
     return p;
 }
 
@@ -55,8 +55,8 @@ void pack_hermitian_to_astron_int64(const std::vector<cplx>& R, int N, int bs, d
                 for (int px = 0; px < bs; ++px) {
                     const int ey = ry * bs + py;
                     const int ex = rx * bs + px;
-                    // TCCorrelator stores S_ij = conj(R_ij)
-                    const cplx r_val = R[static_cast<std::size_t>(ey) * N + ex] * scale;
+                    // cudaShuffleAstron + TCCorrelator stores S_ij = conj(R_ij) on INT4X2 inputs.
+                    const cplx r_val = std::conj(R[static_cast<std::size_t>(ey) * N + ex]) * scale;
                     const std::size_t idx = ((blk * bs + py) * bs + px) * 2;
                     out_base[idx] = static_cast<std::int64_t>(std::llround(r_val.real()));
                     out_base[idx + 1] = static_cast<std::int64_t>(std::llround(r_val.imag()));
@@ -389,7 +389,7 @@ bool test_gpu_klt_beamformer_fp16_and_wmma() {
                 const cplx v = s_t * std::polar(1.0, -k * dt) + s_i * std::polar(1.0, -k * di) + n_e;
                 const int qr = std::max(-7, std::min(7, static_cast<int>(std::llround(v.real()))));
                 const int qi = std::max(-7, std::min(7, static_cast<int>(std::llround(v.imag()))));
-                h_packed[(t * n_freq + f) * n_elem + e] = pack_int4x2_swapped(qr, qi);
+                h_packed[(t * n_freq + f) * n_elem + e] = pack_int4x2(qr, qi);
                 v_row[e] = cplx(static_cast<double>(qr), static_cast<double>(qi));
             }
             for (std::size_t i = 0; i < n_elem; ++i) {
@@ -433,8 +433,8 @@ bool test_gpu_klt_beamformer_fp16_and_wmma() {
                 const cplx dither(nd(rng) * 0.5, nd(rng) * 0.5);
                 const cplx v = s_i * std::polar(1.0, -k * di) + dither;
                 h_packed_intf[(t * n_freq + f) * n_elem + e] =
-                    pack_int4x2_swapped(static_cast<int>(std::llround(v.real())),
-                                        static_cast<int>(std::llround(v.imag())));
+                    pack_int4x2(static_cast<int>(std::llround(v.real())),
+                                static_cast<int>(std::llround(v.imag())));
             }
         }
     }
@@ -495,11 +495,11 @@ bool test_gpu_klt_beamformer_fp16_and_wmma() {
         kotekan::launch_direct_beamformer(
             d_in, d_weights, nullptr, d_out_fp32, n_time, n_freq, n_elem, active_b, max_beams,
             256, 4, 4, nullptr, 1, kotekan::DirectPolLayout::INTERLEAVED,
-            kotekan::DirectInputFormat::INT4X2_SWAPPED, true);
+            kotekan::DirectInputFormat::INT4X2, true);
         kotekan::launch_direct_beamformer_fp16(
             d_in, d_weights, nullptr, d_out_fp16, n_time, n_freq, n_elem, active_b, max_beams,
             256, 4, 4, nullptr, 1, kotekan::DirectPolLayout::INTERLEAVED,
-            kotekan::DirectInputFormat::INT4X2_SWAPPED, true);
+            kotekan::DirectInputFormat::INT4X2, true);
         kotekan::launch_reduce_beam_power(d_out_fp32, d_pwr_fp32, n_time, n_freq, active_b, max_beams);
         kotekan::launch_reduce_beam_power_fp16(d_out_fp16, d_pwr_fp16, n_time, n_freq, active_b, max_beams);
         CHECK_CUDA_ERROR_NON_OO(cudaDeviceSynchronize());
@@ -575,8 +575,8 @@ bool test_gpu_klt_beamformer_fp16_and_wmma() {
                 cplx yk0(0,0), yd0(0,0), yk1(0,0);
                 for (std::size_t e = 0; e < n_elem; ++e) {
                     const std::uint8_t bv = h_packed_intf[(t * n_freq + 0) * n_elem + e].val;
-                    const int vr = (static_cast<int>(bv) << 24) >> 28;
-                    const int vi = (static_cast<int>(bv) << 28) >> 28;
+                    const int vr = (static_cast<int>(bv) << 28) >> 28;
+                    const int vi = (static_cast<int>(bv) << 24) >> 28;
                     const cplx v(vr, vi);
                     yk0 += cplx(h_w_klt[e].x, h_w_klt[e].y) * v;
                     yd0 += cplx(h_w_das[e].x, h_w_das[e].y) * v;
@@ -699,8 +699,8 @@ bool test_stage2_new_rfi_paths() {
             for (std::size_t f = 0; f < n_freq; ++f) {
                 for (int raw : active_raw) {
                     h_volt[(t * n_freq + f) * n_elem + raw] =
-                        pack_int4x2_swapped(static_cast<int>(std::llround(nd(rng))),
-                                            static_cast<int>(std::llround(nd(rng))));
+                        pack_int4x2(static_cast<int>(std::llround(nd(rng))),
+                                    static_cast<int>(std::llround(nd(rng))));
                 }
             }
         }
@@ -733,34 +733,34 @@ bool test_stage2_new_rfi_paths() {
     fill_gaussian();
     for (std::size_t t = 10 * chunk_size; t < 13 * chunk_size; ++t) {
         for (int raw : active_raw) {
-            h_volt[(t * n_freq + 20) * n_elem + raw] = pack_int4x2_swapped(6, -6);
+            h_volt[(t * n_freq + 20) * n_elem + raw] = pack_int4x2(6, -6);
         }
     }
     for (std::size_t t = 30 * chunk_size; t < 31 * chunk_size; ++t) {
         for (std::size_t f = 0; f < n_freq; ++f) {
             for (int raw : active_raw) {
-                h_volt[(t * n_freq + f) * n_elem + raw] = pack_int4x2_swapped(5, 5);
+                h_volt[(t * n_freq + f) * n_elem + raw] = pack_int4x2(5, 5);
             }
         }
     }
     for (std::size_t t = 0; t < n_time; ++t) {
         for (int raw : active_raw) {
-            h_volt[(t * n_freq + 12) * n_elem + raw] = pack_int4x2_swapped(5, 0);
-            h_volt[(t * n_freq + 40) * n_elem + raw] = pack_int4x2_swapped(5, 0);
+            h_volt[(t * n_freq + 12) * n_elem + raw] = pack_int4x2(5, 0);
+            h_volt[(t * n_freq + 40) * n_elem + raw] = pack_int4x2(5, 0);
         }
     }
     CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_volt, h_volt.data(), h_volt.size(), cudaMemcpyHostToDevice));
 
     kotekan::launch_inspect_rfi_chunks_v2(
         d_volt, d_active, static_cast<int>(active_raw.size()), d_p, d_sk, d_sat, d_s1, d_s2, d_neff,
-        n_time, n_freq, n_elem, chunk_size, 1, nullptr, kotekan::DirectInputFormat::INT4X2_SWAPPED);
+        n_time, n_freq, n_elem, chunk_size, 1, nullptr, kotekan::DirectInputFormat::INT4X2);
     kotekan::launch_evaluate_rfi_flags_v2(
         d_p, d_sk, d_sat, d_s1, d_s2, d_neff, d_notch, d_spatial, nullptr, d_mask, d_stats, d_vc,
         n_time, chunk_size, n_chunks, n_freq, static_cast<int>(active_raw.size()), eff_samples,
         cfg, nullptr, nullptr, st);
     kotekan::launch_excise_rfi_chunks(
         d_volt, d_mask, nullptr, d_p, n_time, n_freq, n_elem, chunk_size,
-        kotekan::RfiExcisionMode::NOISE_REPLACE, kotekan::DirectInputFormat::INT4X2_SWAPPED,
+        kotekan::RfiExcisionMode::NOISE_REPLACE, kotekan::DirectInputFormat::INT4X2,
         0x123456ULL, nullptr);
     CHECK_CUDA_ERROR_NON_OO(cudaDeviceSynchronize());
 
@@ -810,19 +810,19 @@ bool test_stage2_new_rfi_paths() {
     fill_gaussian();
     for (std::size_t t = 0; t < n_time; ++t) {
         for (int raw : active_raw) {
-            h_volt[(t * n_freq + 40) * n_elem + raw] = pack_int4x2_swapped(5, 0);
+            h_volt[(t * n_freq + 40) * n_elem + raw] = pack_int4x2(5, 0);
         }
     }
     // Also inject a single-channel bright pulse on ch=25 chunk=15 to verify array-burst FRB guard does NOT trigger
     for (std::size_t t = 15 * chunk_size; t < 16 * chunk_size; ++t) {
         for (int raw : active_raw) {
-            h_volt[(t * n_freq + 25) * n_elem + raw] = pack_int4x2_swapped(7, 7);
+            h_volt[(t * n_freq + 25) * n_elem + raw] = pack_int4x2(7, 7);
         }
     }
     CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_volt, h_volt.data(), h_volt.size(), cudaMemcpyHostToDevice));
     kotekan::launch_inspect_rfi_chunks_v2(
         d_volt, d_active, static_cast<int>(active_raw.size()), d_p, d_sk, d_sat, d_s1, d_s2, d_neff,
-        n_time, n_freq, n_elem, chunk_size, 1, nullptr, kotekan::DirectInputFormat::INT4X2_SWAPPED);
+        n_time, n_freq, n_elem, chunk_size, 1, nullptr, kotekan::DirectInputFormat::INT4X2);
     kotekan::launch_evaluate_rfi_flags_v2(
         d_p, d_sk, d_sat, d_s1, d_s2, d_neff, d_notch, d_spatial, nullptr, d_mask, d_stats, d_vc,
         n_time, chunk_size, n_chunks, n_freq, static_cast<int>(active_raw.size()), eff_samples,
@@ -839,7 +839,7 @@ bool test_stage2_new_rfi_paths() {
     CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_volt, h_volt.data(), h_volt.size(), cudaMemcpyHostToDevice));
     kotekan::launch_inspect_rfi_chunks_v2(
         d_volt, d_active, static_cast<int>(active_raw.size()), d_p, d_sk, d_sat, d_s1, d_s2, d_neff,
-        n_time, n_freq, n_elem, chunk_size, 1, nullptr, kotekan::DirectInputFormat::INT4X2_SWAPPED);
+        n_time, n_freq, n_elem, chunk_size, 1, nullptr, kotekan::DirectInputFormat::INT4X2);
     kotekan::launch_evaluate_rfi_flags_v2(
         d_p, d_sk, d_sat, d_s1, d_s2, d_neff, d_notch, d_spatial, nullptr, d_mask, d_stats, d_vc,
         n_time, chunk_size, n_chunks, n_freq, static_cast<int>(active_raw.size()), eff_samples,
@@ -869,7 +869,7 @@ bool test_stage2_new_rfi_paths() {
             for (std::size_t e = 0; e < n_elem; ++e) {
                 const int re = static_cast<int>(std::llround(sr + nd(rng)));
                 const int im = static_cast<int>(std::llround(si + nd(rng)));
-                h_volt[(t * n_freq + f) * n_elem + e] = pack_int4x2_swapped(re, im);
+                h_volt[(t * n_freq + f) * n_elem + e] = pack_int4x2(re, im);
             }
         }
     }
@@ -879,7 +879,7 @@ bool test_stage2_new_rfi_paths() {
     cfg_sky.enable_persistence_lock = false;
     kotekan::launch_inspect_rfi_chunks_v2(
         d_volt, d_all64, static_cast<int>(n_elem), d_p, d_sk, d_sat, d_s1, d_s2, d_neff,
-        n_time, n_freq, n_elem, chunk_size, 1, nullptr, kotekan::DirectInputFormat::INT4X2_SWAPPED);
+        n_time, n_freq, n_elem, chunk_size, 1, nullptr, kotekan::DirectInputFormat::INT4X2);
     kotekan::launch_evaluate_rfi_flags_v2(
         d_p, d_sk, d_sat, d_s1, d_s2, d_neff, d_notch, nullptr, nullptr, d_mask, d_stats, d_vc,
         n_time, chunk_size, n_chunks, n_freq, static_cast<int>(n_elem), eff_samples,
