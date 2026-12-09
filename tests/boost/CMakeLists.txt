@@ -20,6 +20,9 @@ include_directories(SYSTEM ${Boost_INCLUDE_DIRS})
 # WITH_SSL in Config.hpp.
 link_libraries(kotekan_core_headers)
 
+add_executable(test_chartsDispersedBaseband test_chartsDispersedBaseband.cpp)
+target_link_libraries(test_chartsDispersedBaseband PRIVATE kotekan_core_headers)
+
 add_executable(test_truncate test_truncate.cpp)
 target_link_libraries(test_truncate PRIVATE kotekan_libs kotekan_utils)
 
