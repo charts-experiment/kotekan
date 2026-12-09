@@ -7,6 +7,13 @@ target_link_libraries(test_chartsTriggeredBasebandReadout
 target_include_directories(test_chartsTriggeredBasebandReadout
     PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages ${CUDA_INCLUDE_DIR} ${CUDA_INCLUDE_DIRS})
 
+add_executable(test_chartsTriggeredRawWrite test_chartsTriggeredRawWrite.cpp)
+target_link_libraries(test_chartsTriggeredRawWrite
+    PRIVATE libexternal kotekan_stages kotekan_libs kotekan_utils kotekan_core
+    -Wl,--whole-archive kotekan_metadata -Wl,--no-whole-archive)
+target_include_directories(test_chartsTriggeredRawWrite
+    PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages)
+
 # Prep ourselves for compiling boost
 find_package(Boost REQUIRED COMPONENTS unit_test_framework filesystem)
 

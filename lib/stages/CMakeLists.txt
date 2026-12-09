@@ -60,6 +60,7 @@ add_library(
     basebandReadout.cpp
     chartsBasebandReadout.cpp
     chartsTriggeredBasebandReadout.cpp
+    chartsTriggeredRawWrite.cpp
     chartsBasebandAntennaSelect.cpp
     chartsBasebandCaptureSelect.cpp
     BasebandWriter.cpp
