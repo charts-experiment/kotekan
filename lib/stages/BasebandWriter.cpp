@@ -127,6 +127,24 @@ void BasebandWriter::ensure_antenna_mapping(const std::string& event_directory,
     fs::rename(temporary, path);
 }
 
+void BasebandWriter::write_dispersion(const std::string& event_directory, uint64_t event_id) {
+    const auto status = _readout_status->find(event_id);
+    if (!status || status->request.dispersion.empty())
+        return;
+
+    namespace fs = std::filesystem;
+    const fs::path path = fs::path(event_directory) / "dispersion.json";
+    const fs::path temporary = path.string() + ".tmp";
+    {
+        std::ofstream output(temporary, std::ios::trunc);
+        output << nlohmann::json::parse(status->request.dispersion).dump(2) << '\n';
+        if (!output)
+            throw std::runtime_error("BasebandWriter cannot write dispersion description: "
+                                     + temporary.string());
+    }
+    fs::rename(temporary, path);
+}
+
 
 void BasebandWriter::main_thread() {
     frameID frame_id(in_buf);
@@ -215,6 +233,8 @@ void BasebandWriter::write_data(Buffer* in_buf, int frame_id) {
         std::filesystem::create_directories(_root_path);
         mkdir(event_directory_name.c_str(), S_IRWXU | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH);
         ensure_antenna_mapping(event_directory_name, event_id);
+        if (_readout_status)
+            write_dispersion(event_directory_name, event_id);
     }
 
     const std::string file_name =

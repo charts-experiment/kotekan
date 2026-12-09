@@ -81,6 +81,8 @@ private:
     void write_data(Buffer* in_buf, int frame_id);
 
     void ensure_antenna_mapping(const std::string& event_directory, uint64_t event_id);
+    /// Write the description of a dispersed capture next to its files.
+    void write_dispersion(const std::string& event_directory, uint64_t event_id);
 
     /**
      * @brief runs the loop to periodically close stale dump files

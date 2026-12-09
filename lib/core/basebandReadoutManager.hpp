@@ -41,6 +41,8 @@ struct basebandRequest {
     std::string file_name;
     /// Time when the request was received
     std::chrono::system_clock::time_point received = std::chrono::system_clock::now();
+    /// JSON description of a dispersed capture, written next to its files; empty otherwise.
+    std::string dispersion = "";
 };
 
 
