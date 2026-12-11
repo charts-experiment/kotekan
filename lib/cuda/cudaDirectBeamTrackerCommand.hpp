@@ -38,6 +38,7 @@ struct TrackerGroup {
     float min_gain_amp = 0.0f;
     bool gain_params_initialized = false;
     std::uint64_t gains_generation = 1;
+    bool gains_reloaded_via_rest = false; // set true by POST /reload_gains
 };
 
 class cudaDirectBeamTrackerCommand : public cudaCommand {

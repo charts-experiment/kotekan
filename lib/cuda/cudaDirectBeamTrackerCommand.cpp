@@ -1210,6 +1210,7 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
                         group->min_gain_amp = target_min_amp;
                         group->gain_params_initialized = true;
                         group->gains_generation++;
+                        group->gains_reloaded_via_rest = true;
                         new_gen = group->gains_generation;
                         n_inst = group->instances.size();
                         for (auto* inst : group->instances) {
@@ -1801,7 +1802,15 @@ bool cudaDirectBeamTrackerCommand::poll_and_upload_spatial_filter(cudaStream_t s
         const bool tracker_gains_loaded = !_gains_file.empty();
         // Treat live-reloaded tracker gains as a divergence from KLT's startup gains even
         // if the file path string is unchanged: the gain values may have changed.
-        const bool tracker_gains_reloaded = _applied_gains_generation > 1;
+        bool tracker_gains_reloaded = false;
+        {
+            std::lock_guard<std::mutex> reg_lock(_registry_mutex);
+            auto it = _tracker_groups.find(_rest_prefix);
+            if (it != _tracker_groups.end()) {
+                std::lock_guard<std::mutex> glock(it->second->group_mutex);
+                tracker_gains_reloaded = it->second->gains_reloaded_via_rest;
+            }
+        }
         const bool gains_mismatch =
             (snap->gains_loaded != tracker_gains_loaded)
             || (snap->gains_loaded
@@ -1816,10 +1825,12 @@ bool cudaDirectBeamTrackerCommand::poll_and_upload_spatial_filter(cudaStream_t s
                 WARN("chartsKltSpatialFilter gains diverge from tracker gains (rest_prefix={:s}): "
                      "klt gains_file={:s}, conjugate_gains={:d}, gains_first_channel={:d}, "
                      "gains_loaded={:d}; tracker gains_file={:s}, conjugate_gains={:d}, "
-                     "gains_first_channel={:d}, gains_loaded={:d}. KLT nulls may degrade.",
+                     "gains_first_channel={:d}, gains_loaded={:d}, tracker_reloaded={:d}. "
+                     "KLT nulls may degrade.",
                      _rest_prefix, snap->gains_file, (int)snap->conjugate_gains,
                      snap->gains_first_channel, (int)snap->gains_loaded, _gains_file,
-                     (int)_conjugate_gains, _gains_first_channel, (int)tracker_gains_loaded);
+                     (int)_conjugate_gains, _gains_first_channel, (int)tracker_gains_loaded,
+                     (int)tracker_gains_reloaded);
                 _last_klt_gains_warn = now;
             }
         }
@@ -2142,7 +2153,8 @@ void cudaDirectBeamTrackerCommand::update_weights_if_needed(const DirectBeamTrac
         if (_enable_klt_spatial_filter && _spatial_has_active_channels
             && _d_spatial_operators != nullptr && _d_spatial_active != nullptr) {
             // KLT uses plain 1/g correctors (no phase_only/matched amplitude modification,
-            // no inverse-SEFD weighting) so KLT nulls are not destroyed. Apply to all beams.
+            // no inverse-SEFD weighting) so KLT nulls are not destroyed. Respect
+            // cfg.apply_calibration_gains and effective_beam_calibration_mask().
             const std::uint64_t klt_beam_cal_mask =
                 (_d_klt_correctors != nullptr && cfg.apply_calibration_gains)
                     ? cfg.effective_beam_calibration_mask()
