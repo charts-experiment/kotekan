@@ -23,7 +23,6 @@ namespace {
 
 using cplx = std::complex<double>;
 
-constexpr double kPi = 3.1415926535897932384626433832795;
 constexpr double kTwoPi = kotekan::charts::constants::two_pi;
 constexpr double kC = kotekan::charts::constants::speed_of_light_m_per_s;
 
@@ -1061,7 +1060,7 @@ bool test_klt_gain_weighting_modes() {
 
     // Protected off-zenith source and interferer.
     const double ls = -0.25, ms = 0.30, ns = std::sqrt(1.0 - ls * ls - ms * ms);
-    const double li = 0.35, mi = -0.20;
+    const double li = 0.35, mi = -0.20, ni = std::sqrt(1.0 - li * li - mi * mi);
     const double k = kTwoPi * freqs_hz[0] / kC;
 
     // Raw (gain-corrupted) steering vectors: a_raw[e] = g[e] * polar(1, -k * d).
@@ -1174,8 +1173,10 @@ bool test_klt_gain_weighting_modes() {
     float* d_taper = nullptr;
     float2* d_spatial_ops = nullptr;
     std::uint8_t* d_spatial_active = nullptr;
+    float2* d_corr = nullptr;
 
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&d_weights, max_beams * F * N * sizeof(float2)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&d_corr, F * N * sizeof(float2)));
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&d_dirs, max_beams * sizeof(kotekan::DirectDirection3D)));
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&d_wavenum, F * sizeof(double)));
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&d_pos, N * sizeof(float3)));
@@ -1193,7 +1194,7 @@ bool test_klt_gain_weighting_modes() {
                                        cudaMemcpyHostToDevice));
     CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_wavenum, &h_wavenum, sizeof(double),
                                        cudaMemcpyHostToDevice));
-    CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_pos, h_pos.data(), N * sizeof(float3),
+    CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_pos, pos.data(), N * sizeof(float3),
                                        cudaMemcpyHostToDevice));
     CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_taper, h_taper.data(), N * sizeof(float),
                                        cudaMemcpyHostToDevice));
@@ -1216,16 +1217,17 @@ bool test_klt_gain_weighting_modes() {
                 make_float2(static_cast<float>(h_corr[i].real()),
                             static_cast<float>(h_corr[i].imag()));
         }
-        CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_weights, h_corr_f2.data(),
+        CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_corr, h_corr_f2.data(),
                                            h_corr_f2.size() * sizeof(float2),
                                            cudaMemcpyHostToDevice));
         // Overwrite d_weights with DAS steering weights for beam 0.
         kotekan::launch_generate_steering_weights_tapered(
             d_weights, nullptr, d_dirs, nullptr, d_wavenum, d_pos, d_taper,
-            h_corr_f2.data(), max_beams, F, N, n_samp, false, 1.0e-4f, nullptr, all_beams);
+            d_corr, max_beams, F, N, static_cast<std::size_t>(0), false, 1.0e-4f, nullptr,
+            all_beams);
         if (apply_klt) {
             kotekan::launch_apply_klt_spatial_filter_weights(
-                d_weights, d_dirs, d_wavenum, d_pos, d_taper, h_corr_f2.data(), d_spatial_ops,
+                d_weights, d_dirs, d_wavenum, d_pos, d_taper, d_corr, d_spatial_ops,
                 d_spatial_active, max_beams, F, N, snap.max_wng_linear, nullptr, all_beams);
         }
         CHECK_CUDA_ERROR_NON_OO(cudaDeviceSynchronize());
@@ -1305,6 +1307,7 @@ bool test_klt_gain_weighting_modes() {
     }
 
     cudaFree(d_weights);
+    cudaFree(d_corr);
     cudaFree(d_dirs);
     cudaFree(d_wavenum);
     cudaFree(d_pos);
