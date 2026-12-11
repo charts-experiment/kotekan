@@ -85,7 +85,7 @@ cudaAntennaMaskCommand::cudaAntennaMaskCommand(Config& config, const std::string
     _max_alive_antennas = config.get_default<int>(unique_name, "max_alive_antennas", _num_elements);
     _antenna_order = config.get_default<std::string>(unique_name, "antenna_order", "descending");
     _int4x2_real_high_nibble =
-        config.get_default<bool>(unique_name, "int4x2_real_high_nibble", true);
+        config.get_default<bool>(unique_name, "int4x2_real_high_nibble", false);
     _freq_start_hz = config.get_default<double>(
         unique_name, "freq_start_hz", charts::constants::subband0_freq_start_hz);
     int default_subband = (_freq_start_hz > 350.0e6) ? 1 : 0;

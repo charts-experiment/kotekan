@@ -229,7 +229,7 @@ gpu:
           buffer_depth: 3
           sample_stride: 4
           antenna_order: "descending"
-          int4x2_real_high_nibble: true
+          int4x2_real_high_nibble: false
           auto_detect_enabled: true
           blank_voltages_enabled: true
           dead_power_threshold: 5.0
@@ -250,7 +250,7 @@ gpu:
           time_chunk_size: 256
           sample_stride: 1
           antenna_order: "descending"
-          int4x2_real_high_nibble: true
+          int4x2_real_high_nibble: false
           enabled: true
           blank_voltages_enabled: true
           excision_mode: "zero_blank"
@@ -323,7 +323,7 @@ gpu:
           samples_per_data_set: 15360
           spacing_m: 0.6
           antenna_order: "descending"
-          int4x2_real_high_nibble: true
+          int4x2_real_high_nibble: false
           max_beams: 8
           initial_active_beams: 4
           buffer_depth: 3
@@ -388,7 +388,7 @@ gpu:
           buffer_depth: 3
           sample_stride: 4
           antenna_order: "descending"
-          int4x2_real_high_nibble: true
+          int4x2_real_high_nibble: false
           auto_detect_enabled: true
           blank_voltages_enabled: true
           dead_power_threshold: 5.0
@@ -408,7 +408,7 @@ gpu:
           time_chunk_size: 256
           sample_stride: 1
           antenna_order: "descending"
-          int4x2_real_high_nibble: true
+          int4x2_real_high_nibble: false
           enabled: true
           blank_voltages_enabled: true
           excision_mode: "zero_blank"
@@ -479,7 +479,7 @@ gpu:
           samples_per_data_set: 15360
           spacing_m: 0.6
           antenna_order: "descending"
-          int4x2_real_high_nibble: true
+          int4x2_real_high_nibble: false
           max_beams: 8
           initial_active_beams: 4
           buffer_depth: 3

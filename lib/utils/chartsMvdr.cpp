@@ -116,6 +116,29 @@ LoadingRef parse_loading_ref(const std::string& name) {
                                 + name);
 }
 
+GainWeightMode parse_gain_weight_mode(const std::string& name) {
+    if (name == "inverse")
+        return GainWeightMode::inverse;
+    if (name == "phase_only")
+        return GainWeightMode::phase_only;
+    if (name == "matched")
+        return GainWeightMode::matched;
+    throw std::invalid_argument("gain_weight_mode must be one of inverse, phase_only, matched; got "
+                                + name);
+}
+
+std::string gain_weight_mode_to_string(GainWeightMode mode) {
+    switch (mode) {
+    case GainWeightMode::inverse:
+        return "inverse";
+    case GainWeightMode::phase_only:
+        return "phase_only";
+    case GainWeightMode::matched:
+        return "matched";
+    }
+    return "inverse";
+}
+
 std::vector<cplx> load_gains_npy(const std::string& path, int first_channel, int num_freq,
                                  int num_elements,
                                  const std::vector<int>& antenna_subset,
@@ -334,11 +357,16 @@ std::vector<cplx> gains_to_elements(const std::vector<cplx>& gains, int num_freq
 std::vector<std::complex<float>> calibration_correctors(const std::vector<cplx>& gains,
                                                         int num_freq, int num_ant,
                                                         const std::vector<int>& elem_to_ant,
-                                                        int* num_dropped) {
+                                                        int* num_dropped,
+                                                        GainWeightMode gain_weight_mode,
+                                                        float min_gain_amp) {
     if (static_cast<long>(gains.size()) != static_cast<long>(num_freq) * num_ant)
         throw std::invalid_argument("charts_mvdr: gains must have num_freq * num_ant values");
+    if (!std::isfinite(min_gain_amp) || min_gain_amp < 0.0f)
+        throw std::invalid_argument("charts_mvdr: min_gain_amp must be finite and >= 0");
     const int n_elem = static_cast<int>(elem_to_ant.size());
     std::vector<std::complex<float>> out(static_cast<std::size_t>(num_freq) * n_elem);
+    const double amp_floor = std::max(1e-12, static_cast<double>(min_gain_amp));
     int dropped = 0;
     for (int f = 0; f < num_freq; ++f)
         for (int e = 0; e < n_elem; ++e) {
@@ -347,9 +375,23 @@ std::vector<std::complex<float>> calibration_correctors(const std::vector<cplx>&
                 throw std::invalid_argument("charts_mvdr: element maps outside the gains file");
             const cplx g = gains[static_cast<std::size_t>(f) * num_ant + a];
             const double ag = std::abs(g);
+            // Zero any non-finite, sub-floor, or near-singular gain so weak/uncalibrated slots drop cleanly.
             const bool ok = std::isfinite(g.real()) && std::isfinite(g.imag()) && std::isnormal(ag)
-                            && (ag > 1e-30);
-            const cplx v = ok ? (1.0 / g) : cplx(0.0, 0.0);
+                            && (ag > 1e-12) && (ag >= amp_floor);
+            cplx v(0.0, 0.0);
+            if (ok) {
+                switch (gain_weight_mode) {
+                case GainWeightMode::inverse:
+                    v = 1.0 / g;
+                    break;
+                case GainWeightMode::phase_only:
+                    v = std::conj(g) / ag;
+                    break;
+                case GainWeightMode::matched:
+                    v = std::conj(g);
+                    break;
+                }
+            }
             const bool v_ok = ok && std::isfinite(static_cast<float>(v.real()))
                               && std::isfinite(static_cast<float>(v.imag()));
             if (!v_ok)
@@ -361,6 +403,16 @@ std::vector<std::complex<float>> calibration_correctors(const std::vector<cplx>&
     if (num_dropped)
         *num_dropped = dropped;
     return out;
+}
+
+std::vector<std::complex<float>> calibration_correctors(const std::vector<cplx>& gains,
+                                                        int num_freq, int num_ant,
+                                                        const std::vector<int>& elem_to_ant,
+                                                        int* num_dropped,
+                                                        const std::string& gain_weight_mode,
+                                                        float min_gain_amp) {
+    return calibration_correctors(gains, num_freq, num_ant, elem_to_ant, num_dropped,
+                                  parse_gain_weight_mode(gain_weight_mode), min_gain_amp);
 }
 
 std::vector<double> load_sefd_weights_npy(const std::string& path, int first_channel, int num_freq,
