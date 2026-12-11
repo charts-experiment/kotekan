@@ -1201,6 +1201,7 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
 
                     std::uint64_t new_gen = 0;
                     std::size_t n_inst = 0;
+                    bool any_klt = false;
                     {
                         std::lock_guard<std::mutex> lk(group->group_mutex);
                         group->gains_file = target_file;
@@ -1211,6 +1212,21 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
                         group->gains_generation++;
                         new_gen = group->gains_generation;
                         n_inst = group->instances.size();
+                        for (auto* inst : group->instances) {
+                            if (inst->is_klt_spatial_filter_enabled()) {
+                                any_klt = true;
+                            }
+                        }
+                    }
+
+                    // reload_gains updates tracker gains only; it does not propagate to
+                    // chartsKltSpatialFilter. Warn if KLT is active so the operator knows
+                    // KLT nulls may degrade if the new gains differ from KLT's loaded gains.
+                    if (any_klt) {
+                        WARN_NON_OO("reload_gains updated tracker gains only (rest_prefix={:s}); "
+                                    "it does not propagate to chartsKltSpatialFilter. If the new "
+                                    "gains differ from KLT's loaded gains, KLT nulls may degrade.",
+                                    group->rest_prefix);
                     }
 
                     nlohmann::json reply;
@@ -1405,6 +1421,24 @@ void cudaDirectBeamTrackerCommand::apply_per_channel_weight_normalization(
                                            _h_calibration_gains.size() * sizeof(float2),
                                            cudaMemcpyHostToDevice));
     }
+
+    // Upload plain 1/g correctors for the KLT beamformer path.
+    if (!_h_klt_correctors.empty()) {
+        if (_d_klt_correctors == nullptr) {
+            CHECK_CUDA_ERROR_NON_OO(
+                cudaMalloc(&_d_klt_correctors, _h_klt_correctors.size() * sizeof(float2)));
+        }
+        if (stream != nullptr) {
+            CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(_d_klt_correctors,
+                                                    _h_klt_correctors.data(),
+                                                    _h_klt_correctors.size() * sizeof(float2),
+                                                    cudaMemcpyHostToDevice, stream));
+        } else {
+            CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(_d_klt_correctors, _h_klt_correctors.data(),
+                                               _h_klt_correctors.size() * sizeof(float2),
+                                               cudaMemcpyHostToDevice));
+        }
+    }
     _applied_gains_taper_mask_gen = cfg.mask_generation;
 }
 
@@ -1435,7 +1469,19 @@ void cudaDirectBeamTrackerCommand::upload_calibration_gains(const DirectBeamTrac
     _h_base_correctors.resize(corr.size());
     for (std::size_t i = 0; i < corr.size(); ++i)
         _h_base_correctors[i] = make_float2(corr[i].real(), corr[i].imag());
+
+    // Plain 1/g correctors for the KLT beamformer path: no phase_only/matched amplitude
+    // modification and no inverse-SEFD weighting. KLT builds K in the 1/g-calibrated domain,
+    // so applying weighted correctors here would destroy KLT nulls.
+    int klt_dropped = 0;
+    auto klt_corr = charts_mvdr::calibration_correctors(
+        gains, _num_local_freq, _num_antennas, elem_to_ant, &klt_dropped,
+        charts_mvdr::GainWeightMode::inverse, _min_gain_amp);
+    _h_klt_correctors.resize(klt_corr.size());
+    for (std::size_t i = 0; i < klt_corr.size(); ++i)
+        _h_klt_correctors[i] = make_float2(klt_corr[i].real(), klt_corr[i].imag());
     _loaded_gains_first_channel = _gains_first_channel;
+    _gains_reloaded = true;
 
     // Lock out any element that has zero calibration gain across all channels so a flickering
     // floating port can never dilute recompute_normalized_taper() (e.g. dividing by sqrt(5)
@@ -1697,6 +1743,10 @@ void cudaDirectBeamTrackerCommand::free_device_buffers() {
         cudaFree(_d_calibration_gains);
         _d_calibration_gains = nullptr;
     }
+    if (_d_klt_correctors) {
+        cudaFree(_d_klt_correctors);
+        _d_klt_correctors = nullptr;
+    }
     if (_d_grid_weights) {
         cudaFree(_d_grid_weights);
         _d_grid_weights = nullptr;
@@ -1743,6 +1793,36 @@ bool cudaDirectBeamTrackerCommand::poll_and_upload_spatial_filter(cudaStream_t s
     if (snap->operators_re_im.size() != expected_elems * 2U
         || snap->channel_active.size() != n_freq) {
         return false;
+    }
+
+    // Gains mismatch guard: warn (throttled) if KLT gains config diverges from the
+    // tracker's active gains config. Mismatched gains destroy KLT nulls.
+    {
+        const bool tracker_gains_loaded = !_gains_file.empty();
+        // Treat live-reloaded tracker gains as a divergence from KLT's startup gains even
+        // if the file path string is unchanged: the gain values may have changed.
+        const bool tracker_gains_reloaded = _applied_gains_generation > 1;
+        const bool gains_mismatch =
+            (snap->gains_loaded != tracker_gains_loaded)
+            || (snap->gains_loaded
+                && (snap->gains_file != _gains_file
+                    || snap->conjugate_gains != _conjugate_gains
+                    || snap->gains_first_channel != _gains_first_channel
+                    || tracker_gains_reloaded));
+        if (gains_mismatch) {
+            const auto now = std::chrono::steady_clock::now();
+            if (_last_klt_gains_warn == std::chrono::steady_clock::time_point()
+                || now - _last_klt_gains_warn >= std::chrono::seconds(60)) {
+                WARN("chartsKltSpatialFilter gains diverge from tracker gains (rest_prefix={:s}): "
+                     "klt gains_file={:s}, conjugate_gains={:d}, gains_first_channel={:d}, "
+                     "gains_loaded={:d}; tracker gains_file={:s}, conjugate_gains={:d}, "
+                     "gains_first_channel={:d}, gains_loaded={:d}. KLT nulls may degrade.",
+                     _rest_prefix, snap->gains_file, (int)snap->conjugate_gains,
+                     snap->gains_first_channel, (int)snap->gains_loaded, _gains_file,
+                     (int)_conjugate_gains, _gains_first_channel, (int)tracker_gains_loaded);
+                _last_klt_gains_warn = now;
+            }
+        }
     }
 
     if (_d_spatial_operators == nullptr || _spatial_alloc_elems != expected_elems) {
@@ -1973,8 +2053,10 @@ void cudaDirectBeamTrackerCommand::update_weights_if_needed(const DirectBeamTrac
     if (!needs_update)
         return;
 
-    if (!_h_base_correctors.empty() && cfg.mask_generation != _applied_gains_taper_mask_gen) {
+    if (!_h_base_correctors.empty() &&
+        (cfg.mask_generation != _applied_gains_taper_mask_gen || _gains_reloaded)) {
         apply_per_channel_weight_normalization(cfg, stream);
+        _gains_reloaded = false;
     }
 
     publish_tracked_beams_if_needed(cfg);
@@ -2059,12 +2141,18 @@ void cudaDirectBeamTrackerCommand::update_weights_if_needed(const DirectBeamTrac
 
         if (_enable_klt_spatial_filter && _spatial_has_active_channels
             && _d_spatial_operators != nullptr && _d_spatial_active != nullptr) {
+            // KLT uses plain 1/g correctors (no phase_only/matched amplitude modification,
+            // no inverse-SEFD weighting) so KLT nulls are not destroyed. Apply to all beams.
+            const std::uint64_t klt_beam_cal_mask =
+                (_d_klt_correctors != nullptr && cfg.apply_calibration_gains)
+                    ? cfg.effective_beam_calibration_mask()
+                    : 0ULL;
             launch_apply_klt_spatial_filter_weights(
                 _d_weights, _d_directions, _d_wavenumbers, _d_antenna_positions, _d_norm_taper,
-                _d_calibration_gains, _d_spatial_operators, _d_spatial_active, active_beams,
+                _d_klt_correctors, _d_spatial_operators, _d_spatial_active, active_beams,
                 static_cast<std::size_t>(_num_local_freq),
                 static_cast<std::size_t>(_num_elements), _spatial_max_wng_linear, stream,
-                beam_cal_mask);
+                klt_beam_cal_mask);
         }
     }
 }

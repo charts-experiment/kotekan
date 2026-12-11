@@ -12,6 +12,7 @@
 #include "driver_types.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -199,6 +200,7 @@ private:
     float3* _d_antenna_positions = nullptr;
     float* _d_norm_taper = nullptr;
     float2* _d_calibration_gains = nullptr;
+    float2* _d_klt_correctors = nullptr; // plain 1/g correctors used by the KLT beamformer path
 
     // Complex antenna gains (charts-utils format-2 voltage-domain v_obs = g v by default;
     // set conjugate_gains = true for legacy format-1 conj(g_v) files); empty: none
@@ -209,10 +211,12 @@ private:
     std::vector<int> _gains_antennas;
     std::vector<float2> _h_base_correctors;
     std::vector<float2> _h_calibration_gains;
+    std::vector<float2> _h_klt_correctors; // plain 1/g correctors for the KLT beamformer path
     bool _conjugate_gains = false;
     charts_mvdr::GainWeightMode _gain_weight_mode = charts_mvdr::GainWeightMode::inverse;
     float _min_gain_amp = 0.0f;
     std::uint64_t _applied_gains_taper_mask_gen = 0;
+    bool _gains_reloaded = false; // set when upload_calibration_gains ran; forces re-upload
     bool _int4x2_real_high_nibble = false;
 
     // Power reduction buffers
@@ -238,6 +242,7 @@ private:
     std::uint64_t _published_beams_generation = 0;
     std::vector<charts_fast_slow::TrackedBeamDirection> _published_beam_dirs;
     std::shared_ptr<const charts_fast_slow::SpatialFilterSnapshot> _spatial_snap;
+    std::chrono::steady_clock::time_point _last_klt_gains_warn; // throttled KLT gains-mismatch WARN
 
     // Sky grid support
     bool _grid_mode_enabled = false;

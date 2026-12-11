@@ -149,6 +149,7 @@ if(CUDAToolkit_FOUND)
         ${CMAKE_CURRENT_SOURCE_DIR}/../lib/cuda/cudaRfiMitigation.cu
         ${CMAKE_CURRENT_SOURCE_DIR}/../lib/utils/chartsKltSpatialFilter.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../lib/utils/chartsFastSlowBridge.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/utils/chartsMvdr.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../lib/core/kotekanLogging.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../lib/core/errors.c)
     target_link_libraries(test_fast_slow_klt_suite PRIVATE CUDA::cudart Threads::Threads)
