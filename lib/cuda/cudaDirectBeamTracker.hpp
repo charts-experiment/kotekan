@@ -160,7 +160,7 @@ struct DirectBeamTrackerConfig {
     std::size_t fft_2d_size = 16;
 
     // Fused 2D Spatial Tapering & Optional Weight-Space BiSLC
-    DirectTaperType taper_type = DirectTaperType::COSINE_PEDESTAL;
+    DirectTaperType taper_type = DirectTaperType::NONE;
     float taper_pedestal = 0.25f;
     bool enable_weight_bislc = false;
     float bislc_diagonal_loading = 1.0e-4f;

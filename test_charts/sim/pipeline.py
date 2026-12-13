@@ -203,6 +203,7 @@ def create_beam_tracker_yaml(
     cuda_device: int = 0,
     freq_start_hz: float = 300.0e6,
     freq_step_hz: float = 300.0e3,
+    output_fp16: bool = False,
 ) -> Path:
     """Generates Kotekan YAML for rawFileRead -> cudaProcess (beam tracker) -> rawFileWrite."""
     yaml_path.parent.mkdir(parents=True, exist_ok=True)
@@ -269,6 +270,10 @@ def create_beam_tracker_yaml(
       time_chunk_size: 256
       time_unroll: 4
       beam_tile_size: 4
+      taper_type: "none"
+      int4x2_real_high_nibble: false
+      gain_weight_mode: "phase_only"
+      output_fp16: {"true" if output_fp16 else "false"}
       site_lat_deg: {CHARTS_LATITUDE_DEG}
       site_lon_deg: {CHARTS_LONGITUDE_DEG}
       freq_start_hz: {freq_start_hz:.1f}
@@ -345,6 +350,7 @@ max_beams: {max_beams}
 initial_active_beams: {initial_active_beams}
 buffer_depth: {buffer_depth}
 sizeof_complex_float: 8
+sizeof_complex_half: 4
 
 main_pool:
   kotekan_metadata_pool: chartsMetadata
@@ -362,7 +368,7 @@ network_capture_buf:
 host_formed_beams_buffer:
   kotekan_buffer: standard
   num_frames: buffer_depth
-  frame_size: samples_per_data_set * num_local_freq * max_beams * sizeof_complex_float
+  frame_size: samples_per_data_set * num_local_freq * max_beams * {"sizeof_complex_half" if output_fp16 else "sizeof_complex_float"}
   numa_node: 0
   metadata_pool: main_pool
   zero_new_frames: true
