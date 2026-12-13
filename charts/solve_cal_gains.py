@@ -2,7 +2,8 @@
 """Offline complex gain calibration solver for CHARTS (R(f) -> .npy + REST reload).
 
 Unpacks Astron Tensor-Core correlation visibilities R_ij = sum_t v_i(t) conj(v_j(t))
-(+Im convention matching TCCorrelator.cu and chartsKltSpatialFilter.cpp), derotates
+(-Im conjugation matching charts_utils corr_from_astron_storage and chartsMvdr / KLT
+for live RFSoC INT4X2 swapped by cudaShuffleAstron), derotates
 single- or multi-epoch calibrator visibilities using the beamformer's exact sky steering
 convention, runs off-diagonal WALS rank-1 factorization across active antennas, and writes
 format-2 voltage-domain gains v_obs = g * v as (672, 64) complex64 .npy for
@@ -94,8 +95,8 @@ def unpack_astron_corr(
     """Unpack one Astron correlation frame into full Hermitian matrices (F, N, N) complex128.
 
     Expects shape (N_freq, num_blocks, block_size*block_size, 2) or flattened equivalent.
-    Uses +Im matching TCCorrelator.cu (R_ij = sum_t v_i(t) conj(v_j(t))) and
-    chartsKltSpatialFilter.cpp::unpack_astron_scaled.
+    Uses -Im (conjugating stored TCCorrelator output S_ij = conj(R_ij) after cudaShuffleAstron
+    swaps INT4X2 bytes), matching charts_utils::corr_from_astron_storage and chartsMvdr / KLT.
     """
     if block_size != 2:
         raise ValueError(f"Only block_size=2 is supported, got {block_size}")
@@ -111,7 +112,7 @@ def unpack_astron_corr(
 
     ry, rx = np.tril_indices(n_rec)
     R = np.zeros((n_freq, num_elements, num_elements), dtype=np.complex128)
-    vis = arr[..., 0].astype(np.float64) + 1j * arr[..., 1].astype(np.float64)  # (F, n_blocks, 4)
+    vis = arr[..., 0].astype(np.float64) - 1j * arr[..., 1].astype(np.float64)  # (F, n_blocks, 4)
 
     pairs = ((0, 0, 0), (0, 1, 1), (1, 0, 2), (1, 1, 3))
     for py, px, k in pairs:

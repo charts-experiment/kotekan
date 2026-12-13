@@ -1,6 +1,7 @@
 #include "chartsConstants.hpp"
 #include "chartsFastSlowBridge.hpp"
 #include "chartsKltSpatialFilter.hpp"
+#include "chartsMvdr.hpp"
 #include "cudaDirectBeamTracker.hpp"
 #include "cudaRfiMitigation.hpp"
 #include "cudaUtils.hpp"
@@ -25,11 +26,11 @@ using cplx = std::complex<double>;
 constexpr double kTwoPi = kotekan::charts::constants::two_pi;
 constexpr double kC = kotekan::charts::constants::speed_of_light_m_per_s;
 
-inline kotekan::int4x2_t pack_int4x2_swapped(int re, int im) {
+inline kotekan::int4x2_t pack_int4x2(int re, int im) {
     re = std::max(-7, std::min(7, re));
     im = std::max(-7, std::min(7, im));
     kotekan::int4x2_t p;
-    p.val = static_cast<std::uint8_t>(((re & 0x0F) << 4) | (im & 0x0F));
+    p.val = static_cast<std::uint8_t>(((im & 0x0F) << 4) | (re & 0x0F));
     return p;
 }
 
@@ -55,8 +56,8 @@ void pack_hermitian_to_astron_int64(const std::vector<cplx>& R, int N, int bs, d
                 for (int px = 0; px < bs; ++px) {
                     const int ey = ry * bs + py;
                     const int ex = rx * bs + px;
-                    // TCCorrelator stores S_ij = conj(R_ij)
-                    const cplx r_val = R[static_cast<std::size_t>(ey) * N + ex] * scale;
+                    // cudaShuffleAstron + TCCorrelator stores S_ij = conj(R_ij) on INT4X2 inputs.
+                    const cplx r_val = std::conj(R[static_cast<std::size_t>(ey) * N + ex]) * scale;
                     const std::size_t idx = ((blk * bs + py) * bs + px) * 2;
                     out_base[idx] = static_cast<std::int64_t>(std::llround(r_val.real()));
                     out_base[idx + 1] = static_cast<std::int64_t>(std::llround(r_val.imag()));
@@ -389,7 +390,7 @@ bool test_gpu_klt_beamformer_fp16_and_wmma() {
                 const cplx v = s_t * std::polar(1.0, -k * dt) + s_i * std::polar(1.0, -k * di) + n_e;
                 const int qr = std::max(-7, std::min(7, static_cast<int>(std::llround(v.real()))));
                 const int qi = std::max(-7, std::min(7, static_cast<int>(std::llround(v.imag()))));
-                h_packed[(t * n_freq + f) * n_elem + e] = pack_int4x2_swapped(qr, qi);
+                h_packed[(t * n_freq + f) * n_elem + e] = pack_int4x2(qr, qi);
                 v_row[e] = cplx(static_cast<double>(qr), static_cast<double>(qi));
             }
             for (std::size_t i = 0; i < n_elem; ++i) {
@@ -433,8 +434,8 @@ bool test_gpu_klt_beamformer_fp16_and_wmma() {
                 const cplx dither(nd(rng) * 0.5, nd(rng) * 0.5);
                 const cplx v = s_i * std::polar(1.0, -k * di) + dither;
                 h_packed_intf[(t * n_freq + f) * n_elem + e] =
-                    pack_int4x2_swapped(static_cast<int>(std::llround(v.real())),
-                                        static_cast<int>(std::llround(v.imag())));
+                    pack_int4x2(static_cast<int>(std::llround(v.real())),
+                                static_cast<int>(std::llround(v.imag())));
             }
         }
     }
@@ -495,11 +496,11 @@ bool test_gpu_klt_beamformer_fp16_and_wmma() {
         kotekan::launch_direct_beamformer(
             d_in, d_weights, nullptr, d_out_fp32, n_time, n_freq, n_elem, active_b, max_beams,
             256, 4, 4, nullptr, 1, kotekan::DirectPolLayout::INTERLEAVED,
-            kotekan::DirectInputFormat::INT4X2_SWAPPED, true);
+            kotekan::DirectInputFormat::INT4X2, true);
         kotekan::launch_direct_beamformer_fp16(
             d_in, d_weights, nullptr, d_out_fp16, n_time, n_freq, n_elem, active_b, max_beams,
             256, 4, 4, nullptr, 1, kotekan::DirectPolLayout::INTERLEAVED,
-            kotekan::DirectInputFormat::INT4X2_SWAPPED, true);
+            kotekan::DirectInputFormat::INT4X2, true);
         kotekan::launch_reduce_beam_power(d_out_fp32, d_pwr_fp32, n_time, n_freq, active_b, max_beams);
         kotekan::launch_reduce_beam_power_fp16(d_out_fp16, d_pwr_fp16, n_time, n_freq, active_b, max_beams);
         CHECK_CUDA_ERROR_NON_OO(cudaDeviceSynchronize());
@@ -575,8 +576,8 @@ bool test_gpu_klt_beamformer_fp16_and_wmma() {
                 cplx yk0(0,0), yd0(0,0), yk1(0,0);
                 for (std::size_t e = 0; e < n_elem; ++e) {
                     const std::uint8_t bv = h_packed_intf[(t * n_freq + 0) * n_elem + e].val;
-                    const int vr = (static_cast<int>(bv) << 24) >> 28;
-                    const int vi = (static_cast<int>(bv) << 28) >> 28;
+                    const int vr = (static_cast<int>(bv) << 28) >> 28;
+                    const int vi = (static_cast<int>(bv) << 24) >> 28;
                     const cplx v(vr, vi);
                     yk0 += cplx(h_w_klt[e].x, h_w_klt[e].y) * v;
                     yd0 += cplx(h_w_das[e].x, h_w_das[e].y) * v;
@@ -699,8 +700,8 @@ bool test_stage2_new_rfi_paths() {
             for (std::size_t f = 0; f < n_freq; ++f) {
                 for (int raw : active_raw) {
                     h_volt[(t * n_freq + f) * n_elem + raw] =
-                        pack_int4x2_swapped(static_cast<int>(std::llround(nd(rng))),
-                                            static_cast<int>(std::llround(nd(rng))));
+                        pack_int4x2(static_cast<int>(std::llround(nd(rng))),
+                                    static_cast<int>(std::llround(nd(rng))));
                 }
             }
         }
@@ -733,34 +734,34 @@ bool test_stage2_new_rfi_paths() {
     fill_gaussian();
     for (std::size_t t = 10 * chunk_size; t < 13 * chunk_size; ++t) {
         for (int raw : active_raw) {
-            h_volt[(t * n_freq + 20) * n_elem + raw] = pack_int4x2_swapped(6, -6);
+            h_volt[(t * n_freq + 20) * n_elem + raw] = pack_int4x2(6, -6);
         }
     }
     for (std::size_t t = 30 * chunk_size; t < 31 * chunk_size; ++t) {
         for (std::size_t f = 0; f < n_freq; ++f) {
             for (int raw : active_raw) {
-                h_volt[(t * n_freq + f) * n_elem + raw] = pack_int4x2_swapped(5, 5);
+                h_volt[(t * n_freq + f) * n_elem + raw] = pack_int4x2(5, 5);
             }
         }
     }
     for (std::size_t t = 0; t < n_time; ++t) {
         for (int raw : active_raw) {
-            h_volt[(t * n_freq + 12) * n_elem + raw] = pack_int4x2_swapped(5, 0);
-            h_volt[(t * n_freq + 40) * n_elem + raw] = pack_int4x2_swapped(5, 0);
+            h_volt[(t * n_freq + 12) * n_elem + raw] = pack_int4x2(5, 0);
+            h_volt[(t * n_freq + 40) * n_elem + raw] = pack_int4x2(5, 0);
         }
     }
     CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_volt, h_volt.data(), h_volt.size(), cudaMemcpyHostToDevice));
 
     kotekan::launch_inspect_rfi_chunks_v2(
         d_volt, d_active, static_cast<int>(active_raw.size()), d_p, d_sk, d_sat, d_s1, d_s2, d_neff,
-        n_time, n_freq, n_elem, chunk_size, 1, nullptr, kotekan::DirectInputFormat::INT4X2_SWAPPED);
+        n_time, n_freq, n_elem, chunk_size, 1, nullptr, kotekan::DirectInputFormat::INT4X2);
     kotekan::launch_evaluate_rfi_flags_v2(
         d_p, d_sk, d_sat, d_s1, d_s2, d_neff, d_notch, d_spatial, nullptr, d_mask, d_stats, d_vc,
         n_time, chunk_size, n_chunks, n_freq, static_cast<int>(active_raw.size()), eff_samples,
         cfg, nullptr, nullptr, st);
     kotekan::launch_excise_rfi_chunks(
         d_volt, d_mask, nullptr, d_p, n_time, n_freq, n_elem, chunk_size,
-        kotekan::RfiExcisionMode::NOISE_REPLACE, kotekan::DirectInputFormat::INT4X2_SWAPPED,
+        kotekan::RfiExcisionMode::NOISE_REPLACE, kotekan::DirectInputFormat::INT4X2,
         0x123456ULL, nullptr);
     CHECK_CUDA_ERROR_NON_OO(cudaDeviceSynchronize());
 
@@ -810,19 +811,19 @@ bool test_stage2_new_rfi_paths() {
     fill_gaussian();
     for (std::size_t t = 0; t < n_time; ++t) {
         for (int raw : active_raw) {
-            h_volt[(t * n_freq + 40) * n_elem + raw] = pack_int4x2_swapped(5, 0);
+            h_volt[(t * n_freq + 40) * n_elem + raw] = pack_int4x2(5, 0);
         }
     }
     // Also inject a single-channel bright pulse on ch=25 chunk=15 to verify array-burst FRB guard does NOT trigger
     for (std::size_t t = 15 * chunk_size; t < 16 * chunk_size; ++t) {
         for (int raw : active_raw) {
-            h_volt[(t * n_freq + 25) * n_elem + raw] = pack_int4x2_swapped(7, 7);
+            h_volt[(t * n_freq + 25) * n_elem + raw] = pack_int4x2(7, 7);
         }
     }
     CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_volt, h_volt.data(), h_volt.size(), cudaMemcpyHostToDevice));
     kotekan::launch_inspect_rfi_chunks_v2(
         d_volt, d_active, static_cast<int>(active_raw.size()), d_p, d_sk, d_sat, d_s1, d_s2, d_neff,
-        n_time, n_freq, n_elem, chunk_size, 1, nullptr, kotekan::DirectInputFormat::INT4X2_SWAPPED);
+        n_time, n_freq, n_elem, chunk_size, 1, nullptr, kotekan::DirectInputFormat::INT4X2);
     kotekan::launch_evaluate_rfi_flags_v2(
         d_p, d_sk, d_sat, d_s1, d_s2, d_neff, d_notch, d_spatial, nullptr, d_mask, d_stats, d_vc,
         n_time, chunk_size, n_chunks, n_freq, static_cast<int>(active_raw.size()), eff_samples,
@@ -839,7 +840,7 @@ bool test_stage2_new_rfi_paths() {
     CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_volt, h_volt.data(), h_volt.size(), cudaMemcpyHostToDevice));
     kotekan::launch_inspect_rfi_chunks_v2(
         d_volt, d_active, static_cast<int>(active_raw.size()), d_p, d_sk, d_sat, d_s1, d_s2, d_neff,
-        n_time, n_freq, n_elem, chunk_size, 1, nullptr, kotekan::DirectInputFormat::INT4X2_SWAPPED);
+        n_time, n_freq, n_elem, chunk_size, 1, nullptr, kotekan::DirectInputFormat::INT4X2);
     kotekan::launch_evaluate_rfi_flags_v2(
         d_p, d_sk, d_sat, d_s1, d_s2, d_neff, d_notch, d_spatial, nullptr, d_mask, d_stats, d_vc,
         n_time, chunk_size, n_chunks, n_freq, static_cast<int>(active_raw.size()), eff_samples,
@@ -869,7 +870,7 @@ bool test_stage2_new_rfi_paths() {
             for (std::size_t e = 0; e < n_elem; ++e) {
                 const int re = static_cast<int>(std::llround(sr + nd(rng)));
                 const int im = static_cast<int>(std::llround(si + nd(rng)));
-                h_volt[(t * n_freq + f) * n_elem + e] = pack_int4x2_swapped(re, im);
+                h_volt[(t * n_freq + f) * n_elem + e] = pack_int4x2(re, im);
             }
         }
     }
@@ -879,7 +880,7 @@ bool test_stage2_new_rfi_paths() {
     cfg_sky.enable_persistence_lock = false;
     kotekan::launch_inspect_rfi_chunks_v2(
         d_volt, d_all64, static_cast<int>(n_elem), d_p, d_sk, d_sat, d_s1, d_s2, d_neff,
-        n_time, n_freq, n_elem, chunk_size, 1, nullptr, kotekan::DirectInputFormat::INT4X2_SWAPPED);
+        n_time, n_freq, n_elem, chunk_size, 1, nullptr, kotekan::DirectInputFormat::INT4X2);
     kotekan::launch_evaluate_rfi_flags_v2(
         d_p, d_sk, d_sat, d_s1, d_s2, d_neff, d_notch, nullptr, nullptr, d_mask, d_stats, d_vc,
         n_time, chunk_size, n_chunks, n_freq, static_cast<int>(n_elem), eff_samples,
@@ -950,6 +951,376 @@ bool test_fast_slow_bridge() {
     return true;
 }
 
+bool test_klt_engine_off_zenith_protection() {
+    std::printf("[Test 2b] KLT engine: beam on a bright off-zenith protected source...\n");
+    const int N = 64, F = 1, bs = 2;
+    const double n_samp = 614400.0;
+    const auto pos = build_charts_positions_desc(N, 0.6f);
+    charts_klt::KltSpatialFilterParams params;
+    params.num_elements = N;
+    params.num_freq = F;
+    params.block_size = bs;
+    params.samples_per_frame = n_samp;
+    params.freqs_hz = {350.0e6};
+    params.pos_x_m.resize(N);
+    params.pos_y_m.resize(N);
+    params.pos_z_m.resize(N);
+    for (int e = 0; e < N; ++e) {
+        params.pos_x_m[e] = pos[e].x;
+        params.pos_y_m[e] = pos[e].y;
+        params.pos_z_m[e] = pos[e].z;
+    }
+    params.protect_sun = false;
+    params.protect_tracked_beams = true;
+
+    charts_klt::KltSpatialFilterEngine engine(params);
+    const double k = kTwoPi * params.freqs_hz[0] / kC;
+    const double ls = -0.25, ms = 0.30, ns = std::sqrt(1.0 - ls * ls - ms * ms);
+    const double li = 0.35, mi = -0.20;
+    std::vector<cplx> a_s(N), a_i(N);
+    for (int e = 0; e < N; ++e) {
+        a_s[e] = std::polar(1.0, -k * (pos[e].x * ls + pos[e].y * ms));
+        a_i[e] = std::polar(1.0, -k * (pos[e].x * li + pos[e].y * mi));
+    }
+    std::vector<cplx> R(static_cast<std::size_t>(N) * N);
+    for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < N; ++j) {
+            R[static_cast<std::size_t>(i) * N + j] = 1000.0 * a_s[i] * std::conj(a_s[j])
+                + 300.0 * a_i[i] * std::conj(a_i[j])
+                + ((i == j) ? cplx(2.88, 0.0) : cplx(0.0, 0.0));
+        }
+    }
+    std::vector<std::int64_t> vis_sum(engine.vis_elements_per_frame(), 0);
+    pack_hermitian_to_astron_int64(R, N, bs, n_samp, vis_sum.data());
+    std::vector<std::uint64_t> valid_counts(F, static_cast<std::uint64_t>(n_samp));
+    std::vector<std::uint8_t> mask_all(N, 1);
+    std::vector<std::array<double, 3>> prot_dirs = {{ls, ms, ns}};
+    kotekan::charts_fast_slow::SpatialFilterSnapshot snap;
+    charts_klt::KltDiagnostics diag;
+    if (!engine.solve_from_accumulated(vis_sum, valid_counts, 1, mask_all, prot_dirs,
+                                       1796443200.0, snap, diag)
+        || snap.channel_active[0] != 1) {
+        std::printf("  FAIL: no active channel\n");
+        return false;
+    }
+    std::vector<cplx> u(N, cplx(0.0, 0.0));
+    for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < N; ++j) {
+            const std::size_t off = (static_cast<std::size_t>(i) * N + j) * 2;
+            u[i] += cplx(snap.operators_re_im[off], snap.operators_re_im[off + 1]) * a_s[j];
+        }
+    }
+    cplx s_u(0.0, 0.0);
+    for (int i = 0; i < N; ++i) {
+        s_u += std::conj(a_s[i]) * u[i];
+    }
+    cplx y_s(0.0, 0.0), y_i(0.0, 0.0), das_i(0.0, 0.0);
+    for (int e = 0; e < N; ++e) {
+        const cplx w = std::conj(static_cast<double>(N) * u[e] / s_u); // conj(b), |s|^2 = N
+        y_s += w * a_s[e];
+        y_i += w * a_i[e];
+        das_i += std::conj(a_s[e]) * a_i[e];
+    }
+    const double tracked_db = 20.0 * std::log10(std::abs(y_s) / N);
+    const double supp_db =
+        20.0 * std::log10(std::abs(das_i) / std::max(1.0e-12, std::abs(y_i)));
+    if (std::abs(tracked_db) > 0.1 || supp_db < 25.0) {
+        std::printf("  FAIL: tracked source %.2f dB (|.| <= 0.1 expected), interferer suppression "
+                    "%.2f dB\n",
+                    tracked_db, supp_db);
+        return false;
+    }
+    std::printf("  PASS: tracked protected source %.3f dB, interferer suppression %.1f dB\n",
+                tracked_db, supp_db);
+    return true;
+}
+
+bool test_klt_gain_weighting_modes() {
+    std::printf("[Test 2c] GPU KLT gain-weighting modes: plain 1/g for KLT, weighted for DAS...\n");
+    // Deterministic GPU weight-kernel regression test. Non-unit element gains |g| = 1 +/- 30%
+    // corrupt the raw element voltages (x_e = g_e * v_e). KLT is solved with params.gains = g
+    // (plain 1/g correctors inside KLT). DAS correctors are computed for inverse / phase_only /
+    // matched / inverse + SEFD. The GPU KLT kernel must use plain 1/g correctors so KLT nulls
+    // survive; feeding phase_only/matched/SEFD correctors into the kernel degrades nulls.
+    const int N = 64, F = 1, bs = 2;
+    const double n_samp = 614400.0;
+    const std::vector<double> freqs_hz = {350.0e6};
+    const auto pos = build_charts_positions_desc(N, 0.6f);
+
+    // Non-unit complex gains: |g| in [0.7, 1.3], phase in [0, 2pi), fixed seed.
+    std::mt19937 rng(20241210);
+    std::uniform_real_distribution<double> ud_amp(0.7, 1.3);
+    std::uniform_real_distribution<double> ud_ph(0.0, kTwoPi);
+    std::vector<cplx> g(static_cast<std::size_t>(N));
+    for (int e = 0; e < N; ++e) {
+        const double amp = ud_amp(rng);
+        const double ph = ud_ph(rng);
+        g[static_cast<std::size_t>(e)] = cplx(amp * std::cos(ph), amp * std::sin(ph));
+    }
+
+    // Protected off-zenith source and interferer.
+    const double ls = -0.25, ms = 0.30, ns = std::sqrt(1.0 - ls * ls - ms * ms);
+    const double li = 0.35, mi = -0.20, ni = std::sqrt(1.0 - li * li - mi * mi);
+    const double k = kTwoPi * freqs_hz[0] / kC;
+
+    // Raw (gain-corrupted) steering vectors: a_raw[e] = g[e] * polar(1, -k * d).
+    std::vector<cplx> a_s_raw(static_cast<std::size_t>(N)), a_i_raw(static_cast<std::size_t>(N));
+    for (int e = 0; e < N; ++e) {
+        const double ds = pos[static_cast<std::size_t>(e)].x * ls +
+                          pos[static_cast<std::size_t>(e)].y * ms +
+                          pos[static_cast<std::size_t>(e)].z * ns;
+        const double di = pos[static_cast<std::size_t>(e)].x * li +
+                          pos[static_cast<std::size_t>(e)].y * mi +
+                          pos[static_cast<std::size_t>(e)].z * ni;
+        a_s_raw[static_cast<std::size_t>(e)] =
+            g[static_cast<std::size_t>(e)] * std::polar(1.0, -k * ds);
+        a_i_raw[static_cast<std::size_t>(e)] =
+            g[static_cast<std::size_t>(e)] * std::polar(1.0, -k * di);
+    }
+
+    // Analytic raw covariance corrupted by g (no Monte Carlo / no 4-bit clipping).
+    std::vector<cplx> R(static_cast<std::size_t>(N) * N);
+    for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < N; ++j) {
+            R[static_cast<std::size_t>(i) * N + j] =
+                1000.0 * a_s_raw[static_cast<std::size_t>(i)] *
+                    std::conj(a_s_raw[static_cast<std::size_t>(j)]) +
+                300.0 * a_i_raw[static_cast<std::size_t>(i)] *
+                    std::conj(a_i_raw[static_cast<std::size_t>(j)]) +
+                ((i == j) ? cplx(2.88, 0.0) : cplx(0.0, 0.0));
+        }
+    }
+
+    // Solve KLT with params.gains = g (plain 1/g correctors inside KLT).
+    charts_klt::KltSpatialFilterParams params;
+    params.num_elements = N;
+    params.num_freq = F;
+    params.block_size = bs;
+    params.samples_per_frame = n_samp;
+    params.freqs_hz = freqs_hz;
+    params.pos_x_m.resize(N);
+    params.pos_y_m.resize(N);
+    params.pos_z_m.resize(N);
+    for (int e = 0; e < N; ++e) {
+        params.pos_x_m[static_cast<std::size_t>(e)] = pos[static_cast<std::size_t>(e)].x;
+        params.pos_y_m[static_cast<std::size_t>(e)] = pos[static_cast<std::size_t>(e)].y;
+        params.pos_z_m[static_cast<std::size_t>(e)] = pos[static_cast<std::size_t>(e)].z;
+    }
+    params.gains.resize(static_cast<std::size_t>(F) * N, cplx(1.0, 0.0));
+    for (int e = 0; e < N; ++e) {
+        params.gains[static_cast<std::size_t>(e)] = g[static_cast<std::size_t>(e)];
+    }
+    params.protect_sun = false;
+    params.protect_tracked_beams = true;
+    params.rfi_eigenvalue_ratio_threshold = 8.0;
+    params.mode_eigenvalue_ratio_threshold = 5.0;
+    params.max_null_modes = 4;
+    params.diagonal_loading = 0.05;
+    params.max_wng_db = 6.0;
+
+    charts_klt::KltSpatialFilterEngine engine(params);
+    std::vector<std::int64_t> vis_sum(engine.vis_elements_per_frame(), 0);
+    std::vector<std::uint64_t> valid_counts(F, static_cast<std::uint64_t>(n_samp));
+    pack_hermitian_to_astron_int64(R, N, bs, n_samp, vis_sum.data());
+
+    std::vector<std::uint8_t> mask_all(N, 1);
+    std::vector<std::array<double, 3>> prot_dirs = {{ls, ms, ns}};
+    kotekan::charts_fast_slow::SpatialFilterSnapshot snap;
+    charts_klt::KltDiagnostics diag;
+    if (!engine.solve_from_accumulated(vis_sum, valid_counts, 1, mask_all, prot_dirs,
+                                       1796443200.0, snap, diag)) {
+        std::printf("  FAIL: KLT solve failed\n");
+        return false;
+    }
+    if (snap.channel_active[0] != 1) {
+        std::printf("  FAIL: expected channel 0 active in KLT snapshot\n");
+        return false;
+    }
+
+    // Host correctors via charts_mvdr::calibration_correctors.
+    std::vector<int> elem_to_ant(N);
+    for (int e = 0; e < N; ++e) {
+        elem_to_ant[static_cast<std::size_t>(e)] = e;
+    }
+    int dropped = 0;
+    auto corr_klt = charts_mvdr::calibration_correctors(
+        params.gains, F, N, elem_to_ant, &dropped,
+        charts_mvdr::GainWeightMode::inverse, 0.0f);
+    auto corr_ph = charts_mvdr::calibration_correctors(
+        params.gains, F, N, elem_to_ant, &dropped,
+        charts_mvdr::GainWeightMode::phase_only, 0.0f);
+    auto corr_mat = charts_mvdr::calibration_correctors(
+        params.gains, F, N, elem_to_ant, &dropped,
+        charts_mvdr::GainWeightMode::matched, 0.0f);
+    auto corr_sefd = corr_klt;
+    {
+        // Non-uniform SEFD weights: sefd[e] = 1.0 + 2.0 * (e % 5) / 4.0 (1D, all channels).
+        std::vector<double> sefd(static_cast<std::size_t>(N));
+        for (int e = 0; e < N; ++e) {
+            sefd[static_cast<std::size_t>(e)] = 1.0 + 2.0 * (e % 5) / 4.0;
+        }
+        charts_mvdr::apply_inverse_sefd_weights(
+            corr_sefd, sefd, F, N, elem_to_ant, 1, false);
+    }
+    (void)dropped;
+
+    // GPU buffers.
+    const std::size_t max_beams = 1;
+    float2* d_weights = nullptr;
+    kotekan::DirectDirection3D* d_dirs = nullptr;
+    double* d_wavenum = nullptr;
+    float3* d_pos = nullptr;
+    float* d_taper = nullptr;
+    float2* d_spatial_ops = nullptr;
+    std::uint8_t* d_spatial_active = nullptr;
+    float2* d_corr = nullptr;
+
+    CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&d_weights, max_beams * F * N * sizeof(float2)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&d_corr, F * N * sizeof(float2)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&d_dirs, max_beams * sizeof(kotekan::DirectDirection3D)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&d_wavenum, F * sizeof(double)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&d_pos, N * sizeof(float3)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&d_taper, N * sizeof(float)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&d_spatial_ops, snap.operators_re_im.size() * sizeof(float)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&d_spatial_active, F));
+
+    std::vector<float> h_taper(N, 1.0f / std::sqrt(static_cast<float>(N)));
+    std::vector<kotekan::DirectDirection3D> h_dirs(max_beams);
+    h_dirs[0] = {static_cast<float>(ls), static_cast<float>(ms), static_cast<float>(ns)};
+
+    const double h_wavenum = kTwoPi * freqs_hz[0] / kC;
+    CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_dirs, h_dirs.data(),
+                                       max_beams * sizeof(kotekan::DirectDirection3D),
+                                       cudaMemcpyHostToDevice));
+    CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_wavenum, &h_wavenum, sizeof(double),
+                                       cudaMemcpyHostToDevice));
+    CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_pos, pos.data(), N * sizeof(float3),
+                                       cudaMemcpyHostToDevice));
+    CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_taper, h_taper.data(), N * sizeof(float),
+                                       cudaMemcpyHostToDevice));
+    CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_spatial_ops, snap.operators_re_im.data(),
+                                       snap.operators_re_im.size() * sizeof(float),
+                                       cudaMemcpyHostToDevice));
+    CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_spatial_active, snap.channel_active.data(), F,
+                                       cudaMemcpyHostToDevice));
+
+    const std::uint64_t all_beams = ~0ULL;
+
+    // Helper: upload correctors, generate DAS weights, optionally apply KLT, copy back,
+    // and compute y_s = sum w * a_s_raw, y_i = sum w * a_i_raw.
+    // The kernel forms w = conj(scale * u) * g and the beamformer sums w * x (no extra conj).
+    auto eval_gpu_weights = [&](const std::vector<std::complex<float>>& h_corr,
+                                bool apply_klt, double& out_ys, double& out_yi) -> bool {
+        std::vector<float2> h_corr_f2(h_corr.size());
+        for (std::size_t i = 0; i < h_corr.size(); ++i) {
+            h_corr_f2[static_cast<std::size_t>(i)] =
+                make_float2(static_cast<float>(h_corr[i].real()),
+                            static_cast<float>(h_corr[i].imag()));
+        }
+        CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(d_corr, h_corr_f2.data(),
+                                           h_corr_f2.size() * sizeof(float2),
+                                           cudaMemcpyHostToDevice));
+        // Overwrite d_weights with DAS steering weights for beam 0.
+        kotekan::launch_generate_steering_weights_tapered(
+            d_weights, nullptr, d_dirs, nullptr, d_wavenum, d_pos, d_taper,
+            d_corr, max_beams, F, N, static_cast<std::size_t>(0), false, 1.0e-4f, nullptr,
+            all_beams);
+        if (apply_klt) {
+            kotekan::launch_apply_klt_spatial_filter_weights(
+                d_weights, d_dirs, d_wavenum, d_pos, d_taper, d_corr, d_spatial_ops,
+                d_spatial_active, max_beams, F, N, snap.max_wng_linear, nullptr, all_beams);
+        }
+        CHECK_CUDA_ERROR_NON_OO(cudaDeviceSynchronize());
+        std::vector<float2> h_w(max_beams * F * N);
+        CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(h_w.data(), d_weights,
+                                           h_w.size() * sizeof(float2),
+                                           cudaMemcpyDeviceToHost));
+        cplx y_s(0.0, 0.0), y_i(0.0, 0.0);
+        for (int e = 0; e < N; ++e) {
+            const cplx w(h_w[static_cast<std::size_t>(e)].x,
+                         h_w[static_cast<std::size_t>(e)].y);
+            y_s += w * a_s_raw[static_cast<std::size_t>(e)];
+            y_i += w * a_i_raw[static_cast<std::size_t>(e)];
+        }
+        out_ys = std::abs(y_s);
+        out_yi = std::abs(y_i);
+        return true;
+    };
+
+    double ys_das = 0.0, yi_das = 0.0;
+    if (!eval_gpu_weights(corr_klt, false, ys_das, yi_das)) return false;
+
+    double ys_klt = 0.0, yi_klt = 0.0;
+    if (!eval_gpu_weights(corr_klt, true, ys_klt, yi_klt)) return false;
+
+    const double tracked_db =
+        20.0 * std::log10(ys_klt / std::max(1.0e-12, ys_das));
+    const double supp_klt_db =
+        20.0 * std::log10(yi_das / std::max(1.0e-12, yi_klt));
+
+    std::printf("  DAS: |ys|=%.6f |yi|=%.6f | KLT(1/g): |ys|=%.6f |yi|=%.6f | "
+                "tracked=%.2f dB supp=%.2f dB\n",
+                ys_das, yi_das, ys_klt, yi_klt, tracked_db, supp_klt_db);
+
+    if (std::abs(tracked_db) > 0.1) {
+        std::printf("  FAIL: tracked source off by %.2f dB (|.| <= 0.1 expected)\n", tracked_db);
+        return false;
+    }
+    if (supp_klt_db < 40.0) {
+        std::printf("  FAIL: KLT interferer suppression %.2f dB (< 40 dB expected)\n",
+                    supp_klt_db);
+        return false;
+    }
+
+    // Weighted modes fed into the KLT kernel must degrade nulls sharply.
+    const struct {
+        const char* name;
+        const std::vector<std::complex<float>>& corr;
+    } weighted_modes[3] = {
+        {"phase_only", corr_ph},
+        {"matched", corr_mat},
+        {"inverse+SEFD", corr_sefd},
+    };
+    for (const auto& m : weighted_modes) {
+        double ys_bad = 0.0, yi_bad = 0.0;
+        if (!eval_gpu_weights(m.corr, true, ys_bad, yi_bad)) return false;
+        const double supp_bad_db =
+            20.0 * std::log10(yi_das / std::max(1.0e-12, yi_bad));
+        std::printf("  KLT with %s: |ys|=%.6f |yi|=%.6f supp=%.2f dB (should be degraded)\n",
+                    m.name, ys_bad, yi_bad, supp_bad_db);
+        if (supp_bad_db >= supp_klt_db - 20.0) {
+            std::printf("  FAIL: %s correctors did not degrade KLT nulls "
+                        "(supp=%.2f vs %.2f dB)\n", m.name, supp_bad_db, supp_klt_db);
+            return false;
+        }
+    }
+
+    // DAS with weighted modes must produce distinct non-zero weights (weighting still applies
+    // on the DAS path).
+    for (const auto& m : weighted_modes) {
+        double ys_bad = 0.0, yi_bad = 0.0;
+        if (!eval_gpu_weights(m.corr, false, ys_bad, yi_bad)) return false;
+        if (ys_bad <= 1.0e-9) {
+            std::printf("  FAIL: DAS with %s produced zero protected response\n", m.name);
+            return false;
+        }
+    }
+
+    cudaFree(d_weights);
+    cudaFree(d_corr);
+    cudaFree(d_dirs);
+    cudaFree(d_wavenum);
+    cudaFree(d_pos);
+    cudaFree(d_taper);
+    cudaFree(d_spatial_ops);
+    cudaFree(d_spatial_active);
+
+    std::printf("  PASS: KLT plain 1/g protects source (%.2f dB) and suppresses interferer "
+                "(%.2f dB); weighted correctors degrade nulls\n",
+                tracked_db, supp_klt_db);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -959,12 +1330,14 @@ int main() {
 
     const bool ok = test_linalg_and_ephemeris()
                     && test_klt_engine_rfi_suppression_and_low_ant()
+                    && test_klt_engine_off_zenith_protection()
+                    && test_klt_gain_weighting_modes()
                     && test_gpu_klt_beamformer_fp16_and_wmma()
                     && test_stage2_new_rfi_paths()
                     && test_fast_slow_bridge();
 
     std::printf("================================================================================\n");
-    std::printf(" RESULT: %s\n", ok ? "ALL 5 FAST/SLOW KLT TESTS PASSED" : "FAILED");
+    std::printf(" RESULT: %s\n", ok ? "ALL 7 FAST/SLOW KLT TESTS PASSED" : "FAILED");
     std::printf("================================================================================\n");
     return ok ? 0 : 1;
 }

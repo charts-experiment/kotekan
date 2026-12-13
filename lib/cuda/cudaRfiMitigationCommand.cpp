@@ -54,7 +54,7 @@ cudaRfiMitigationCommand::cudaRfiMitigationCommand(Config& config, const std::st
         config.get_default<std::string>(unique_name, "gpu_mem_valid_counts", "");
     _antenna_order = config.get_default<std::string>(unique_name, "antenna_order", "descending");
     _int4x2_real_high_nibble =
-        config.get_default<bool>(unique_name, "int4x2_real_high_nibble", true);
+        config.get_default<bool>(unique_name, "int4x2_real_high_nibble", false);
 
     const bool is_subband_1 = (_gpu_mem_voltage.find("_1") != std::string::npos);
     const double default_f0 =

@@ -29,6 +29,12 @@ struct SpatialFilterSnapshot {
     std::vector<std::uint8_t> channel_active;
     std::vector<std::uint8_t> channel_nulled_modes;
     std::vector<float> channel_eig_ratio;
+    // Gains provenance loaded by chartsKltSpatialFilter at startup, published so the
+    // beam tracker can detect gains mismatches that would degrade KLT nulls.
+    std::string gains_file;
+    bool conjugate_gains = false;
+    int gains_first_channel = 0;
+    bool gains_loaded = false;
 };
 
 /**

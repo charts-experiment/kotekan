@@ -128,18 +128,21 @@ chartsKltSpatialFilter::chartsKltSpatialFilter(Config& config, const std::string
     }
 
     const std::string gains_file = config.get_default<std::string>(unique_name, "gains_file", "");
+    _klt_gains_file = gains_file;
+    _klt_gains_loaded = !gains_file.empty();
+    const int default_first = static_cast<int>(std::lround(
+        (_freq_start_hz - kotekan::charts::constants::subband0_freq_start_hz)
+        / _delta_freq_hz));
+    _klt_gains_first_channel =
+        config.get_default<int>(unique_name, "gains_first_channel", default_first);
+    _klt_conjugate_gains =
+        config.get_default<bool>(unique_name, "conjugate_gains", false);
     if (!gains_file.empty()) {
-        const int default_first = static_cast<int>(std::lround(
-            (_freq_start_hz - kotekan::charts::constants::subband0_freq_start_hz)
-            / _delta_freq_hz));
-        const int first_chan =
-            config.get_default<int>(unique_name, "gains_first_channel", default_first);
-        const bool conjugate_gains =
-            config.get_default<bool>(unique_name, "conjugate_gains", false);
         const auto gains_antennas =
             config.get_default<std::vector<int>>(unique_name, "gains_antennas", {});
         const auto raw_gains = charts_mvdr::load_gains_npy(
-            gains_file, first_chan, _num_local_freq, _num_elements, gains_antennas, conjugate_gains);
+            gains_file, _klt_gains_first_channel, _num_local_freq, _num_elements, gains_antennas,
+            _klt_conjugate_gains);
         params.gains = charts_mvdr::gains_to_elements(
             raw_gains, _num_local_freq,
             charts_mvdr::element_to_antenna(_num_elements, _antenna_order));
@@ -498,6 +501,10 @@ void chartsKltSpatialFilter::main_thread() {
                 auto empty_snap = std::make_shared<kotekan::charts_fast_slow::SpatialFilterSnapshot>();
                 empty_snap->num_freq = _num_local_freq;
                 empty_snap->num_elements = _num_elements;
+                empty_snap->gains_file = _klt_gains_file;
+                empty_snap->conjugate_gains = _klt_conjugate_gains;
+                empty_snap->gains_first_channel = _klt_gains_first_channel;
+                empty_snap->gains_loaded = _klt_gains_loaded;
                 empty_snap->channel_active.assign(static_cast<std::size_t>(_num_local_freq), 0);
                 empty_snap->channel_nulled_modes.assign(static_cast<std::size_t>(_num_local_freq), 0);
                 empty_snap->channel_eig_ratio.assign(static_cast<std::size_t>(_num_local_freq), 1.0f);
@@ -541,6 +548,10 @@ void chartsKltSpatialFilter::main_thread() {
         }
 
         auto snap = std::make_shared<kotekan::charts_fast_slow::SpatialFilterSnapshot>();
+        snap->gains_file = _klt_gains_file;
+        snap->conjugate_gains = _klt_conjugate_gains;
+        snap->gains_first_channel = _klt_gains_first_channel;
+        snap->gains_loaded = _klt_gains_loaded;
         charts_klt::KltDiagnostics diag;
 
         const auto t0 = std::chrono::steady_clock::now();

@@ -89,9 +89,10 @@ void unpack_astron_scaled(const int64_t* base, int N, int bs, double scale,
                     const std::size_t idx = ((blk * bs + py) * bs + px) * 2;
                     const int ey = ry * bs + py;
                     const int ex = rx * bs + px;
-                    // After cudaShuffleAstron converts INT4X2_SWAPPED (high=Re, low=Im) to INT4X2 (low=Re, high=Im), TCCorrelator stores R_ij = sum v_i conj(v_j).
+                    // cudaShuffleAstron swaps live INT4X2 (low=Re, high=Im) into (high=Re, low=Im) before
+                    // TCCorrelator, so TCCorrelator stores S_ij = conj(R_ij); negate imag to recover R_ij = sum v_i conj(v_j).
                     full[static_cast<std::size_t>(ey) * N + ex] =
-                        cplx(static_cast<double>(base[idx]), static_cast<double>(base[idx + 1]))
+                        cplx(static_cast<double>(base[idx]), -static_cast<double>(base[idx + 1]))
                         * scale;
                     stored[static_cast<std::size_t>(ey) * N + ex] = 1;
                 }

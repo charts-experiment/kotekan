@@ -67,6 +67,13 @@ private:
     std::vector<std::uint8_t> _base_active_mask;
     std::unique_ptr<charts_klt::KltSpatialFilterEngine> _engine;
 
+    // Gains provenance loaded at startup, published via SpatialFilterSnapshot so the
+    // beam tracker can detect gains mismatches that would degrade KLT nulls.
+    std::string _klt_gains_file;
+    bool _klt_conjugate_gains = false;
+    int _klt_gains_first_channel = 0;
+    bool _klt_gains_loaded = false;
+
     mutable std::mutex _status_mutex;
     StatusSnapshot _status;
 

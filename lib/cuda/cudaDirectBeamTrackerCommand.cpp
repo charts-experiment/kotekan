@@ -239,8 +239,16 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
             (_freq_start_hz - charts::constants::subband0_freq_start_hz) / _freq_step_hz)));
     _gains_antennas = config.get_default<std::vector<int>>(unique_name, "gains_antennas", {});
     _conjugate_gains = config.get_default<bool>(unique_name, "conjugate_gains", false);
+    const std::string gain_weight_mode_str =
+        config.get_default<std::string>(unique_name, "gain_weight_mode", "inverse");
+    _gain_weight_mode = charts_mvdr::parse_gain_weight_mode(gain_weight_mode_str);
+    _min_gain_amp = config.get_default<float>(unique_name, "min_gain_amp", 0.0f);
+    if (!std::isfinite(_min_gain_amp) || _min_gain_amp < 0.0f) {
+        throw std::invalid_argument(fmt::format(
+            "{:s}: min_gain_amp must be finite and >= 0 (got {:g})", unique_name, _min_gain_amp));
+    }
     _int4x2_real_high_nibble =
-        config.get_default<bool>(unique_name, "int4x2_real_high_nibble", true);
+        config.get_default<bool>(unique_name, "int4x2_real_high_nibble", false);
     const bool apply_calibration_gains =
         config.get_default<bool>(unique_name, "apply_calibration_gains", true);
     const auto uncalibrated_beams =
@@ -277,6 +285,13 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
         }
         if (group->sefd_weights_file.empty() && !_sefd_weights_file.empty()) {
             group->sefd_weights_file = _sefd_weights_file;
+        }
+        if (!group->gain_params_initialized
+            || _gain_weight_mode != charts_mvdr::GainWeightMode::inverse
+            || _min_gain_amp > 0.0f) {
+            group->gain_weight_mode = _gain_weight_mode;
+            group->min_gain_amp = _min_gain_amp;
+            group->gain_params_initialized = true;
         }
         group->config.ensure_beam_capacity(static_cast<std::size_t>(_max_beams));
         group->config.site = DirectSiteLocation{site_lat_deg, site_lon_deg, site_alt_m};
@@ -836,6 +851,9 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
                 reply["active_antennas"] = group->config.num_active_antennas;
                 reply["gains_file"] = group->gains_file;
                 reply["sefd_weights_file"] = group->sefd_weights_file;
+                reply["gain_weight_mode"] =
+                    charts_mvdr::gain_weight_mode_to_string(group->gain_weight_mode);
+                reply["min_gain_amp"] = group->min_gain_amp;
                 reply["gains_generation"] = group->gains_generation;
                 {
                     bool klt_enabled = false;
@@ -1127,6 +1145,8 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
                     };
                     std::string target_file;
                     std::string target_sefd;
+                    charts_mvdr::GainWeightMode target_mode = charts_mvdr::GainWeightMode::inverse;
+                    float target_min_amp = 0.0f;
                     std::vector<GainsCheckSpec> specs;
                     {
                         std::lock_guard<std::mutex> lk(group->group_mutex);
@@ -1137,6 +1157,20 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
                             (j.contains("sefd_weights_file") && j["sefd_weights_file"].is_string())
                                 ? j["sefd_weights_file"].get<std::string>()
                                 : group->sefd_weights_file;
+                        target_mode = (j.contains("gain_weight_mode")
+                                       && j["gain_weight_mode"].is_string())
+                                          ? charts_mvdr::parse_gain_weight_mode(
+                                                j["gain_weight_mode"].get<std::string>())
+                                          : group->gain_weight_mode;
+                        target_min_amp =
+                            (j.contains("min_gain_amp") && j["min_gain_amp"].is_number())
+                                ? j["min_gain_amp"].get<float>()
+                                : group->min_gain_amp;
+                        if (!std::isfinite(target_min_amp) || target_min_amp < 0.0f) {
+                            conn.send_error("min_gain_amp must be finite and >= 0\n",
+                                            HTTP_RESPONSE::BAD_REQUEST);
+                            return;
+                        }
                         for (auto* inst : group->instances) {
                             specs.push_back({inst->get_gains_first_channel(),
                                              inst->get_num_local_freq(), inst->get_num_antennas(),
@@ -1153,8 +1187,12 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
 
                     // Validate path, shape, and slice coverage off-lock before advancing generation
                     for (const auto& s : specs) {
-                        (void)charts_mvdr::load_gains_npy(target_file, s.first_chan, s.n_freq,
-                                                          s.n_ant, s.subset, s.conj);
+                        const auto chk_gains = charts_mvdr::load_gains_npy(
+                            target_file, s.first_chan, s.n_freq, s.n_ant, s.subset, s.conj);
+                        const auto elem_to_ant = charts_mvdr::element_to_antenna(s.n_ant, "descending");
+                        (void)charts_mvdr::calibration_correctors(
+                            chk_gains, s.n_freq, s.n_ant, elem_to_ant, nullptr, target_mode,
+                            target_min_amp);
                         if (!target_sefd.empty()) {
                             (void)charts_mvdr::load_sefd_weights_npy(
                                 target_sefd, s.first_chan, s.n_freq, s.n_ant, s.subset);
@@ -1163,19 +1201,42 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
 
                     std::uint64_t new_gen = 0;
                     std::size_t n_inst = 0;
+                    bool any_klt = false;
                     {
                         std::lock_guard<std::mutex> lk(group->group_mutex);
                         group->gains_file = target_file;
                         group->sefd_weights_file = target_sefd;
+                        group->gain_weight_mode = target_mode;
+                        group->min_gain_amp = target_min_amp;
+                        group->gain_params_initialized = true;
                         group->gains_generation++;
+                        group->gains_reloaded_via_rest = true;
                         new_gen = group->gains_generation;
                         n_inst = group->instances.size();
+                        for (auto* inst : group->instances) {
+                            if (inst->is_klt_spatial_filter_enabled()) {
+                                any_klt = true;
+                            }
+                        }
+                    }
+
+                    // reload_gains updates tracker gains only; it does not propagate to
+                    // chartsKltSpatialFilter. Warn if KLT is active so the operator knows
+                    // KLT nulls may degrade if the new gains differ from KLT's loaded gains.
+                    if (any_klt) {
+                        WARN_NON_OO("reload_gains updated tracker gains only (rest_prefix={:s}); "
+                                    "it does not propagate to chartsKltSpatialFilter. If the new "
+                                    "gains differ from KLT's loaded gains, KLT nulls may degrade.",
+                                    group->rest_prefix);
                     }
 
                     nlohmann::json reply;
                     reply["status"] = "ok";
                     reply["gains_file"] = target_file;
                     reply["sefd_weights_file"] = target_sefd;
+                    reply["gain_weight_mode"] =
+                        charts_mvdr::gain_weight_mode_to_string(target_mode);
+                    reply["min_gain_amp"] = target_min_amp;
                     reply["gains_generation"] = new_gen;
                     reply["instances"] = n_inst;
                     conn.send_json_reply(reply);
@@ -1266,36 +1327,92 @@ void cudaDirectBeamTrackerCommand::upload_wavenumbers(cudaStream_t stream) {
     _loaded_freq_start_hz = _freq_start_hz;
 }
 
-void cudaDirectBeamTrackerCommand::upload_calibration_gains(const DirectBeamTrackerConfig& cfg,
-                                                            cudaStream_t stream,
-                                                            std::uint64_t gains_gen) {
-    // The weight kernels multiply each weight by calibration_gains[freq][elem] and form
-    // y = sum_e w_e v_e, so they need the corrector 1 / g_v of each element (v_obs = g_v v).
-    // Default conjugate_gains = false expects format-2 voltage-domain gains; non-finite or
-    // zero gains drop the element (corrector 0).
-    const auto gains = charts_mvdr::load_gains_npy(_gains_file, _gains_first_channel,
-                                                   _num_local_freq, _num_antennas,
-                                                   _gains_antennas, _conjugate_gains);
-    std::vector<int> elem_to_ant(static_cast<std::size_t>(_num_elements));
-    for (int r = 0; r < _num_elements; ++r)
-        elem_to_ant[r] = static_cast<int>(cfg.raw_elem_to_physical_ant(r));
-    int dropped = 0;
-    auto corr = charts_mvdr::calibration_correctors(gains, _num_local_freq, _num_antennas,
-                                                    elem_to_ant, &dropped);
-    if (!_sefd_weights_file.empty()) {
-        const auto sefd = charts_mvdr::load_sefd_weights_npy(
-            _sefd_weights_file, _gains_first_channel, _num_local_freq, _num_antennas,
-            _gains_antennas);
-        charts_mvdr::apply_inverse_sefd_weights(
-            corr, sefd, _num_local_freq, _num_antennas, elem_to_ant, _num_pols,
-            _pol_layout == DirectPolLayout::PLANAR);
+void cudaDirectBeamTrackerCommand::apply_per_channel_weight_normalization(
+    const DirectBeamTrackerConfig& cfg, cudaStream_t stream) {
+    if (_h_base_correctors.empty()) {
+        return;
     }
-    _h_calibration_gains.resize(corr.size());
-    for (std::size_t i = 0; i < corr.size(); ++i)
-        _h_calibration_gains[i] = make_float2(corr[i].real(), corr[i].imag());
-    if (_d_calibration_gains == nullptr)
+    const std::size_t n_elem = static_cast<std::size_t>(_num_elements);
+    const std::size_t n_freq = static_cast<std::size_t>(_num_local_freq);
+    const std::size_t np = std::max<std::size_t>(1, static_cast<std::size_t>(_num_pols));
+    _h_calibration_gains = _h_base_correctors;
+
+    // Rescale per (channel, pol) when normalize_weights is active so per-channel gain drops
+    // (e.g. min_gain_amp masking) or matched weighting preserve the surviving-element norm.
+    if (cfg.normalize_weights) {
+        const std::size_t elem_limit = std::min(n_elem, MAX_DIRECT_ANTENNAS);
+        double sum_t_all[2] = {0.0, 0.0};
+        for (std::size_t r = 0; r < elem_limit; ++r) {
+            if (cfg.antenna_mask[r] == 0 || cfg.calibration_valid_mask[r] == 0) {
+                continue;
+            }
+            const float ta = cfg.normalized_taper_weights[r];
+            if (ta <= 0.0f) {
+                continue;
+            }
+            const std::size_t pol = cfg.raw_elem_to_pol(r) & 1U;
+            sum_t_all[pol] += cfg.coherent_gain_normalization
+                                  ? static_cast<double>(ta)
+                                  : static_cast<double>(ta) * static_cast<double>(ta);
+        }
+
+        const bool scale_by_weight_norm =
+            (_gain_weight_mode == charts_mvdr::GainWeightMode::matched);
+
+        for (std::size_t f = 0; f < n_freq; ++f) {
+            double sum_surv[2] = {0.0, 0.0};
+            for (std::size_t r = 0; r < elem_limit; ++r) {
+                if (cfg.antenna_mask[r] == 0 || cfg.calibration_valid_mask[r] == 0) {
+                    continue;
+                }
+                const float ta = cfg.normalized_taper_weights[r];
+                if (ta <= 0.0f) {
+                    continue;
+                }
+                const float2 c = _h_base_correctors[f * n_elem + r];
+                const double c_mag2 =
+                    static_cast<double>(c.x) * c.x + static_cast<double>(c.y) * c.y;
+                if (c_mag2 <= 0.0) {
+                    continue;
+                }
+                const std::size_t pol = cfg.raw_elem_to_pol(r) & 1U;
+                if (scale_by_weight_norm) {
+                    const double w = static_cast<double>(ta) * std::sqrt(c_mag2);
+                    sum_surv[pol] += cfg.coherent_gain_normalization ? w : (w * w);
+                } else {
+                    sum_surv[pol] += cfg.coherent_gain_normalization
+                                         ? static_cast<double>(ta)
+                                         : static_cast<double>(ta) * static_cast<double>(ta);
+                }
+            }
+
+            float ch_scale[2] = {1.0f, 1.0f};
+            for (std::size_t pol = 0; pol < np && pol < 2U; ++pol) {
+                if (sum_t_all[pol] <= 0.0 || sum_surv[pol] <= 0.0) {
+                    ch_scale[pol] = 0.0f;
+                } else if (cfg.coherent_gain_normalization) {
+                    ch_scale[pol] = static_cast<float>(sum_t_all[pol] / sum_surv[pol]);
+                } else {
+                    ch_scale[pol] = static_cast<float>(std::sqrt(sum_t_all[pol] / sum_surv[pol]));
+                }
+            }
+
+            for (std::size_t r = 0; r < elem_limit; ++r) {
+                const std::size_t pol = cfg.raw_elem_to_pol(r) & 1U;
+                const float sc = (pol < 2U) ? ch_scale[pol] : 1.0f;
+                if (sc != 1.0f) {
+                    float2& dst = _h_calibration_gains[f * n_elem + r];
+                    dst.x *= sc;
+                    dst.y *= sc;
+                }
+            }
+        }
+    }
+
+    if (_d_calibration_gains == nullptr) {
         CHECK_CUDA_ERROR_NON_OO(
             cudaMalloc(&_d_calibration_gains, _h_calibration_gains.size() * sizeof(float2)));
+    }
     if (stream != nullptr) {
         CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(_d_calibration_gains, _h_calibration_gains.data(),
                                                 _h_calibration_gains.size() * sizeof(float2),
@@ -1305,7 +1422,67 @@ void cudaDirectBeamTrackerCommand::upload_calibration_gains(const DirectBeamTrac
                                            _h_calibration_gains.size() * sizeof(float2),
                                            cudaMemcpyHostToDevice));
     }
+
+    // Upload plain 1/g correctors for the KLT beamformer path.
+    if (!_h_klt_correctors.empty()) {
+        if (_d_klt_correctors == nullptr) {
+            CHECK_CUDA_ERROR_NON_OO(
+                cudaMalloc(&_d_klt_correctors, _h_klt_correctors.size() * sizeof(float2)));
+        }
+        if (stream != nullptr) {
+            CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(_d_klt_correctors,
+                                                    _h_klt_correctors.data(),
+                                                    _h_klt_correctors.size() * sizeof(float2),
+                                                    cudaMemcpyHostToDevice, stream));
+        } else {
+            CHECK_CUDA_ERROR_NON_OO(cudaMemcpy(_d_klt_correctors, _h_klt_correctors.data(),
+                                               _h_klt_correctors.size() * sizeof(float2),
+                                               cudaMemcpyHostToDevice));
+        }
+    }
+    _applied_gains_taper_mask_gen = cfg.mask_generation;
+}
+
+void cudaDirectBeamTrackerCommand::upload_calibration_gains(const DirectBeamTrackerConfig& cfg,
+                                                            cudaStream_t stream,
+                                                            std::uint64_t gains_gen) {
+    // The weight kernels multiply each weight by calibration_gains[freq][elem] and form
+    // y = sum_e w_e v_e, so they need the corrector (1/g_v, conj(g_v)/|g_v|, or conj(g_v))
+    // of each element (v_obs = g_v v). Non-finite, <= 1e-12, or < min_gain_amp gains are dropped.
+    const auto gains = charts_mvdr::load_gains_npy(_gains_file, _gains_first_channel,
+                                                   _num_local_freq, _num_antennas,
+                                                   _gains_antennas, _conjugate_gains);
+    std::vector<int> elem_to_ant(static_cast<std::size_t>(_num_elements));
+    for (int r = 0; r < _num_elements; ++r)
+        elem_to_ant[r] = static_cast<int>(cfg.raw_elem_to_physical_ant(r));
+    int dropped = 0;
+    auto corr = charts_mvdr::calibration_correctors(
+        gains, _num_local_freq, _num_antennas, elem_to_ant, &dropped, _gain_weight_mode,
+        _min_gain_amp);
+    if (!_sefd_weights_file.empty()) {
+        const auto sefd = charts_mvdr::load_sefd_weights_npy(
+            _sefd_weights_file, _gains_first_channel, _num_local_freq, _num_antennas,
+            _gains_antennas);
+        charts_mvdr::apply_inverse_sefd_weights(
+            corr, sefd, _num_local_freq, _num_antennas, elem_to_ant, _num_pols,
+            _pol_layout == DirectPolLayout::PLANAR);
+    }
+    _h_base_correctors.resize(corr.size());
+    for (std::size_t i = 0; i < corr.size(); ++i)
+        _h_base_correctors[i] = make_float2(corr[i].real(), corr[i].imag());
+
+    // Plain 1/g correctors for the KLT beamformer path: no phase_only/matched amplitude
+    // modification and no inverse-SEFD weighting. KLT builds K in the 1/g-calibrated domain,
+    // so applying weighted correctors here would destroy KLT nulls.
+    int klt_dropped = 0;
+    auto klt_corr = charts_mvdr::calibration_correctors(
+        gains, _num_local_freq, _num_antennas, elem_to_ant, &klt_dropped,
+        charts_mvdr::GainWeightMode::inverse, _min_gain_amp);
+    _h_klt_correctors.resize(klt_corr.size());
+    for (std::size_t i = 0; i < klt_corr.size(); ++i)
+        _h_klt_correctors[i] = make_float2(klt_corr[i].real(), klt_corr[i].imag());
     _loaded_gains_first_channel = _gains_first_channel;
+    _gains_reloaded = true;
 
     // Lock out any element that has zero calibration gain across all channels so a flickering
     // floating port can never dilute recompute_normalized_taper() (e.g. dividing by sqrt(5)
@@ -1317,7 +1494,7 @@ void cudaDirectBeamTrackerCommand::upload_calibration_gains(const DirectBeamTrac
     for (int r = 0; r < _num_elements && r < static_cast<int>(MAX_DIRECT_ANTENNAS); ++r) {
         bool any_nonzero = false;
         for (int f = 0; f < _num_local_freq; ++f) {
-            const float2 c = _h_calibration_gains[static_cast<std::size_t>(f) * _num_elements + r];
+            const float2 c = _h_base_correctors[static_cast<std::size_t>(f) * _num_elements + r];
             if (c.x * c.x + c.y * c.y > 0.0f) {
                 any_nonzero = true;
                 break;
@@ -1329,6 +1506,7 @@ void cudaDirectBeamTrackerCommand::upload_calibration_gains(const DirectBeamTrac
         }
     }
 
+    DirectBeamTrackerConfig norm_cfg = cfg;
     {
         std::lock_guard<std::mutex> reg_lock(_registry_mutex);
         auto apply_cal_mask = [&](DirectBeamTrackerConfig& target_cfg) {
@@ -1352,6 +1530,7 @@ void cudaDirectBeamTrackerCommand::upload_calibration_gains(const DirectBeamTrac
         };
 
         apply_cal_mask(_default_shared_config);
+        norm_cfg = _default_shared_config;
 
         auto it = _tracker_groups.find(_rest_prefix);
         if (it != _tracker_groups.end()) {
@@ -1359,6 +1538,7 @@ void cudaDirectBeamTrackerCommand::upload_calibration_gains(const DirectBeamTrac
             apply_cal_mask(it->second->config);
             it->second->config.mask_generation++;
             it->second->config.config_generation++;
+            norm_cfg = it->second->config;
             if (stream != nullptr) {
                 CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(
                     _d_norm_taper, it->second->config.normalized_taper_weights.data(),
@@ -1370,10 +1550,12 @@ void cudaDirectBeamTrackerCommand::upload_calibration_gains(const DirectBeamTrac
             }
         }
     }
+    apply_per_channel_weight_normalization(norm_cfg, stream);
 
     INFO_NON_OO("Direct Beam Tracker: calibration gains from {:s} (rows {:d}-{:d}, "
-                "conjugate={}, {:d} (channel, element) pairs dropped)",
+                "mode={:s}, min_amp={:.3f}, conjugate={}, {:d} (channel, element) pairs dropped)",
                 _gains_file, _gains_first_channel, _gains_first_channel + _num_local_freq - 1,
+                charts_mvdr::gain_weight_mode_to_string(_gain_weight_mode), _min_gain_amp,
                 _conjugate_gains, dropped);
 }
 
@@ -1562,6 +1744,10 @@ void cudaDirectBeamTrackerCommand::free_device_buffers() {
         cudaFree(_d_calibration_gains);
         _d_calibration_gains = nullptr;
     }
+    if (_d_klt_correctors) {
+        cudaFree(_d_klt_correctors);
+        _d_klt_correctors = nullptr;
+    }
     if (_d_grid_weights) {
         cudaFree(_d_grid_weights);
         _d_grid_weights = nullptr;
@@ -1608,6 +1794,46 @@ bool cudaDirectBeamTrackerCommand::poll_and_upload_spatial_filter(cudaStream_t s
     if (snap->operators_re_im.size() != expected_elems * 2U
         || snap->channel_active.size() != n_freq) {
         return false;
+    }
+
+    // Gains mismatch guard: warn (throttled) if KLT gains config diverges from the
+    // tracker's active gains config. Mismatched gains destroy KLT nulls.
+    {
+        const bool tracker_gains_loaded = !_gains_file.empty();
+        // Treat live-reloaded tracker gains as a divergence from KLT's startup gains even
+        // if the file path string is unchanged: the gain values may have changed.
+        bool tracker_gains_reloaded = false;
+        {
+            std::lock_guard<std::mutex> reg_lock(_registry_mutex);
+            auto it = _tracker_groups.find(_rest_prefix);
+            if (it != _tracker_groups.end()) {
+                std::lock_guard<std::mutex> glock(it->second->group_mutex);
+                tracker_gains_reloaded = it->second->gains_reloaded_via_rest;
+            }
+        }
+        const bool gains_mismatch =
+            (snap->gains_loaded != tracker_gains_loaded)
+            || (snap->gains_loaded
+                && (snap->gains_file != _gains_file
+                    || snap->conjugate_gains != _conjugate_gains
+                    || snap->gains_first_channel != _gains_first_channel
+                    || tracker_gains_reloaded));
+        if (gains_mismatch) {
+            const auto now = std::chrono::steady_clock::now();
+            if (_last_klt_gains_warn == std::chrono::steady_clock::time_point()
+                || now - _last_klt_gains_warn >= std::chrono::seconds(60)) {
+                WARN("chartsKltSpatialFilter gains diverge from tracker gains (rest_prefix={:s}): "
+                     "klt gains_file={:s}, conjugate_gains={:d}, gains_first_channel={:d}, "
+                     "gains_loaded={:d}; tracker gains_file={:s}, conjugate_gains={:d}, "
+                     "gains_first_channel={:d}, gains_loaded={:d}, tracker_reloaded={:d}. "
+                     "KLT nulls may degrade.",
+                     _rest_prefix, snap->gains_file, (int)snap->conjugate_gains,
+                     snap->gains_first_channel, (int)snap->gains_loaded, _gains_file,
+                     (int)_conjugate_gains, _gains_first_channel, (int)tracker_gains_loaded,
+                     (int)tracker_gains_reloaded);
+                _last_klt_gains_warn = now;
+            }
+        }
     }
 
     if (_d_spatial_operators == nullptr || _spatial_alloc_elems != expected_elems) {
@@ -1838,6 +2064,12 @@ void cudaDirectBeamTrackerCommand::update_weights_if_needed(const DirectBeamTrac
     if (!needs_update)
         return;
 
+    if (!_h_base_correctors.empty() &&
+        (cfg.mask_generation != _applied_gains_taper_mask_gen || _gains_reloaded)) {
+        apply_per_channel_weight_normalization(cfg, stream);
+        _gains_reloaded = false;
+    }
+
     publish_tracked_beams_if_needed(cfg);
     publish_beam_weight_norms_if_needed(cfg,
                                         std::min(cfg.num_active_beams,
@@ -1920,12 +2152,19 @@ void cudaDirectBeamTrackerCommand::update_weights_if_needed(const DirectBeamTrac
 
         if (_enable_klt_spatial_filter && _spatial_has_active_channels
             && _d_spatial_operators != nullptr && _d_spatial_active != nullptr) {
+            // KLT uses plain 1/g correctors (no phase_only/matched amplitude modification,
+            // no inverse-SEFD weighting) so KLT nulls are not destroyed. Respect
+            // cfg.apply_calibration_gains and effective_beam_calibration_mask().
+            const std::uint64_t klt_beam_cal_mask =
+                (_d_klt_correctors != nullptr && cfg.apply_calibration_gains)
+                    ? cfg.effective_beam_calibration_mask()
+                    : 0ULL;
             launch_apply_klt_spatial_filter_weights(
                 _d_weights, _d_directions, _d_wavenumbers, _d_antenna_positions, _d_norm_taper,
-                _d_calibration_gains, _d_spatial_operators, _d_spatial_active, active_beams,
+                _d_klt_correctors, _d_spatial_operators, _d_spatial_active, active_beams,
                 static_cast<std::size_t>(_num_local_freq),
                 static_cast<std::size_t>(_num_elements), _spatial_max_wng_linear, stream,
-                beam_cal_mask);
+                klt_beam_cal_mask);
         }
     }
 }
@@ -1947,6 +2186,8 @@ cudaEvent_t cudaDirectBeamTrackerCommand::execute(cudaPipelineState& /*pipestate
     DirectBeamTrackerConfig current_config;
     std::string group_gains_file = _gains_file;
     std::string group_sefd_file = _sefd_weights_file;
+    charts_mvdr::GainWeightMode group_gain_weight_mode = _gain_weight_mode;
+    float group_min_gain_amp = _min_gain_amp;
     std::uint64_t group_gains_gen = _applied_gains_generation;
     if (group) {
         std::lock_guard<std::mutex> glock(group->group_mutex);
@@ -1956,6 +2197,10 @@ cudaEvent_t cudaDirectBeamTrackerCommand::execute(cudaPipelineState& /*pipestate
         }
         if (!group->sefd_weights_file.empty() || _applied_gains_generation != group->gains_generation) {
             group_sefd_file = group->sefd_weights_file;
+        }
+        if (group->gain_params_initialized) {
+            group_gain_weight_mode = group->gain_weight_mode;
+            group_min_gain_amp = group->min_gain_amp;
         }
         group_gains_gen = group->gains_generation;
     } else {
@@ -2065,9 +2310,13 @@ cudaEvent_t cudaDirectBeamTrackerCommand::execute(cudaPipelineState& /*pipestate
     if (!group_gains_file.empty()
         && (_applied_gains_generation != group_gains_gen
             || _loaded_gains_first_channel != _gains_first_channel
-            || _sefd_weights_file != group_sefd_file)) {
+            || _sefd_weights_file != group_sefd_file
+            || _gain_weight_mode != group_gain_weight_mode
+            || _min_gain_amp != group_min_gain_amp)) {
         _gains_file = group_gains_file;
         _sefd_weights_file = group_sefd_file;
+        _gain_weight_mode = group_gain_weight_mode;
+        _min_gain_amp = group_min_gain_amp;
         upload_calibration_gains(current_config, stream, group_gains_gen);
         _applied_gains_generation = group_gains_gen;
         subband_reloaded = true;
