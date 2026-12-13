@@ -1,5 +1,7 @@
 #include "cudaDirectBeamTrackerCommand.hpp"
 
+#include "buffer.hpp"
+#include "bufferContainer.hpp"
 #include "chartsConstants.hpp"
 #include "chartsMetadata.hpp"
 #include "chartsMvdr.hpp"
@@ -191,7 +193,7 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
         config.get_default<bool>(unique_name, "enable_subframe_interpolation", true);
 
     const std::string taper_str =
-        config.get_default<std::string>(unique_name, "taper_type", "cosine_pedestal");
+        config.get_default<std::string>(unique_name, "taper_type", "none");
     const float taper_pedestal = config.get_default<float>(unique_name, "taper_pedestal", 0.25f);
     const bool enable_weight_bislc =
         config.get_default<bool>(unique_name, "enable_weight_bislc", false);
@@ -240,7 +242,7 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
     _gains_antennas = config.get_default<std::vector<int>>(unique_name, "gains_antennas", {});
     _conjugate_gains = config.get_default<bool>(unique_name, "conjugate_gains", false);
     const std::string gain_weight_mode_str =
-        config.get_default<std::string>(unique_name, "gain_weight_mode", "inverse");
+        config.get_default<std::string>(unique_name, "gain_weight_mode", "phase_only");
     _gain_weight_mode = charts_mvdr::parse_gain_weight_mode(gain_weight_mode_str);
     _min_gain_amp = config.get_default<float>(unique_name, "min_gain_amp", 0.0f);
     if (!std::isfinite(_min_gain_amp) || _min_gain_amp < 0.0f) {
@@ -287,7 +289,7 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
             group->sefd_weights_file = _sefd_weights_file;
         }
         if (!group->gain_params_initialized
-            || _gain_weight_mode != charts_mvdr::GainWeightMode::inverse
+            || _gain_weight_mode != charts_mvdr::GainWeightMode::phase_only
             || _min_gain_amp > 0.0f) {
             group->gain_weight_mode = _gain_weight_mode;
             group->min_gain_amp = _min_gain_amp;
@@ -1264,6 +1266,27 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
 
     gpu_buffers_used.push_back(std::make_tuple(_gpu_mem_voltage, true, false, true));
     if (!_compute_power_inline_only) {
+        const auto& host_map = host_buffers.get_buffer_map();
+        auto hb_it = host_map.find("host_formed_beams");
+        if (hb_it != host_map.end()) {
+            auto* host_buf = dynamic_cast<Buffer*>(hb_it->second);
+            const std::size_t expected_bytes =
+                static_cast<std::size_t>(_num_local_freq)
+                * static_cast<std::size_t>(_samples_per_data_set)
+                * static_cast<std::size_t>(_max_beams) * static_cast<std::size_t>(_num_pols)
+                * (_output_fp16 ? 4U : sizeof(float2));
+            if (host_buf != nullptr && host_buf->frame_size > 0
+                && host_buf->frame_size != expected_bytes) {
+                FATAL_ERROR(
+                    "{:s}: host_formed_beams frame_size ({:d} bytes) mismatches output_fp16={:s} "
+                    "({:d} bytes expected = {:d} freq * {:d} samples * {:d} beams * {:d} pol * "
+                    "{:d} B/sample). Use sizeof_complex_half (4) with output_fp16: true or "
+                    "sizeof_complex_float (8) with output_fp16: false.",
+                    unique_name, host_buf->frame_size, _output_fp16 ? "true" : "false",
+                    expected_bytes, _num_local_freq, _samples_per_data_set, _max_beams, _num_pols,
+                    _output_fp16 ? 4 : 8);
+            }
+        }
         gpu_buffers_used.push_back(std::make_tuple(_gpu_mem_formed_beams, false, true, true));
         device.register_gpu_memory_name(_gpu_mem_formed_beams);
     }
