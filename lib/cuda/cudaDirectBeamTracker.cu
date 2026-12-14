@@ -17,6 +17,59 @@
 
 namespace kotekan {
 
+namespace {
+
+__device__ __forceinline__ std::uint8_t pack_int4x2_sym(float re, float im, float inv_scale) {
+    const int rq = max(-7, min(7, __float2int_rn(re * inv_scale)));
+    const int iq = max(-7, min(7, __float2int_rn(im * inv_scale)));
+    return static_cast<std::uint8_t>(rq & 0x0F)
+           | static_cast<std::uint8_t>((iq & 0x0F) << 4);
+}
+
+__device__ __forceinline__ float2 unpack_int4x2_sym(std::uint8_t byte, float scale) {
+    int rq = static_cast<int>(byte & 0x0Fu);
+    int iq = static_cast<int>((byte >> 4) & 0x0Fu);
+    if (rq >= 8) rq -= 16;
+    if (iq >= 8) iq -= 16;
+    return make_float2(static_cast<float>(rq) * scale, static_cast<float>(iq) * scale);
+}
+
+__device__ __forceinline__ char2 pack_int8x2_sym(float re, float im, float inv_scale) {
+    const int rq = max(-127, min(127, __float2int_rn(re * inv_scale)));
+    const int iq = max(-127, min(127, __float2int_rn(im * inv_scale)));
+    return make_char2(static_cast<signed char>(rq), static_cast<signed char>(iq));
+}
+
+__device__ __forceinline__ float2 unpack_int8x2_sym(char2 v, float scale) {
+    return make_float2(static_cast<float>(v.x) * scale, static_cast<float>(v.y) * scale);
+}
+
+__device__ __forceinline__ void store_formed_voltage(void* __restrict__ voltages_out,
+                                                     std::size_t dst_idx, float re, float im,
+                                                     DirectOutputFormat output_format,
+                                                     float output_inv_scale) {
+    switch (output_format) {
+        case DirectOutputFormat::INT4X2:
+            reinterpret_cast<std::uint8_t*>(voltages_out)[dst_idx] =
+                pack_int4x2_sym(re, im, output_inv_scale);
+            break;
+        case DirectOutputFormat::INT8X2:
+            reinterpret_cast<char2*>(voltages_out)[dst_idx] =
+                pack_int8x2_sym(re, im, output_inv_scale);
+            break;
+        case DirectOutputFormat::FP16:
+            reinterpret_cast<__half2*>(voltages_out)[dst_idx] =
+                __float22half2_rn(make_float2(re, im));
+            break;
+        case DirectOutputFormat::COMPLEX64:
+        default:
+            reinterpret_cast<float2*>(voltages_out)[dst_idx] = make_float2(re, im);
+            break;
+    }
+}
+
+} // namespace
+
 std::vector<float2> generate_sky_grid_directions(float step) {
     return build_sky_grid_index(step).directions;
 }
@@ -885,7 +938,8 @@ direct_beamformer_blackwell_kernel(
     const std::size_t num_active_beams,
     const std::size_t max_beams_stride,
     const std::size_t total_work_units,
-    const bool output_fp16) {
+    const DirectOutputFormat output_format,
+    const float output_inv_scale) {
 
     constexpr int WARPS_PER_BLOCK = 4;
     constexpr unsigned int ELEM_PER_LANE = static_cast<unsigned int>(N_ELEM / 32);
@@ -1101,13 +1155,8 @@ direct_beamformer_blackwell_kernel(
                             for (int p = 0; p < N_POL; ++p) {
                                 const std::size_t dst_idx =
                                     out_base_offset + out_step_offset + k * voltage_stride + b * N_POL + p;
-                                if (output_fp16) {
-                                    reinterpret_cast<__half2*>(voltages_out)[dst_idx] =
-                                        __float22half2_rn(make_float2(s_r[b][k][p], s_i[b][k][p]));
-                                } else {
-                                    reinterpret_cast<float2*>(voltages_out)[dst_idx] =
-                                        make_float2(s_r[b][k][p], s_i[b][k][p]);
-                                }
+                                store_formed_voltage(voltages_out, dst_idx, s_r[b][k][p], s_i[b][k][p],
+                                                     output_format, output_inv_scale);
                             }
                         }
                     }
@@ -1197,13 +1246,8 @@ direct_beamformer_blackwell_kernel(
                         for (int p = 0; p < N_POL; ++p) {
                             const std::size_t dst_idx =
                                 out_base_offset + out_step_offset + b * N_POL + p;
-                            if (output_fp16) {
-                                reinterpret_cast<__half2*>(voltages_out)[dst_idx] =
-                                    __float22half2_rn(make_float2(s_r[b][p], s_i[b][p]));
-                            } else {
-                                reinterpret_cast<float2*>(voltages_out)[dst_idx] =
-                                    make_float2(s_r[b][p], s_i[b][p]);
-                            }
+                            store_formed_voltage(voltages_out, dst_idx, s_r[b][p], s_i[b][p],
+                                                 output_format, output_inv_scale);
                         }
                     }
                 }
@@ -1532,7 +1576,8 @@ direct_beamformer_wmma_kernel(
     const std::size_t n_freq,
     const std::size_t active_beams,
     const std::size_t max_beams_stride,
-    const bool output_fp16) {
+    const DirectOutputFormat output_format,
+    const float output_inv_scale) {
 
     constexpr int T_CHUNK = 256;
     constexpr int T_TILE = 32;
@@ -1677,13 +1722,8 @@ direct_beamformer_wmma_kernel(
             const std::size_t bg = b0 + static_cast<std::size_t>(lb);
             if (tg < n_time && bg < active_beams) {
                 const std::size_t dst_idx = (tg * out_row_stride) + f * max_beams_stride + bg;
-                if (output_fp16) {
-                    reinterpret_cast<__half2*>(voltages_out)[dst_idx] =
-                        __float22half2_rn(make_float2(smem_io.out.r[lt][lb], smem_io.out.i[lt][lb]));
-                } else {
-                    reinterpret_cast<float2*>(voltages_out)[dst_idx] =
-                        make_float2(smem_io.out.r[lt][lb], smem_io.out.i[lt][lb]);
-                }
+                store_formed_voltage(voltages_out, dst_idx, smem_io.out.r[lt][lb],
+                                     smem_io.out.i[lt][lb], output_format, output_inv_scale);
             }
         }
 #else
@@ -1704,12 +1744,8 @@ direct_beamformer_wmma_kernel(
                             si = fmaf(wx, ey, fmaf(wy, ex, si));
                         }
                         const std::size_t dst_idx = (tg * out_row_stride) + f * max_beams_stride + bg;
-                        if (output_fp16) {
-                            reinterpret_cast<__half2*>(voltages_out)[dst_idx] =
-                                __float22half2_rn(make_float2(sr, si));
-                        } else {
-                            reinterpret_cast<float2*>(voltages_out)[dst_idx] = make_float2(sr, si);
-                        }
+                        store_formed_voltage(voltages_out, dst_idx, sr, si, output_format,
+                                             output_inv_scale);
                     }
                 }
             }
@@ -2035,9 +2071,12 @@ void launch_direct_beamformer_impl(
     DirectPolLayout pol_layout,
     DirectInputFormat input_format,
     bool enable_tensor_core,
-    bool output_fp16) {
+    DirectOutputFormat output_format,
+    float output_scale) {
 
     if (num_active_beams == 0) return;
+    const float output_inv_scale =
+        (output_scale > 0.0f && std::isfinite(output_scale)) ? (1.0f / output_scale) : 1.0f;
 
     const std::size_t n_elem = n_ant * std::max<std::size_t>(1, n_pol);
     const std::size_t active_beams = num_active_beams;
@@ -2058,7 +2097,7 @@ void launch_direct_beamformer_impl(
             direct_beamformer_wmma_kernel<F_O, BT>
                 <<<grid_wmma, BT * 4, 0, stream>>>(
                     d_voltages_out, d_weights, packed_bytes, n_time, n_freq, active_beams,
-                    stride_beams, output_fp16);
+                    stride_beams, output_format, output_inv_scale);
         };
         auto dispatch_wmma_tile = [&](auto fmt_tag) {
             if (active_beams <= 16) {
@@ -2128,18 +2167,21 @@ void launch_direct_beamformer_impl(
                 direct_beamformer_blackwell_kernel<N_E, N_P, L_O, B_T, 8, I_P, C_S, F_O>
                     <<<grid_dim, block_dim, 0, stream>>>(
                         d_voltages_out, d_weights, d_step_weights, packed_bytes, n_time, n_freq,
-                        time_chunk_size, active_beams, stride_beams, total_work_units, output_fp16);
+                        time_chunk_size, active_beams, stride_beams, total_work_units, output_format,
+                        output_inv_scale);
             } else {
                 direct_beamformer_blackwell_kernel<N_E, N_P, L_O, B_T, 4, I_P, C_S, F_O>
                     <<<grid_dim, block_dim, 0, stream>>>(
                         d_voltages_out, d_weights, d_step_weights, packed_bytes, n_time, n_freq,
-                        time_chunk_size, active_beams, stride_beams, total_work_units, output_fp16);
+                        time_chunk_size, active_beams, stride_beams, total_work_units, output_format,
+                        output_inv_scale);
             }
         } else {
             direct_beamformer_blackwell_kernel<N_E, N_P, L_O, B_T, 4, I_P, C_S, F_O>
                 <<<grid_dim, block_dim, 0, stream>>>(
                     d_voltages_out, d_weights, d_step_weights, packed_bytes, n_time, n_freq,
-                    time_chunk_size, active_beams, stride_beams, total_work_units, output_fp16);
+                    time_chunk_size, active_beams, stride_beams, total_work_units, output_format,
+                    output_inv_scale);
         }
     };
 
@@ -2241,7 +2283,7 @@ void launch_direct_beamformer(
     launch_direct_beamformer_impl(
         d_packed, d_weights, d_step_weights, d_voltages, n_time, n_freq, n_ant, num_active_beams,
         max_beams_stride, time_chunk_size, time_unroll, beam_tile_size, stream, n_pol, pol_layout,
-        input_format, enable_tensor_core, false);
+        input_format, enable_tensor_core, DirectOutputFormat::COMPLEX64, 1.0f);
 }
 
 void launch_direct_beamformer_fp16(
@@ -2265,7 +2307,33 @@ void launch_direct_beamformer_fp16(
     launch_direct_beamformer_impl(
         d_packed, d_weights, d_step_weights, d_voltages_fp16, n_time, n_freq, n_ant,
         num_active_beams, max_beams_stride, time_chunk_size, time_unroll, beam_tile_size, stream,
-        n_pol, pol_layout, input_format, enable_tensor_core, true);
+        n_pol, pol_layout, input_format, enable_tensor_core, DirectOutputFormat::FP16, 1.0f);
+}
+
+void launch_direct_beamformer_formatted(
+    const int4x2_t* d_packed,
+    const float2* d_weights,
+    const float2* d_step_weights,
+    void* d_voltages_out,
+    std::size_t n_time,
+    std::size_t n_freq,
+    std::size_t n_ant,
+    std::size_t num_active_beams,
+    std::size_t max_beams_stride,
+    std::size_t time_chunk_size,
+    std::size_t time_unroll,
+    std::size_t beam_tile_size,
+    cudaStream_t stream,
+    std::size_t n_pol,
+    DirectPolLayout pol_layout,
+    DirectInputFormat input_format,
+    bool enable_tensor_core,
+    DirectOutputFormat output_format,
+    float output_scale) {
+    launch_direct_beamformer_impl(
+        d_packed, d_weights, d_step_weights, d_voltages_out, n_time, n_freq, n_ant,
+        num_active_beams, max_beams_stride, time_chunk_size, time_unroll, beam_tile_size, stream,
+        n_pol, pol_layout, input_format, enable_tensor_core, output_format, output_scale);
 }
 
 void launch_generate_steering_weights_tapered(
@@ -2439,7 +2507,7 @@ void launch_precompute_sky_grid(
         nullptr, d_calibration_gains, num_grid_points, n_freq, n_elem, stream);
 }
 
-template <int BLOCK_THREADS = 256, bool INPUT_FP16 = false>
+template <int BLOCK_THREADS = 256, DirectOutputFormat OUT_FMT = DirectOutputFormat::COMPLEX64>
 __global__ void reduce_beam_power_kernel(
     const void* __restrict__ voltages_in,
     float* __restrict__ power,
@@ -2450,7 +2518,8 @@ __global__ void reduce_beam_power_kernel(
     std::size_t n_pol,
     const std::uint8_t* __restrict__ d_rfi_mask = nullptr,
     std::size_t chunk_size = 256,
-    std::size_t n_chunks = 0)
+    std::size_t n_chunks = 0,
+    float output_scale = 1.0f)
 {
     const std::size_t b = blockIdx.x; // Beam index: 0 .. max_beams_stride - 1
     const std::size_t f = blockIdx.y; // Frequency index: 0 .. n_freq - 1
@@ -2473,11 +2542,25 @@ __global__ void reduce_beam_power_kernel(
 
     auto accumulate_sample = [&](std::size_t t_idx) {
         const std::size_t off = t_idx * t_stride + tf_base;
-        if constexpr (INPUT_FP16) {
+        if constexpr (OUT_FMT == DirectOutputFormat::FP16) {
             const __half2* v_ptr = reinterpret_cast<const __half2*>(voltages_in) + off;
             #pragma unroll
             for (std::size_t p = 0; p < n_pol; ++p) {
                 const float2 v = __half22float2(v_ptr[p]);
+                thread_sum = fmaf(v.x, v.x, fmaf(v.y, v.y, thread_sum));
+            }
+        } else if constexpr (OUT_FMT == DirectOutputFormat::INT8X2) {
+            const char2* v_ptr = reinterpret_cast<const char2*>(voltages_in) + off;
+            #pragma unroll
+            for (std::size_t p = 0; p < n_pol; ++p) {
+                const float2 v = unpack_int8x2_sym(v_ptr[p], output_scale);
+                thread_sum = fmaf(v.x, v.x, fmaf(v.y, v.y, thread_sum));
+            }
+        } else if constexpr (OUT_FMT == DirectOutputFormat::INT4X2) {
+            const std::uint8_t* v_ptr = reinterpret_cast<const std::uint8_t*>(voltages_in) + off;
+            #pragma unroll
+            for (std::size_t p = 0; p < n_pol; ++p) {
+                const float2 v = unpack_int4x2_sym(v_ptr[p], output_scale);
                 thread_sum = fmaf(v.x, v.x, fmaf(v.y, v.y, thread_sum));
             }
         } else {
@@ -2549,7 +2632,7 @@ __global__ void reduce_beam_power_kernel(
 
 namespace {
 
-template <bool INPUT_FP16>
+template <DirectOutputFormat OUT_FMT>
 void launch_reduce_beam_power_impl(
     const void* d_voltages_in,
     float* d_power,
@@ -2560,15 +2643,16 @@ void launch_reduce_beam_power_impl(
     cudaStream_t stream,
     std::size_t n_pol,
     const std::uint8_t* d_rfi_mask,
-    std::size_t chunk_size) {
+    std::size_t chunk_size,
+    float output_scale = 1.0f) {
 
     if (max_beams_stride == 0 || n_freq == 0 || d_voltages_in == nullptr || d_power == nullptr) return;
     const dim3 grid(static_cast<unsigned int>(max_beams_stride), static_cast<unsigned int>(n_freq));
     constexpr int BLOCK_THREADS = 256;
     const std::size_t n_chunks = (chunk_size > 0) ? ((n_time + chunk_size - 1) / chunk_size) : 0;
-    reduce_beam_power_kernel<BLOCK_THREADS, INPUT_FP16><<<grid, BLOCK_THREADS, 0, stream>>>(
+    reduce_beam_power_kernel<BLOCK_THREADS, OUT_FMT><<<grid, BLOCK_THREADS, 0, stream>>>(
         d_voltages_in, d_power, n_time, n_freq, active_beams, max_beams_stride, n_pol,
-        d_rfi_mask, chunk_size, n_chunks);
+        d_rfi_mask, chunk_size, n_chunks, output_scale);
     CHECK_CUDA_ERROR_NON_OO(cudaGetLastError());
 }
 
@@ -2585,7 +2669,7 @@ void launch_reduce_beam_power(
     std::size_t n_pol,
     const std::uint8_t* d_rfi_mask,
     std::size_t chunk_size) {
-    launch_reduce_beam_power_impl<false>(
+    launch_reduce_beam_power_impl<DirectOutputFormat::COMPLEX64>(
         d_voltages, d_power, n_time, n_freq, active_beams, max_beams_stride, stream, n_pol,
         d_rfi_mask, chunk_size);
 }
@@ -2601,9 +2685,47 @@ void launch_reduce_beam_power_fp16(
     std::size_t n_pol,
     const std::uint8_t* d_rfi_mask,
     std::size_t chunk_size) {
-    launch_reduce_beam_power_impl<true>(
+    launch_reduce_beam_power_impl<DirectOutputFormat::FP16>(
         d_voltages_fp16, d_power, n_time, n_freq, active_beams, max_beams_stride, stream, n_pol,
         d_rfi_mask, chunk_size);
+}
+
+void launch_reduce_beam_power_formatted(
+    const void* d_voltages,
+    float* d_power,
+    std::size_t n_time,
+    std::size_t n_freq,
+    std::size_t active_beams,
+    std::size_t max_beams_stride,
+    cudaStream_t stream,
+    std::size_t n_pol,
+    const std::uint8_t* d_rfi_mask,
+    std::size_t chunk_size,
+    DirectOutputFormat output_format,
+    float output_scale) {
+    switch (output_format) {
+        case DirectOutputFormat::INT4X2:
+            launch_reduce_beam_power_impl<DirectOutputFormat::INT4X2>(
+                d_voltages, d_power, n_time, n_freq, active_beams, max_beams_stride, stream, n_pol,
+                d_rfi_mask, chunk_size, output_scale);
+            break;
+        case DirectOutputFormat::INT8X2:
+            launch_reduce_beam_power_impl<DirectOutputFormat::INT8X2>(
+                d_voltages, d_power, n_time, n_freq, active_beams, max_beams_stride, stream, n_pol,
+                d_rfi_mask, chunk_size, output_scale);
+            break;
+        case DirectOutputFormat::FP16:
+            launch_reduce_beam_power_impl<DirectOutputFormat::FP16>(
+                d_voltages, d_power, n_time, n_freq, active_beams, max_beams_stride, stream, n_pol,
+                d_rfi_mask, chunk_size, output_scale);
+            break;
+        case DirectOutputFormat::COMPLEX64:
+        default:
+            launch_reduce_beam_power_impl<DirectOutputFormat::COMPLEX64>(
+                d_voltages, d_power, n_time, n_freq, active_beams, max_beams_stride, stream, n_pol,
+                d_rfi_mask, chunk_size, output_scale);
+            break;
+    }
 }
 
 void launch_direct_beamformer_power_only(
@@ -2831,25 +2953,38 @@ void launch_factorized_2d_dft_beamformer(
     CHECK_CUDA_ERROR_NON_OO(cudaGetLastError());
 }
 
-__global__ void convert_complex64_to_complex32_kernel(const float2* __restrict__ in,
-                                                      __half2* __restrict__ out,
-                                                      std::size_t n_elements) {
+__global__ void convert_complex64_to_output_format_kernel(const float2* __restrict__ in,
+                                                      void* __restrict__ out,
+                                                      std::size_t n_elements,
+                                                      DirectOutputFormat output_format,
+                                                      float output_inv_scale) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < n_elements) {
-        out[idx] = __float22half2_rn(in[idx]);
+        const float2 v = in[idx];
+        store_formed_voltage(out, idx, v.x, v.y, output_format, output_inv_scale);
     }
 }
 
 void launch_convert_complex64_to_complex32(const float2* d_in, void* d_out_fp16,
                                            std::size_t n_elements, cudaStream_t stream) {
-    if (!d_in || !d_out_fp16 || n_elements == 0) {
+    launch_convert_complex64_to_output_format(d_in, d_out_fp16, n_elements,
+                                              DirectOutputFormat::FP16, 1.0f, stream);
+}
+
+void launch_convert_complex64_to_output_format(const float2* d_in, void* d_out,
+                                               std::size_t n_elements,
+                                               DirectOutputFormat output_format, float output_scale,
+                                               cudaStream_t stream) {
+    if (!d_in || !d_out || n_elements == 0) {
         return;
     }
+    const float inv_scale =
+        (output_scale > 0.0f && std::isfinite(output_scale)) ? (1.0f / output_scale) : 1.0f;
     constexpr unsigned int BLOCK_THREADS = 256;
     const unsigned int grid_dim =
         static_cast<unsigned int>((n_elements + BLOCK_THREADS - 1) / BLOCK_THREADS);
-    convert_complex64_to_complex32_kernel<<<grid_dim, BLOCK_THREADS, 0, stream>>>(
-        d_in, reinterpret_cast<__half2*>(d_out_fp16), n_elements);
+    convert_complex64_to_output_format_kernel<<<grid_dim, BLOCK_THREADS, 0, stream>>>(
+        d_in, d_out, n_elements, output_format, inv_scale);
     CHECK_CUDA_ERROR_NON_OO(cudaGetLastError());
 }
 

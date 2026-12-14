@@ -227,8 +227,10 @@ private:
     std::vector<float> _last_beam_power;
     bool _last_frame_copied_power = false;
 
-    // Optional complex32 (2x float16) voltage output mode (50% DMA/disk size)
+    // Optional compressed voltage output mode (fp16=4B, int8x2=2B, int4x2=1B/sample)
     bool _output_fp16 = false;
+    DirectOutputFormat _output_format = DirectOutputFormat::COMPLEX64;
+    float _output_scale = 1.0f;
     float2* _d_voltages_fp32 = nullptr;
 
     // Stage 4 async KLT + Protected Subspace spatial filter (Fast/Slow Bridge)

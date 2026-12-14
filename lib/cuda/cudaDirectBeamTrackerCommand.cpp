@@ -212,6 +212,25 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
     _gpu_mem_rfi_mask =
         config.get_default<std::string>(unique_name, "gpu_mem_rfi_mask", "");
     _output_fp16 = config.get_default<bool>(unique_name, "output_fp16", false);
+    const std::string output_format_str =
+        config.get_default<std::string>(unique_name, "output_format", "");
+    if (!output_format_str.empty()) {
+        _output_format = parse_output_format(output_format_str);
+        if (_output_fp16 && _output_format != DirectOutputFormat::FP16) {
+            FATAL_ERROR(
+                "{:s}: conflicting output_fp16=true and output_format='{:s}'. Use only output_format.",
+                unique_name, output_format_str);
+        }
+    } else {
+        _output_format =
+            _output_fp16 ? DirectOutputFormat::FP16 : DirectOutputFormat::COMPLEX64;
+    }
+    _output_scale = config.get_default<float>(unique_name, "output_scale",
+                                              default_output_scale(_output_format));
+    if (!std::isfinite(_output_scale) || _output_scale <= 0.0f) {
+        FATAL_ERROR("{:s}: output_scale must be finite and > 0 (got {:g})", unique_name,
+                    _output_scale);
+    }
     _enable_klt_spatial_filter =
         config.get_default<bool>(unique_name, "enable_klt_spatial_filter", false);
 
@@ -1270,21 +1289,21 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
         auto hb_it = host_map.find("host_formed_beams");
         if (hb_it != host_map.end()) {
             auto* host_buf = dynamic_cast<Buffer*>(hb_it->second);
+            const std::size_t sample_bytes = output_format_sample_bytes(_output_format);
             const std::size_t expected_bytes =
                 static_cast<std::size_t>(_num_local_freq)
                 * static_cast<std::size_t>(_samples_per_data_set)
                 * static_cast<std::size_t>(_max_beams) * static_cast<std::size_t>(_num_pols)
-                * (_output_fp16 ? 4U : sizeof(float2));
+                * sample_bytes;
             if (host_buf != nullptr && host_buf->frame_size > 0
                 && host_buf->frame_size != expected_bytes) {
                 FATAL_ERROR(
-                    "{:s}: host_formed_beams frame_size ({:d} bytes) mismatches output_fp16={:s} "
+                    "{:s}: host_formed_beams frame_size ({:d} bytes) mismatches output_format={:s} "
                     "({:d} bytes expected = {:d} freq * {:d} samples * {:d} beams * {:d} pol * "
-                    "{:d} B/sample). Use sizeof_complex_half (4) with output_fp16: true or "
-                    "sizeof_complex_float (8) with output_fp16: false.",
-                    unique_name, host_buf->frame_size, _output_fp16 ? "true" : "false",
+                    "{:d} B/sample).",
+                    unique_name, host_buf->frame_size, output_format_to_string(_output_format),
                     expected_bytes, _num_local_freq, _samples_per_data_set, _max_beams, _num_pols,
-                    _output_fp16 ? 4 : 8);
+                    sample_bytes);
             }
         }
         gpu_buffers_used.push_back(std::make_tuple(_gpu_mem_formed_beams, false, true, true));
@@ -1597,11 +1616,11 @@ void cudaDirectBeamTrackerCommand::allocate_device_buffers() {
             static_cast<std::size_t>(_num_local_freq)
             * static_cast<std::size_t>(_samples_per_data_set)
             * static_cast<std::size_t>(_max_beams) * static_cast<std::size_t>(_num_pols);
-        const std::size_t output_sample_bytes = _output_fp16 ? 4U : sizeof(float2);
+        const std::size_t output_sample_bytes = output_format_sample_bytes(_output_format);
         const std::size_t output_frame_bytes =
             _compute_power_inline_only ? 0 : output_elems * output_sample_bytes;
         const bool alloc_fp32_scratch =
-            (_output_fp16 && !_compute_power_inline_only
+            (_output_format != DirectOutputFormat::COMPLEX64 && !_compute_power_inline_only
              && _beamformer_mode != DirectBeamformerMode::DIRECT);
         const std::size_t fp32_scratch_bytes =
             alloc_fp32_scratch ? output_elems * sizeof(float2) : 0;
@@ -1638,7 +1657,7 @@ void cudaDirectBeamTrackerCommand::allocate_device_buffers() {
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_antenna_positions, _num_elements * sizeof(float3)));
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_norm_taper, _num_elements * sizeof(float)));
 
-    if (_output_fp16 && !_compute_power_inline_only
+    if (_output_format != DirectOutputFormat::COMPLEX64 && !_compute_power_inline_only
         && _beamformer_mode != DirectBeamformerMode::DIRECT) {
         const std::size_t scratch_bytes =
             static_cast<std::size_t>(_num_local_freq)
@@ -2248,7 +2267,7 @@ cudaEvent_t cudaDirectBeamTrackerCommand::execute(cudaPipelineState& /*pipestate
         * static_cast<std::size_t>(_samples_per_data_set)
         * static_cast<std::size_t>(_max_beams) * static_cast<std::size_t>(_num_pols);
     const std::size_t output_bytes =
-        _compute_power_inline_only ? 0 : output_elems * (_output_fp16 ? 4U : sizeof(float2));
+        _compute_power_inline_only ? 0 : output_elems * output_format_sample_bytes(_output_format);
     void* output_memory =
         _compute_power_inline_only
             ? nullptr
@@ -2257,13 +2276,15 @@ cudaEvent_t cudaDirectBeamTrackerCommand::execute(cudaPipelineState& /*pipestate
     if (!input_memory || (!_compute_power_inline_only && !output_memory)) {
         return record_end_event();
     }
-    const bool direct_fused_fp16 =
-        (_beamformer_mode == DirectBeamformerMode::DIRECT && _output_fp16
-         && !_compute_power_inline_only);
+    const bool direct_fused_formatted =
+        (_beamformer_mode == DirectBeamformerMode::DIRECT
+         && _output_format != DirectOutputFormat::COMPLEX64 && !_compute_power_inline_only);
     float2* beamformer_out_ptr =
-        (_compute_power_inline_only || direct_fused_fp16)
+        (_compute_power_inline_only || direct_fused_formatted)
             ? nullptr
-            : (_output_fp16 ? _d_voltages_fp32 : reinterpret_cast<float2*>(output_memory));
+            : (_output_format != DirectOutputFormat::COMPLEX64
+                   ? _d_voltages_fp32
+                   : reinterpret_cast<float2*>(output_memory));
 
     // Metadata & Safe Fallback Timestamp Computation
     std::int64_t current_frame = static_cast<std::int64_t>(_frame_counter++);
@@ -2400,9 +2421,10 @@ cudaEvent_t cudaDirectBeamTrackerCommand::execute(cudaPipelineState& /*pipestate
                 static_cast<std::size_t>(_num_local_freq), _fft_2d_size,
                 static_cast<std::size_t>(_max_beams), _time_chunk_size,
                 (_antenna_order != "ascending"), stream, input_format);
-            if (_output_fp16 && !_compute_power_inline_only) {
-                launch_convert_complex64_to_complex32(_d_voltages_fp32, output_memory,
-                                                      output_elems, stream);
+            if (_output_format != DirectOutputFormat::COMPLEX64 && !_compute_power_inline_only) {
+                launch_convert_complex64_to_output_format(_d_voltages_fp32, output_memory,
+                                                          output_elems, _output_format,
+                                                          _output_scale, stream);
             }
         } else if (_compute_power_inline_only) {
             launch_direct_beamformer_power_only(
@@ -2413,25 +2435,15 @@ cudaEvent_t cudaDirectBeamTrackerCommand::execute(cudaPipelineState& /*pipestate
                 _beam_tile_size, stream, static_cast<std::size_t>(_num_pols), _pol_layout,
                 input_format, d_mask_ptr);
         } else {
-            if (_output_fp16) {
-                launch_direct_beamformer_fp16(
-                    reinterpret_cast<const int4x2_t*>(input_memory), _d_weights, step_weights_ptr,
-                    output_memory, static_cast<std::size_t>(_samples_per_data_set),
-                    static_cast<std::size_t>(_num_local_freq),
-                    static_cast<std::size_t>(_num_antennas), active_beams,
-                    static_cast<std::size_t>(_max_beams), _time_chunk_size, _time_unroll,
-                    _beam_tile_size, stream, static_cast<std::size_t>(_num_pols), _pol_layout,
-                    input_format, _enable_tensor_core);
-            } else {
-                launch_direct_beamformer(
-                    reinterpret_cast<const int4x2_t*>(input_memory), _d_weights, step_weights_ptr,
-                    beamformer_out_ptr, static_cast<std::size_t>(_samples_per_data_set),
-                    static_cast<std::size_t>(_num_local_freq),
-                    static_cast<std::size_t>(_num_antennas), active_beams,
-                    static_cast<std::size_t>(_max_beams), _time_chunk_size, _time_unroll,
-                    _beam_tile_size, stream, static_cast<std::size_t>(_num_pols), _pol_layout,
-                    input_format, _enable_tensor_core);
-            }
+            launch_direct_beamformer_formatted(
+                reinterpret_cast<const int4x2_t*>(input_memory), _d_weights, step_weights_ptr,
+                direct_fused_formatted ? output_memory : static_cast<void*>(beamformer_out_ptr),
+                static_cast<std::size_t>(_samples_per_data_set),
+                static_cast<std::size_t>(_num_local_freq),
+                static_cast<std::size_t>(_num_antennas), active_beams,
+                static_cast<std::size_t>(_max_beams), _time_chunk_size, _time_unroll,
+                _beam_tile_size, stream, static_cast<std::size_t>(_num_pols), _pol_layout,
+                input_format, _enable_tensor_core, _output_format, _output_scale);
         }
     };
 
@@ -2466,21 +2478,13 @@ cudaEvent_t cudaDirectBeamTrackerCommand::execute(cudaPipelineState& /*pipestate
     if (_d_beam_power && _h_beam_power) {
         if (!_compute_power_inline_only
             && _beamformer_mode != DirectBeamformerMode::FFT_2D_ALLSKY) {
-            if (direct_fused_fp16) {
-                launch_reduce_beam_power_fp16(
-                    output_memory, _d_beam_power,
-                    static_cast<std::size_t>(_samples_per_data_set),
-                    static_cast<std::size_t>(_num_local_freq), active_beams,
-                    static_cast<std::size_t>(_max_beams), stream,
-                    static_cast<std::size_t>(_num_pols), d_mask_ptr, _time_chunk_size);
-            } else {
-                launch_reduce_beam_power(
-                    beamformer_out_ptr, _d_beam_power,
-                    static_cast<std::size_t>(_samples_per_data_set),
-                    static_cast<std::size_t>(_num_local_freq), active_beams,
-                    static_cast<std::size_t>(_max_beams), stream,
-                    static_cast<std::size_t>(_num_pols), d_mask_ptr, _time_chunk_size);
-            }
+            launch_reduce_beam_power_formatted(
+                direct_fused_formatted ? output_memory : static_cast<const void*>(beamformer_out_ptr),
+                _d_beam_power, static_cast<std::size_t>(_samples_per_data_set),
+                static_cast<std::size_t>(_num_local_freq), active_beams,
+                static_cast<std::size_t>(_max_beams), stream,
+                static_cast<std::size_t>(_num_pols), d_mask_ptr, _time_chunk_size,
+                _output_format, _output_scale);
         }
 
         CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(_h_beam_power, _d_beam_power,

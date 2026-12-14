@@ -42,6 +42,9 @@
  *                          chartsMetadata offsets (8 and size-8) instead of the full
  *                          serialized metadata struct. Reduces per-frame header overhead
  *                          on small high-cadence frames (e.g. beam power). Default false.
+ * @conf drop_page_cache    Bool. Call posix_fadvise(POSIX_FADV_DONTNEED) before closing each
+ *                          completed file to avoid Linux page-cache accumulation on NVMe.
+ *                          Default false.
  *
  * @par Metrics
  * @metric kotekan_rawfilewrite_write_time_seconds
@@ -76,6 +79,7 @@ private:
     uint32_t _write_every_n_frames = 1;
     bool _skip_zero_frames = false;
     bool _compact_metadata = false;
+    bool _drop_page_cache = false;
 };
 
 #endif
