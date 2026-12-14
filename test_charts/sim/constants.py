@@ -127,13 +127,13 @@ DIGITIZER_NOMINAL_SIGMA_LSB: float = 2.0
 # 3. Frequency Grid & Sharding
 # ---------------------------------------------------------------------------
 CHARTS_N_FREQ: int = int(_get_external("CHARTS_N_FREQ", 672))
-FREQUENCY_SHARD_COUNT: int = int(_get_external("CPT_NUM_BANDS", 2))
+FREQUENCY_SHARD_COUNT: int = int(_get_external("NUM_BANDS", 2))
 LOCAL_FREQUENCY_CHANNELS: int = CHARTS_N_FREQ // FREQUENCY_SHARD_COUNT
 UPCHANNELIZED_FACTOR: int = int(_get_external("UPCHANNELIZED_FACTOR", 32))
 UPCHANNELIZED_N_FREQ: int = int(_get_external("UPCHANNELIZED_N_FREQ", 21504))
 
 DEFAULT_FREQUENCY_START_MHZ: float = float(
-    _get_external("CPT_FREQ_0_BAND1", 300.0)
+    _get_external("FREQ_0_BAND1", 300.0)
 )
 DEFAULT_FREQUENCY_START_HZ: float = DEFAULT_FREQUENCY_START_MHZ * 1e6
 
@@ -187,8 +187,8 @@ CALAN_ALTITUDE_M: float = float(_get_external("CALAN_ALTITUDE_M", _def_calan_alt
 # ---------------------------------------------------------------------------
 # 6. Networking & CPT Packet Format
 # ---------------------------------------------------------------------------
-CPT_SAMPLE_RATE: float = float(_get_external("CPT_SAMPLE_RATE", 4915.2))
-CPT_SPECTRA_PER_PACKET: int = int(_get_external("CPT_SPECTRA_PER_PACKET", 4))
+CPT_SAMPLE_RATE: float = float(_get_external("INTERLEAVED_SAMPLE_RATE", 4915.2))
+CPT_SPECTRA_PER_PACKET: int = int(_get_external("SPECTRA_PER_PACKET", 4))
 
 
 # ---------------------------------------------------------------------------
