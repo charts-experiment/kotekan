@@ -57,8 +57,9 @@ def test_super_gaussian_and_zernike_primary_beam():
     y_ref = super_gaussian_primary_beam(0.25, -0.30, 412.5)
     assert abs(float(y_mid - y_ref)) < 0.02
 
-    eff = effective_beam_response_sq(
-        0.0, 0.0, l_half, 0.0, np.array([345.0]), pos_enu=np.zeros((1, 3))
-    )
-    assert float(eff[0]) <= 0.505
+    # Synthetic 2x2 grid, 4 m spacing: off the phase centre the array factor must lower the
+    # response below that of a single element.
+    pos_2x2 = np.array([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [4.0, 4.0, 0.0]])
+    eff = effective_beam_response_sq(0.0, 0.0, l_half, 0.0, np.array([345.0]), pos_enu=pos_2x2)
+    assert float(eff[0]) < float(super_gaussian_primary_beam(l_half, 0.0, 345.0)) - 0.05
 

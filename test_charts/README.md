@@ -122,7 +122,10 @@ python test_charts/charts_sim.py track \
 
 ### 6. `benchmark` (Direct Beam Tracker: Real Cadence, VRAM & GPU Power)
 Dedicated performance, memory, and wall-power analysis for Kotekan's upstream `cudaDirectBeamTracker`.
-The normal build skips it; build it first with `cmake --build build --target benchmark_direct_beam_tracker`:
+`charts_sim.py benchmark` estimates cadence, VRAM and power from a model of the tracker. To measure
+them on the GPU, run `python test_charts/sim/benchmark.py --hardware-matrix`, which runs
+`build/test_charts/benchmark_direct_beam_tracker`. The normal build skips that program; build it
+first with `cmake --build build --target benchmark_direct_beam_tracker`.
 ```bash
 # Benchmark across array scales on target GPU (e.g. RTX 4090):
 python test_charts/charts_sim.py benchmark \
