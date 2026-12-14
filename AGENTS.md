@@ -8,6 +8,8 @@ This repository is the CHARTS fork of kotekan (github.com/charts-experiment/kote
 
 CHARTS-specific code lives in `lib/stages/chartsFEngineSim.*`, `lib/cuda/cudaDirectBeamTracker.*`, `lib/cuda/cudaBeamTrackerV5.*`, `lib/cuda/cudaTransientTrigger.*`, `charts/config/`, and `test_charts/` (simulation framework, beam tracker benchmarks, and pipeline visualizers). CHARTS pipelines run on the Trillium HPC cluster via Slurm scripts under `test_charts/slurm/`, which exist only on the `kotekan_charts_trillium` branch (they were removed from `kotekan_charts_next`); GPU work targets the local GPU's compute capability rather than a hardcoded architecture. Constants and telescope parameters come from the sibling `charts-constants` package; do not hardcode instrument values.
 
+Sign convention: CHARTS raw data (F-engine bytes, correlator output, baseband files) go as exp(+i k p·ŝ), and analysis code works with their conjugate. Read `charts/SIGN_CONVENTION.md` before changing code that decodes samples, unpacks correlations, applies gains or computes steering phases.
+
 
 Development
 -----------
