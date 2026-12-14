@@ -1,0 +1,88 @@
+# CHARTS sign convention
+
+Decided 2026-12-14. It applies to every stage and script that reads CHARTS voltages or correlations, in kotekan and in charts-utils. Read it before changing code that decodes samples, unpacks correlations, applies gains or computes steering phases.
+
+## Summary
+
+- The F-engine, `cudaShuffleAstron`, the correlator and the baseband files stay as they are. Their data go as **exp(+i k p·ŝ)**.
+- Analysis code works with the conjugate, **v ∝ exp(−i k p·ŝ)**.
+- Code that reads raw data conjugates **once**, where it reads. Nothing after that conjugates again.
+
+## Definitions
+
+| Symbol | Meaning |
+|---|---|
+| p | antenna position (m) |
+| ŝ | unit vector towards the source |
+| k | 2πν/c |
+| x | F-engine sample: one byte, real part in the high nibble, imaginary part in the low nibble, each 4-bit two's complement (metadata type `int4x2`) |
+| v | conj(x), the voltage of the analysis convention |
+| a, r | logical CHARTS antenna a, raw kotekan element r = N − 1 − a |
+
+## Raw data (not changed)
+
+| Product | Content | Plane wave from ŝ |
+|---|---|---|
+| F-engine bytes, network frames, triggered baseband (`.data`, HDF5) | x | exp(+i k p·ŝ) |
+| Correlator output | S_ab = Σ x_a·conj(x_b) | exp(+i k (p_a − p_b)·ŝ) |
+
+- Where S is stored: for logical a < b, raw elements ra = N−1−a and rb = N−1−b, the block of receivers Y = ra//2 ≥ X = rb//2, slot `[ra%2][rb%2]`. Use `charts_utils.core.io.load_gpu_corr_frame` instead of indexing by hand.
+- Why the correlator gives S: `cudaShuffleAstron` swaps the nibbles, so TCC receives the real part in the low nibble, as its 4-bit path expects. TCC conjugates operand B, giving Σ A·conj(B).
+- x has the frequency axis within a channel in its natural order. v has it reversed.
+
+## Analysis convention (charts-utils)
+
+| Quantity | Definition |
+|---|---|
+| Voltage | v = conj(x) ∝ exp(−i k p·ŝ) |
+| Visibilities, covariance | R_ab = Σ v_a·conj(v_b) = conj(S_ab) |
+| Geometric model | R_ab ∝ exp(−i k (p_a − p_b)·ŝ) (`charts_utils.cal.coordinates.geometric_visibility_phase`) |
+| Gains | v_obs,a = g_a·v_a, so R_obs,ab = g_a·conj(g_b)·R_ab. Gain files have `format_version` 2. |
+| Beam towards ŝ0 | B = Σ_a exp(+i k p_a·ŝ0)·v_a / g_a |
+| Coherent dedispersion of v | sign −1 (`pulsar_fold_baseband.py --dd-sign -1`; +1 doubles the smearing on Vela) |
+
+## Conversions
+
+These are the only places where a conjugate belongs.
+
+| From | To | Operation |
+|---|---|---|
+| byte | v | decode x (real = high nibble), then conjugate |
+| byte, decoded with real = low nibble | v | that decode gives i·conj(x) = i·v. The common factor i cancels in visibilities and powers, but not in absolute phases. |
+| stored S | R | R = conj(S) (`charts_utils.core.io.corr_from_astron_storage`) |
+| HDF5 baseband | v | conjugate on read |
+| gain g (format 2) | gain of x | conj(g). On the GPU, S_ab is calibrated by dividing by conj(g_a)·g_b. That is the `cudaVisibilityCalibrator` table 1/(conj(g_Y)·g_X) built from format-2 gains. |
+
+## Rules
+
+1. Don't change the F-engine packing, `cudaShuffleAstron` or the correlator to change the sign.
+2. A new reader of raw data conjugates once, where it reads, and says so in a comment or docstring.
+3. Don't add conjugations anywhere else. If a result looks mirrored, find the reader that skipped the conjugate or applied it twice.
+4. Gains passed between tools are format 2 (domain of v). Convert to the domain of x with conj(g), only where they are applied.
+5. Any new stage that forms beams or fits phases needs a test: a simulated plane wave with x ∝ exp(+i k p·ŝ) must peak at ŝ, not at −ŝ.
+
+## Status of existing code (2026-12-14)
+
+- charts-utils follows this convention: the GPU loaders, the HDF5 scripts (`cal_pipeline_h5.py`, `plot_multiphase.py`, `plot_visibility_pair.py`) and the pulsar fold (`lut_tables`).
+- `cudaVisibilityCalibrator` is consistent with format-2 gains.
+- The direct beam tracker (`cudaDirectBeamTracker`), the KLT spatial filter (`chartsKltSpatialFilter`) and the MVDR (`chartsMvdr`) were written by other developers and have not been reviewed against this document. Their owners will align them. Until then, don't assume they follow it.
+- Open item: the `cudaShuffleAstron` kernel rewritten in PR #65 has not been checked bit for bit against baseband. Earlier kernels were.
+
+## CHORD kernels (baseband beamformer, upchannelizer, FRB beamformer)
+
+These kernels come from CHIME, which samples in the second Nyquist zone, where sampling conjugates the signal. Their phases assume data ∝ exp(−i k p·ŝ). CHARTS samples in the first zone. To use them:
+
+- Feed the bytes x with XOR 0x88. The kernels take offset-8 input (`int4x2_swapped_withoffset`).
+- Use the gains of x: W = 1/conj(g), with g in format 2.
+- Invert the dish table in the `telescope:` block: `grid_x_idx` → 7 − `grid_x_idx`, `grid_y_idx` → 7 − `grid_y_idx`, and negate `feed_pos_disp_m`. This turns exp(+i k p·ŝ) into a common phase times exp(−i k p·ŝ), so both beamformers point at ŝ and not at the mirror. Fine channels come out in increasing frequency. Document the inversion where the table is generated.
+- Check with the Sun that the source appears in the right beam of both beamformers.
+
+## Evidence
+
+- Sky sign: the fringe rate of the Sun in the stored products, with no gains applied, on 2026-12-02 (60 baselines) and 2026-12-09 (51 baselines). Every baseline had the same sign, on lower- and upper-sideband chains alike (kotekan#66).
+- Correlator: correlating the triggered baseband over the same spectra reproduced the stored products bit for bit in 336 of 336 channels, on three captures from two builds (corr_1202_2 events 304 and 305, corr_1209 event 1). conj(S) matched in none.
+- Spectrum: coherent dedispersion of Vela on v needs sign −1.
+
+## Why this convention
+
+charts-utils already worked with v, and the results were correct, so the convention was kept. The alternative was to make x the convention everywhere, with no conjugates and the sign of every geometric phase flipped. It was considered and rejected on 2026-12-14.

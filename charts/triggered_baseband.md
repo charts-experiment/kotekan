@@ -83,7 +83,9 @@ event with its status (`waiting`, `capturing`, `staged`, `done` or `error`), byt
 
 `baseband_raw_<event_id>/baseband_<event_id>_<freq_id>` holds, for each stream, records of a
 96-byte `BasebandMetadata` followed by `[spectrum, frequency, selected antenna]` bytes (4-bit
-real in the high nibble, 4-bit imaginary in the low nibble, two's complement).
+real in the high nibble, 4-bit imaginary in the low nibble, two's complement). These samples are
+x ∝ exp(+i k p·ŝ): a reader conjugates them once to get the voltage v of the analysis code
+(`charts/SIGN_CONVENTION.md`).
 `antenna_selection.json` maps the antenna axis to logical antennas.
 
 In mode dispersed, row r of chunk k holds spectrum `start_q + k · output_spectra_per_frame + r`

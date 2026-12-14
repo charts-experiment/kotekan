@@ -15,6 +15,9 @@
  *        layout [F][T/32][E/2][2][32], with optional antenna-mask zeroing, RFI chunk-mask
  *        gating, and exact per-channel valid sample count output.
  *
+ * Its nibble swap is what makes the correlator store S = sum x_a * conj(x_b) with x decoded
+ * real = high nibble. Do not change it to flip a phase sign: see charts/SIGN_CONVENTION.md.
+ *
  * @author Keith Vanderlinde
  */
 class cudaShuffleAstron : public cudaCommand {
