@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AC11 black-box test for charts/baseband_dispersed.py.
+"""AC11 black-box test for charts/scripts/baseband_dispersed.py.
 
 Verifies merging dispersed baseband event directories across nodes:
 - Merged complex64 array data[freq, time, antenna] equals the combined single-node dump
@@ -42,7 +42,7 @@ except ModuleNotFoundError:
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-READER_SCRIPT = REPO_ROOT / "charts" / "baseband_dispersed.py"
+READER_SCRIPT = REPO_ROOT / "charts" / "scripts" / "baseband_dispersed.py"
 METADATA_STRUCT = struct.Struct("<QQQQQdddqqQii")
 METADATA_SIZE = METADATA_STRUCT.size  # 96 bytes
 K_DM = float(cc.K_DM.value)

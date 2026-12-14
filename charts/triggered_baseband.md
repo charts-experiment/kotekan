@@ -97,6 +97,6 @@ of channel q, `frame_fpga_seq` is that spectrum for the stream's first channel a
 
 - `charts/trigger_baseband.py`: sends a trigger (`--mode dispersed --dm … --toa-spectrum …`),
   to several nodes with `--nodes URL …`, and with `--wait` follows the events to the disk.
-- `charts/baseband_dispersed.py DIR [DIR …] --out FILE.npz`: merges the dispersed dumps of
+- `charts/scripts/baseband_dispersed.py DIR [DIR …] --out FILE.npz`: merges the dispersed dumps of
   several nodes into complex `data[freq, time, antenna]`, aligned by `start_q`.
 - `charts/convert_baseband_raw2h5.py`: converts dumps of the other modes to HDF5.

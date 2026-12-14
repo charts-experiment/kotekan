@@ -9,14 +9,14 @@ from pathlib import Path
 import numpy as np
 
 _KOTEKAN_ROOT = Path(__file__).resolve().parents[2]
-_CHARTS_DIR = _KOTEKAN_ROOT / "charts"
+_CHARTS_DIR = _KOTEKAN_ROOT / "charts" / "scripts"
 for p in (str(_KOTEKAN_ROOT), str(_CHARTS_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from charts.self_tune_tracker import evaluate_mutual_coupling_diagnostics, update_managed_notches
-from charts.solar_burst_guard import classify_solar_radio_burst
-from charts.spatial_calibration import (
+from charts.scripts.self_tune_tracker import evaluate_mutual_coupling_diagnostics, update_managed_notches
+from charts.scripts.solar_burst_guard import classify_solar_radio_burst
+from charts.scripts.spatial_calibration import (
     BeamSpaceDelayCalibrator,
     array_factor_power,
     compute_mutual_coupling_noise,

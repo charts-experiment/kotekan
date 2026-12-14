@@ -9,18 +9,18 @@ from pathlib import Path
 import numpy as np
 
 _KOTEKAN_ROOT = Path(__file__).resolve().parents[2]
-_CHARTS_DIR = _KOTEKAN_ROOT / "charts"
+_CHARTS_DIR = _KOTEKAN_ROOT / "charts" / "scripts"
 for p in (str(_KOTEKAN_ROOT), str(_CHARTS_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from charts.leo_tracker import (
+from charts.scripts.leo_tracker import (
     Sgp4TopocentricPropagator,
     fit_beam_passage_envelope,
     lanczos8_resample,
     quadratic_doppler_matched_filter,
 )
-from charts.pulsar_svp_fdas import fdas_harmonic_search, lll_reduce, svp_lattice_period_search
+from charts.scripts.pulsar_svp_fdas import fdas_harmonic_search, lll_reduce, svp_lattice_period_search
 
 # Representative ISS / LEO UHF TLE
 _TEST_TLE1 = "1 25544U 98067A   26328.50000000  .00016717  00000-0  30250-3 0  9995"

@@ -233,7 +233,7 @@ void rawFileWrite::main_thread() {
 
         if (_compact_metadata && mc && metadata_size >= 24) {
             // Preserve (frame_counter @ 0, fpga_seq_num @ 8, time0_fpga @ size-8) in 24 bytes so
-            // existing readers (beam_io, charts_utils.core.gpu_frames) parse without changes.
+            // existing readers (charts_utils.core.gpu_frames) parse without changes.
             char full_meta[metadata_size];
             mc->serialize(full_meta);
             constexpr uint32_t compact_size = 24;

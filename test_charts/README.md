@@ -29,7 +29,6 @@ test_charts/
 │   └── test_live_control_cli.py  # REST steering & control tests
 ├── kotekan_tracker_control.py    # Live REST steering CLI
 ├── kotekan_tracker_dashboard.py  # Interactive browser telemetry dashboard
-├── BEAMFORMER_COMPARISON.md      # Julia auto-generated beamformer vs Direct Beam Tracker architecture
 └── CMakeLists.txt                # C++ CUDA test suites & kernel benchmarks
 ```
 
@@ -122,7 +121,11 @@ python test_charts/charts_sim.py track \
 ```
 
 ### 6. `benchmark` (Direct Beam Tracker: Real Cadence, VRAM & GPU Power)
-Dedicated performance, memory, and wall-power analysis for Kotekan's upstream `cudaDirectBeamTracker`:
+Dedicated performance, memory, and wall-power analysis for Kotekan's upstream `cudaDirectBeamTracker`.
+`charts_sim.py benchmark` estimates cadence, VRAM and power from a model of the tracker. To measure
+them on the GPU, run `python test_charts/sim/benchmark.py --hardware-matrix`, which runs
+`build/test_charts/benchmark_direct_beam_tracker`. The normal build skips that program; build it
+first with `cmake --build build --target benchmark_direct_beam_tracker`.
 ```bash
 # Benchmark across array scales on target GPU (e.g. RTX 4090):
 python test_charts/charts_sim.py benchmark \
@@ -175,4 +178,12 @@ python -m unittest discover -s test_charts/tests
 python -m unittest test_charts/tests/test_constants_parity.py
 python -m unittest test_charts/tests/test_charts_sim.py
 python -m unittest test_charts/tests/test_live_control_cli.py
+```
+
+The CUDA test and benchmark programs in `test_charts/*.cpp` are not part of the default
+build. Build one by target name, then run it from `build/test_charts/`:
+
+```bash
+cmake --build build --target test_bislc_suite
+build/test_charts/test_bislc_suite
 ```

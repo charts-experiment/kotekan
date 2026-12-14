@@ -85,7 +85,8 @@ add_subdirectory(kotekan)
 add_subdirectory(scripts)
 add_subdirectory(external)
 add_subdirectory(config)
-add_subdirectory(test_charts)
+# CHARTS GPU test and benchmark programs: built only when named, e.g. `make test_bislc_suite`
+add_subdirectory(test_charts EXCLUDE_FROM_ALL)
 
 # Testing with boost
 if(${WITH_BOOST_TESTS})
