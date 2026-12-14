@@ -5,7 +5,7 @@ Simulates a 5-epoch calibrator transit across 64 antennas (56 active, 8 dead)
 with random cable delays (+/-15 ns), phase offsets, and amplitude scatter,
 correlates the quantized INT4X2 (low=Re, high=Im) frames through real Kotekan
 (cudaShuffleAstron + cudaCorrelatorAstron), solves complex gains via
-charts/solve_cal_gains.py, hot-reloads the solved .npy into a running Kotekan
+charts/scripts/solve_cal_gains.py, hot-reloads the solved .npy into a running Kotekan
 cudaDirectBeamTrackerCommand instance, and verifies >10 dB beamformer SNR gain.
 """
 
@@ -26,7 +26,7 @@ import numpy as np
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO_ROOT / "charts"))
+sys.path.insert(0, str(REPO_ROOT / "charts" / "scripts"))
 
 from solve_cal_gains import (  # noqa: E402
     DEFAULT_FREQS_MHZ,

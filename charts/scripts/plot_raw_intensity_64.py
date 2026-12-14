@@ -3,10 +3,10 @@
 
 Examples:
     # Last five files from NIC/handler 0, all physical antennas.
-    python3 test_charts/plot_raw_intensity_64.py --handler 0
+    python3 charts/scripts/plot_raw_intensity_64.py --handler 0
 
     # First two matching frames from both handlers, selected physical antennas.
-    python3 test_charts/plot_raw_intensity_64.py \
+    python3 charts/scripts/plot_raw_intensity_64.py \
         --handler both --file-count 2 --file-position first \
         --antennas 0-7,31,63 --time-bin-spectra 64
 

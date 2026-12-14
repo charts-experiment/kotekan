@@ -33,7 +33,7 @@ def _load_charts_constants() -> Tuple[float, np.ndarray, float, int]:
     spacing_m = 0.6
     n_ant = 64
 
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[2]
     candidates = [repo_root.parent / "charts-constants", repo_root / "charts-constants"]
     for p in candidates:
         if p.is_dir() and str(p) not in sys.path:

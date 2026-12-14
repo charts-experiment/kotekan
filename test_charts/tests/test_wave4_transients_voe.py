@@ -10,13 +10,13 @@ from xml.etree import ElementTree as ET
 import numpy as np
 
 _KOTEKAN_ROOT = Path(__file__).resolve().parents[2]
-_CHARTS_DIR = _KOTEKAN_ROOT / "charts"
+_CHARTS_DIR = _KOTEKAN_ROOT / "charts" / "scripts"
 _TEST_CHARTS_DIR = _KOTEKAN_ROOT / "test_charts"
 for p in (str(_KOTEKAN_ROOT), str(_CHARTS_DIR), str(_TEST_CHARTS_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from charts.frb_voevent import (
+from charts.scripts.frb_voevent import (
     build_frb_voevent_xml,
     compute_dm_excess,
     emit_frb_voevent_alert,

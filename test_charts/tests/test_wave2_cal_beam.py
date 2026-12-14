@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CHARTS_DIR = REPO_ROOT / "charts"
+CHARTS_DIR = REPO_ROOT / "charts" / "scripts"
 if str(CHARTS_DIR) not in sys.path:
     sys.path.insert(0, str(CHARTS_DIR))
 

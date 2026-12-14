@@ -816,7 +816,7 @@ def run_frb_detection(
     if candidates and (voevent_xml or voevent_json):
         if str(_kotekan_root) not in sys.path:
             sys.path.insert(0, str(_kotekan_root))
-        from charts.frb_voevent import emit_frb_voevent_alert
+        from charts.scripts.frb_voevent import emit_frb_voevent_alert
 
         top = dict(candidates[0])
         top.setdefault("freq_mhz", float(np.mean(freqs_mhz)))
