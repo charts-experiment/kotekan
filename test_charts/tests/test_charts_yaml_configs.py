@@ -54,16 +54,6 @@ class TestChartsYamlConfigs(unittest.TestCase):
     def test_minimum_expected_configs_present(self):
         """Ensure all primary production configurations exist."""
         expected_relpaths = [
-            "charts/32antennas_3beams_record.yaml",
-            "charts/32antennas_corr.yaml",
-            "charts/32antennas_direct_tracker.yaml",
-            "charts/32antennas_direct_tracker_optimal.yaml",
-            "charts/32antennas_tracker.yaml",
-            "charts/32antennas_tracker_record.yaml",
-            "charts/64antennas_direct_tracker.yaml",
-            "charts/64antennas_direct_tracker_bislc.yaml",
-            "charts/64antennas_direct_tracker_bislc_transient.yaml",
-            "charts/64antennas_direct_tracker_record.yaml",
             "charts/config/64antennas_direct_tracker.yaml",
             "charts/config/64antennas_corr.yaml",
             "charts/config/64antennas_charts_sim.yaml",

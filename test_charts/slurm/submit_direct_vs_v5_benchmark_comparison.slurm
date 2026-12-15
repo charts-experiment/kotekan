@@ -108,15 +108,6 @@ echo " Running Comparative Benchmark Matrix (32, 64, 128, 256 Antennas x 1, 2, 4
 echo "======================================================================"
 "${BENCHMARK_BIN}"
 
-# 5. Generate Analysis and Markdown Summary
-if [ -f "tracker_benchmark_comparison.json" ]; then
-    echo "======================================================================"
-    echo " Generating Speedup Analysis & Markdown Summary"
-    echo "======================================================================"
-    python3 test_charts/compare_tracker_benchmarks.py tracker_benchmark_comparison.json \
-        --md-out "tracker_benchmark_report_${SLURM_JOB_ID:-manual}.md"
-fi
-
 echo "======================================================================"
 echo " Direct vs V5 Comparative Benchmark Completed Successfully!"
 echo "======================================================================"

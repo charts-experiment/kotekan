@@ -153,12 +153,6 @@ mkdir -p "/tmp/test_charts_tri_engine_${SLURM_JOB_ID:-manual}"
 
 echo "Tri-engine benchmark pipeline execution completed successfully."
 
-# 8. Print the theoretical metrics audit (without re-running Kotekan)
-echo "======================================================================"
-echo " Tri-Engine Theoretical Metrics Audit"
-echo "======================================================================"
-python3 -c 'import sys; sys.path.insert(0, "test_charts"); import benchmark_tri_engine as b; b.print_theoretical_audit(b.calculate_theoretical_metrics())'
-
 echo "======================================================================"
 echo " All Tri-Engine Benchmark Tests Completed Successfully!"
 echo "======================================================================"

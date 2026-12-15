@@ -26,8 +26,6 @@ test_charts/
 ├── slurm/                        # Centralized Slurm cluster job scripts & verification
 │   ├── trillium_pipeline.slurm   # Parameterized cluster simulation launcher
 │   ├── submit_build_and_test.slurm # Native C++/CUDA build, config check & test suite
-│   ├── submit_10tb_correlator_campaign.slurm # 10TB correlator campaign Slurm array job
-│   ├── submit_10tb_tri_engine_campaign.slurm # 10TB campaign + tri-engine output archive job
 │   ├── submit_tri_engine_benchmark.slurm     # 64-antenna tri-engine GPU benchmark
 │   ├── submit_64antennas_beam_tracker.slurm  # 64-antenna live beam tracker job
 │   ├── submit_direct_beam_tracker_benchmark.slurm # Direct beam tracker standalone benchmark
@@ -39,7 +37,6 @@ test_charts/
 │   └── test_live_control_cli.py  # REST steering & control tests
 ├── kotekan_tracker_control.py    # Live REST steering CLI
 ├── kotekan_tracker_dashboard.py  # Interactive browser telemetry dashboard
-├── BEAMFORMER_COMPARISON.md      # Julia auto-generated beamformer vs Direct Beam Tracker architecture
 └── CMakeLists.txt                # C++ CUDA test suites & kernel benchmarks
 ```
 
@@ -96,26 +93,20 @@ sbatch test_charts/slurm/trillium_pipeline.slurm --antennas 64 --max-beams 8 --w
 # 2. Build verification stage (compiles Kotekan + all 18 test_charts C++/CUDA targets, validates configs, runs tests):
 sbatch test_charts/slurm/submit_build_and_test.slurm
 
-# 3. 10-Terabyte Correlator Campaign (16-task Slurm array job):
-sbatch test_charts/slurm/submit_10tb_correlator_campaign.slurm
-
-# 4. 10-TB Campaign + Tri-Engine Archive Run:
-sbatch test_charts/slurm/submit_10tb_tri_engine_campaign.slurm
-
-# 5. 64-Antenna Tri-Engine GPU Benchmark (single- or dual-subband via CONFIG):
+# 3. 64-Antenna Tri-Engine GPU Benchmark (single- or dual-subband via CONFIG):
 sbatch test_charts/slurm/submit_tri_engine_benchmark.slurm
 sbatch --export=ALL,CONFIG=charts/config/64antennas_tri_engine_benchmark.yaml test_charts/slurm/submit_tri_engine_benchmark.slurm
 
-# 6. Live 64-Antenna Beam Tracker:
+# 4. Live 64-Antenna Beam Tracker:
 sbatch test_charts/slurm/submit_64antennas_beam_tracker.slurm
 
-# 7. Standalone Direct Beam Tracker benchmark:
+# 5. Standalone Direct Beam Tracker benchmark:
 sbatch test_charts/slurm/submit_direct_beam_tracker_benchmark.slurm
 
-# 8. Head-to-Head Comparative Benchmark (Direct vs V5 Beam Tracker):
+# 6. Head-to-Head Comparative Benchmark (Direct vs V5 Beam Tracker):
 sbatch test_charts/slurm/submit_direct_vs_v5_benchmark_comparison.slurm
 
-# 9. Sequential execution of Direct & Comparison benchmarks with dependency chaining:
+# 7. Sequential execution of Direct & Comparison benchmarks with dependency chaining:
 bash test_charts/slurm/submit_sequential.sh
 ```
 
@@ -174,7 +165,11 @@ python test_charts/charts_sim.py track \
 ```
 
 ### 6. `benchmark` (Direct Beam Tracker: Real Cadence, VRAM & GPU Power)
-Dedicated performance, memory, and wall-power analysis for Kotekan's upstream `cudaDirectBeamTracker`:
+Dedicated performance, memory, and wall-power analysis for Kotekan's upstream `cudaDirectBeamTracker`.
+`charts_sim.py benchmark` estimates cadence, VRAM and power from a model of the tracker. To measure
+them on the GPU, run `python test_charts/sim/benchmark.py --hardware-matrix`, which runs
+`build/test_charts/benchmark_direct_beam_tracker`. The normal build skips that program; build it
+first with `cmake --build build --target benchmark_direct_beam_tracker`.
 ```bash
 # Benchmark across array scales on target GPU (e.g. RTX 4090):
 python test_charts/charts_sim.py benchmark \
@@ -227,4 +222,12 @@ python -m unittest discover -s test_charts/tests
 python -m unittest test_charts/tests/test_constants_parity.py
 python -m unittest test_charts/tests/test_charts_sim.py
 python -m unittest test_charts/tests/test_live_control_cli.py
+```
+
+The CUDA test and benchmark programs in `test_charts/*.cpp` are not part of the default
+build. Build one by target name, then run it from `build/test_charts/`:
+
+```bash
+cmake --build build --target test_bislc_suite
+build/test_charts/test_bislc_suite
 ```

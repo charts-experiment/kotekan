@@ -80,7 +80,8 @@ from someone who knows that part, and a test on the node before release.
 
 ### Conventions you must not break
 - **Antenna indexing:** kotekan raw element `r = N-1-a` for CHARTS antenna `a`. Raw element `r` = receiver `r//2`, pol `r%2`.
-- **Visibility convention:** `V_ab = x_a · conj(x_b)`, lower triangle, baseline index `a(a+1)/2 + b` with `a >= b`.
+- **Sign convention:** the correlator stores `S_ab = Σ x_a · conj(x_b)`, with x the byte decoded real = high nibble, and x ∝ exp(+i k p·ŝ). Analysis works with v = conj(x). Conjugate once, where raw data are read, and nowhere else. Details in `charts/SIGN_CONVENTION.md`.
+- **Baseline index:** lower triangle, baseline index `a(a+1)/2 + b` with `a >= b`.
 - **Frequency shards:** 672 channels split into 2 × 336 (`freq_offset` / `coarse_freq_start` = 0 and 336).
 - **Voltages:** 4+4 bit complex. Correlator output int32, accumulated in int64.
 - **GPU stage & REST paths:** Declare every `cudaProcess` stage as `gpu_<N>` directly under `gpu:` (`/gpu/gpu_0`, `/gpu/gpu_1`), with `gpu.profiling: true` on production configs, so `/gpu_profile/gpu/gpu_<N>` and `/trackers` paths stay uniform across nodes and sites (`charts/ci/validate_charts_configs.py` enforces `/gpu/gpu_<N>`).
@@ -164,7 +165,7 @@ flowchart LR
 
 ### Invariants and differences from `next`
 - **Always in sync or ahead of `kotekan_charts_next`**: Any update or merge into `kotekan_charts_next` should be merged promptly into `kotekan_charts_trillium`. It must never lag behind `next`.
-- **Slurm testing scripts**: Houses all Slurm batch launchers under `test_charts/slurm/` (e.g. `submit_10tb_correlator_campaign.slurm`, `submit_build_and_test.slurm`, `submit_direct_beam_tracker_benchmark.slurm`, `trillium_pipeline.slurm`, and `submit_sequential.sh`). These scripts exist only on this branch to keep `next` minimal.
+- **Slurm testing scripts**: Houses all Slurm batch launchers under `test_charts/slurm/` (e.g. `submit_build_and_test.slurm`, `submit_direct_beam_tracker_benchmark.slurm`, `trillium_pipeline.slurm`, and `submit_sequential.sh`). These scripts exist only on this branch to keep `next` minimal.
 - **Cluster build adaptations**: Configured and adapted to compile within Trillium's environment (cluster modules, toolchains, and dynamic CUDA compute capabilities targeting the host cluster GPUs rather than hardcoded architectures).
 
 ### Keeping `kotekan_charts_trillium` in sync

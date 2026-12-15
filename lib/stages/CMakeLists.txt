@@ -38,6 +38,8 @@ add_library(
     streamSingleDishVDIF.cpp
     accumulate.cpp
     chartsAccumulate.cpp
+    chartsKltSpatialFilterStage.cpp
+    chartsTraceabilityMetadataStage.cpp
     chartsMVDRBeams.cpp
     chartsFEngineSim.cpp
     bufferStatus.cpp
@@ -58,6 +60,7 @@ add_library(
     basebandReadout.cpp
     chartsBasebandReadout.cpp
     chartsTriggeredBasebandReadout.cpp
+    chartsTriggeredRawWrite.cpp
     chartsBasebandAntennaSelect.cpp
     chartsBasebandCaptureSelect.cpp
     BasebandWriter.cpp

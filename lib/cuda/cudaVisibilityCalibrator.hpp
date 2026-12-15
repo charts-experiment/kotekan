@@ -28,7 +28,10 @@ void launch_apply_visibility_calibration(const int32_t* d_correlation, int32_t* 
 /**
  * @class cudaVisibilityCalibrator
  * @brief Multiplies the int32 complex visibilities produced by cudaCorrelatorAstron, in place,
- *        by a precomputed complex64 table of 1 / (g_i * conj(g_j)).
+ *        by a precomputed complex64 table of 1 / (conj(g_Y) * g_X).
+ *
+ * Each stored product is S = sum x_Y * conj(x_X), Y and X being its two raw elements, and g are
+ * the format-2 gains of charts-utils, which apply to conj(x). See charts/SIGN_CONVENTION.md.
  *
  * The table is built offline by charts-utils (scripts/kotekan_vis_calibrator.py) in the same
  * layout as the correlator output, [freq][block][pol_a][pol_b], and loaded from a .npy file at

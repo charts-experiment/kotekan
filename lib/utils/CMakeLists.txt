@@ -39,7 +39,9 @@ add_library(
     geoUtil.cpp
     beamUtil.cpp
     pfbPrototype.cpp
-    chartsMvdr.cpp)
+    chartsMvdr.cpp
+    chartsFastSlowBridge.cpp
+    chartsKltSpatialFilter.cpp)
 
 target_link_libraries(
     kotekan_utils

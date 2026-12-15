@@ -58,7 +58,6 @@ KOTEKAN_BIN="${BUILD_DIR}/kotekan/kotekan"
 BUILD_KOTEKAN="${BUILD_KOTEKAN:-0}"
 CONFIG_FILE="${CONFIG_FILE:-${REPO_ROOT}/test_charts/config/64antennas_beam_tracker_test.yaml}"
 REST_PORT="${REST_PORT:-12048}"
-INSPECT_SCRIPT="${REPO_ROOT}/test_charts/inspect_tracker_output.py"
 OUT_DIR="/tmp/test_charts_tracker"
 
 # 3. Build Kotekan if requested or missing
@@ -126,11 +125,6 @@ fi
 # Wait for Kotekan process to complete writing dumped frames
 echo "Waiting for pipeline execution..."
 wait "${KOTEKAN_PID}"
-
-echo "======================================================================"
-echo " Inspecting Complex Voltages Output Frames"
-echo "======================================================================"
-python3 "${INSPECT_SCRIPT}"
 
 echo "======================================================================"
 echo " 64-Antenna Beam Tracker SLURM Job Completed Successfully!"

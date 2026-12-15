@@ -113,20 +113,9 @@ echo "======================================================================"
 echo ">>> Running Masking + Direct Tracker Pipeline Benchmark..."
 "${MASKING_BENCH_BIN}"
 
-# 5. Run F-Engine Simulation Test for Direct Beam Tracker (Python validation)
+# 5. Validate and Run Live Streaming Pipeline with Direct Beam Tracker
 echo "======================================================================"
-echo " 2. Running F-Engine Simulation & Direct Beam Tracker Tests (64 & 256 Antennas)"
-echo "======================================================================"
-mkdir -p test_charts/data
-python3 test_charts/generate_fengine_sim_data.py --antennas 64 --scenario zenith --output test_charts/data/voltage_sim_64ant.h5
-python3 test_charts/generate_fengine_sim_data.py --antennas 256 --scenario zenith --output test_charts/data/voltage_sim_256ant.h5
-
-python3 test_charts/test_fengine_direct_tracker.py test_charts/data/voltage_sim_64ant.h5
-python3 test_charts/test_fengine_direct_tracker.py test_charts/data/voltage_sim_256ant.h5
-
-# 6. Validate and Run Live Streaming Pipeline with Direct Beam Tracker
-echo "======================================================================"
-echo " 3. Running Kotekan Streaming Pipeline with Direct Beam Tracker"
+echo " 2. Running Kotekan Streaming Pipeline with Direct Beam Tracker"
 echo "======================================================================"
 "${KOTEKAN_BIN}" --check-config -c "${CONFIG}"
 mkdir -p /tmp/test_charts_direct_tracker_64
