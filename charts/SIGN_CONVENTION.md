@@ -75,12 +75,17 @@ These are the only places where a conjugate belongs.
     `int4x2_real_high_nibble: true` would give x and mirrored beams with the same weights.
   - Gains: with `conjugate_gains: false` (the default and every config) the correctors are those of
     format-2 gains: 1/g (`inverse`), conj(g)/|g| (`phase_only`) or conj(g) (`matched`), all with the
-    phase of 1/g. This is right.
-  - Open item: the configs load `charts/config/gains/gains_sun_transit_1027_interp.npy`, solved
-    before format 2 existed. It holds conj(g), so with `conjugate_gains: false` each antenna keeps a
-    phase error of 2·arg g. Re-solve it (or conjugate it once and commit it as format 2) before
-    relying on the tracker's coherent gain.
-  - The recorded beams are i·B; coherent dedispersion of them uses sign −1, as for v.
+    phase of 1/g. This is right. The tracker and KLT configs load
+    `charts/config/gains/gains_sun_20261202_672x64.npy` as a format-2 placeholder (from the
+    2026-12-02 15-input array `[0..7, 32..38]`, matching
+    `gains_sun_20261202T172651_20261202T173249.npz`); the older `gains_sun_transit_1027_*.npy`
+    files remain only for the legacy loader unit tests.
+  - Open item (#78 task 1): `gains_sun_20261202_672x64.npy` predates the 12-08 C0/C1 swap
+    (inputs 32/33), the 12-11 22-antenna expansion (missing inputs 8, 9, 12, 13, 42, 43, 45, 46),
+    and the 12-11/12-13 RFSoC restarts, so it will not phase the current array. Re-solve on the
+    first Sun transit after Kotekan comes back.
+  - The recorded beams (`complex64`, `fp16`, `int8x2`, or `int4x2` with low nibble = real, high
+    nibble = imag) are i·B; coherent dedispersion of them uses sign −1, as for v.
 - MVDR (`chartsMvdr`, `chartsMVDRBeams`) follows this convention: R = conj(S), gains loaded
   without conjugation (`conjugate_gains: false`) and removed as G⁻¹ R G⁻ᴴ, steering vector
   d = exp(−i k p·ŝ0). It has not run on sky data.

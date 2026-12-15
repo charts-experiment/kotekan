@@ -1,9 +1,9 @@
 ---
 # ==============================================================================
-# CHARTS 64-Antenna DPDK -> 1-Beam Direct Tracker: Fixed Zenith, Calibrated (corr_1113)
+# CHARTS 64-Antenna DPDK -> 1-Beam Direct Tracker: Fixed Zenith, Calibrated
 # ==============================================================================
 # - One stationary beam at zenith (l0 = m0 = 0, n0 = 1); no celestial target set.
-# - Frequency-dependent complex gains: /data/calibration/corr_1113/gains_corr_1113_0_4_32_36_freqflt_672x64.npy
+# - Frequency-dependent complex gains: charts/config/gains/gains_sun_20261202_672x64.npy (format-2 placeholder; re-solve after restart, #78)
 # - Fitted antenna positions: /data/calibration/sun_1104/positions_1104_sunfit.npy
 # - Active Antennas: [0, 4, 32, 36] with dynamic auto-masking + RFI mitigation.
 # - Records true ~1.024 s integrated beam power (chartsAccumulate float32 average
@@ -344,7 +344,7 @@ gpu:
           normalize_weights: true
           beam_tile_size: 4
           enable_cuda_graph: false
-          gains_file: /data/calibration/corr_1113/gains_corr_1113_0_4_32_36_freqflt_672x64.npy
+          gains_file: charts/config/gains/gains_sun_20261202_672x64.npy # Format-2 placeholder (12-02 15-ant); re-solve after restart (#78)
           gain_weight_mode: "phase_only"
           conjugate_gains: false
           min_gain_amp: 0.3
@@ -449,7 +449,7 @@ gpu:
           normalize_weights: true
           beam_tile_size: 4
           enable_cuda_graph: false
-          gains_file: /data/calibration/corr_1113/gains_corr_1113_0_4_32_36_freqflt_672x64.npy
+          gains_file: charts/config/gains/gains_sun_20261202_672x64.npy # Format-2 placeholder (12-02 15-ant); re-solve after restart (#78)
           gain_weight_mode: "phase_only"
           conjugate_gains: false
           min_gain_amp: 0.3
