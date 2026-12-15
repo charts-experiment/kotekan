@@ -39,7 +39,7 @@ Decided 2026-12-14. It applies to every stage and script that reads CHARTS volta
 | Geometric model | R_ab ∝ exp(−i k (p_a − p_b)·ŝ) (`charts_utils.cal.coordinates.geometric_visibility_phase`) |
 | Gains | v_obs,a = g_a·v_a, so R_obs,ab = g_a·conj(g_b)·R_ab. Gain files have `format_version` 2. |
 | Beam towards ŝ0 | B = Σ_a exp(+i k p_a·ŝ0)·v_a / g_a |
-| Coherent dedispersion of v | sign −1 (`pulsar_fold_baseband.py --dd-sign -1`; +1 doubles the smearing on Vela) |
+| Coherent dedispersion of v | sign −1: the filter for v is conj(H_x(−f)), both the in-channel axis and the phase reversed (`charts_utils.pulsar.fold.coherent_dedisperse` and `charts_utils.core.beam_tracker.dedisperse_coherent`, default −1; `--dd-sign -1`; +1 doubles the smearing on Vela) |
 
 ## Conversions
 
@@ -50,7 +50,7 @@ These are the only places where a conjugate belongs.
 | byte | v | decode x (real = high nibble), then conjugate |
 | byte, decoded with real = low nibble | v | that decode gives i·conj(x) = i·v. The common factor i cancels in visibilities and powers, but not in absolute phases. |
 | stored S | R | R = conj(S) (`charts_utils.core.io.corr_from_astron_storage`) |
-| HDF5 baseband | v | conjugate on read |
+| HDF5 baseband, raw dumps | v | conjugate on read (`charts_utils.core.io.fengine_voltage`, used by `BasebandReader` and `RawBasebandReader`) |
 | gain g (format 2) | gain of x | conj(g). On the GPU, S_ab is calibrated by dividing by conj(g_a)·g_b. That is the `cudaVisibilityCalibrator` table 1/(conj(g_Y)·g_X) built from format-2 gains. |
 
 ## Rules
@@ -63,9 +63,29 @@ These are the only places where a conjugate belongs.
 
 ## Status of existing code (2026-12-14)
 
-- charts-utils follows this convention: the GPU loaders, the HDF5 scripts (`cal_pipeline_h5.py`, `plot_multiphase.py`, `plot_visibility_pair.py`) and the pulsar fold (`lut_tables`).
+- charts-utils follows this convention. Its notation is the one of this document. The baseband
+  readers return v through `fengine_voltage`, the only function that conjugates decoded bytes, so
+  scripts use `block.voltages` as they are; `lut_tables` conjugates inside each table entry; the
+  GPU loaders return R = conj(S).
 - `cudaVisibilityCalibrator` is consistent with format-2 gains.
-- The direct beam tracker (`cudaDirectBeamTracker`), the KLT spatial filter (`chartsKltSpatialFilter`) and the MVDR (`chartsMvdr`) were written by other developers and have not been reviewed against this document. Their owners will align them. Until then, don't assume they follow it.
+- Direct beam tracker (`cudaDirectBeamTracker`):
+  - Samples: with `int4x2_real_high_nibble: false` (the default and every config) it reads the low
+    nibble as real and gets i·v, already in the analysis convention. Its steering phase
+    exp(+i k p·ŝ0) is the beam of the table above, so it points at ŝ0. Setting
+    `int4x2_real_high_nibble: true` would give x and mirrored beams with the same weights.
+  - Gains: with `conjugate_gains: false` (the default and every config) the correctors are those of
+    format-2 gains: 1/g (`inverse`), conj(g)/|g| (`phase_only`) or conj(g) (`matched`), all with the
+    phase of 1/g. This is right.
+  - Open item: the configs load `charts/config/gains/gains_sun_transit_1027_interp.npy`, solved
+    before format 2 existed. It holds conj(g), so with `conjugate_gains: false` each antenna keeps a
+    phase error of 2·arg g. Re-solve it (or conjugate it once and commit it as format 2) before
+    relying on the tracker's coherent gain.
+  - The recorded beams are i·B; coherent dedispersion of them uses sign −1, as for v.
+- MVDR (`chartsMvdr`, `chartsMVDRBeams`) follows this convention: R = conj(S), gains loaded
+  without conjugation (`conjugate_gains: false`) and removed as G⁻¹ R G⁻ᴴ, steering vector
+  d = exp(−i k p·ŝ0). It has not run on sky data.
+- The KLT spatial filter (`chartsKltSpatialFilter`) loads gains through the same loader with the
+  same default; the rest of it has not been reviewed against this document.
 - Open item: the `cudaShuffleAstron` kernel rewritten in PR #65 has not been checked bit for bit against baseband. Earlier kernels were.
 
 ## CHORD kernels (baseband beamformer, upchannelizer, FRB beamformer)
