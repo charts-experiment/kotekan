@@ -165,7 +165,7 @@ flowchart LR
 
 ### Invariants and differences from `next`
 - **Always in sync or ahead of `kotekan_charts_next`**: Any update or merge into `kotekan_charts_next` should be merged promptly into `kotekan_charts_trillium`. It must never lag behind `next`.
-- **Slurm testing scripts**: Houses all Slurm batch launchers under `test_charts/slurm/` (e.g. `submit_10tb_correlator_campaign.slurm`, `submit_build_and_test.slurm`, `submit_direct_beam_tracker_benchmark.slurm`, `trillium_pipeline.slurm`, and `submit_sequential.sh`). These scripts exist only on this branch to keep `next` minimal.
+- **Slurm testing scripts**: Houses all Slurm batch launchers under `test_charts/slurm/` (e.g. `submit_build_and_test.slurm`, `submit_direct_beam_tracker_benchmark.slurm`, `trillium_pipeline.slurm`, and `submit_sequential.sh`). These scripts exist only on this branch to keep `next` minimal.
 - **Cluster build adaptations**: Configured and adapted to compile within Trillium's environment (cluster modules, toolchains, and dynamic CUDA compute capabilities targeting the host cluster GPUs rather than hardcoded architectures).
 
 ### Keeping `kotekan_charts_trillium` in sync
