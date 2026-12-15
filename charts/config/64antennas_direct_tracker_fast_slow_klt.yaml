@@ -391,7 +391,7 @@ gpu:
           spacing_m: 0.6
           taper_type: "none"
           custom_antenna_positions: *charts_custom_antenna_positions
-          gains_file: "charts/config/gains/gains_sun_transit_1027_64ant.npy"  # Same-session Solar cal (672x64 .npy); update before live runs
+          gains_file: "charts/config/gains/gains_sun_20261202_672x64.npy"  # Format-2 placeholder (12-02 15-ant); re-solve after restart (#78)
           antenna_order: "descending"
           int4x2_real_high_nibble: false
           max_beams: 8
@@ -553,7 +553,7 @@ gpu:
           spacing_m: 0.6
           taper_type: "none"
           custom_antenna_positions: *charts_custom_antenna_positions
-          gains_file: "charts/config/gains/gains_sun_transit_1027_64ant.npy"  # Same-session Solar cal (672x64 .npy); update before live runs
+          gains_file: "charts/config/gains/gains_sun_20261202_672x64.npy"  # Format-2 placeholder (12-02 15-ant); re-solve after restart (#78)
           antenna_order: "descending"
           int4x2_real_high_nibble: false
           max_beams: 8
@@ -650,7 +650,7 @@ klt_spatial_filter_0:
     spacing_m: 0.6
     antenna_order: "descending"
     custom_antenna_positions: *charts_custom_antenna_positions
-    gains_file: "charts/config/gains/gains_sun_transit_1027_64ant.npy"
+    gains_file: "charts/config/gains/gains_sun_20261202_672x64.npy"  # Format-2 placeholder (12-02 15-ant); re-solve after restart (#78)
     gains_first_channel: 0
     conjugate_gains: false
     tracker_rest_prefix: "/direct_tracker"
@@ -684,7 +684,7 @@ klt_spatial_filter_1:
     spacing_m: 0.6
     antenna_order: "descending"
     custom_antenna_positions: *charts_custom_antenna_positions
-    gains_file: "charts/config/gains/gains_sun_transit_1027_64ant.npy"
+    gains_file: "charts/config/gains/gains_sun_20261202_672x64.npy"  # Format-2 placeholder (12-02 15-ant); re-solve after restart (#78)
     gains_first_channel: 336
     conjugate_gains: false
     tracker_rest_prefix: "/direct_tracker"

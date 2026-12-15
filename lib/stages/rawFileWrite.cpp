@@ -57,6 +57,7 @@ rawFileWrite::rawFileWrite(Config& config, const std::string& unique_name,
     _skip_zero_frames = config.get_default<bool>(unique_name, "skip_zero_frames", false);
     _continue_numbering = config.get_default<bool>(unique_name, "continue_numbering", false);
     _compact_metadata = config.get_default<bool>(unique_name, "compact_metadata", false);
+    _drop_page_cache = config.get_default<bool>(unique_name, "drop_page_cache", false);
     // Opt-in escape from the NDArray refusal below. The refusal exists because the frame
     // descriptor is set dynamically and is not written to the file, so a reader cannot
     // recover the shape from the file alone. That is no hazard when the shape is fixed and
@@ -277,6 +278,9 @@ void rawFileWrite::main_thread() {
         frame_ctr++;
 
         if (frame_ctr == _num_frames_per_file) {
+            if (_drop_page_cache) {
+                (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            }
             if (close(fd) == -1) {
                 ERROR("Cannot close file {:s}", full_path);
             } else {
@@ -311,6 +315,9 @@ void rawFileWrite::main_thread() {
     }
 
     if (isFileOpen) {
+        if (_drop_page_cache) {
+            (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
         if (close(fd) == -1) {
             ERROR("Cannot close file {:s}", full_path);
         } else {

@@ -30,6 +30,67 @@ enum class DirectInputFormat : uint8_t {
     INT4X2_SWAPPED = 2             // CHARTS RFSoC two's complement: high nibble = real, low nibble = imag
 };
 
+enum class DirectOutputFormat : int {
+    COMPLEX64 = 0, // float2 (8 B/sample)
+    FP16 = 1,      // __half2 (4 B/sample)
+    INT8X2 = 2,    // char2: int8 real + int8 imag, symmetric [-127, 127] (2 B/sample)
+    INT4X2 = 3     // uint8: low nibble = signed int4 real [-7, 7], high nibble = signed int4 imag [-7, 7] (1 B/sample)
+};
+
+inline DirectOutputFormat parse_output_format(const std::string& s) {
+    if (s == "complex64" || s == "fp32" || s == "float32")
+        return DirectOutputFormat::COMPLEX64;
+    if (s == "fp16" || s == "complex32" || s == "half" || s == "float16")
+        return DirectOutputFormat::FP16;
+    if (s == "int8x2" || s == "int8" || s == "int8+8")
+        return DirectOutputFormat::INT8X2;
+    if (s == "int4x2" || s == "int4" || s == "int4+4")
+        return DirectOutputFormat::INT4X2;
+    throw std::invalid_argument("Unknown DirectOutputFormat: '" + s
+                                + "' (expected complex64, fp16, int8x2, or int4x2)");
+}
+
+inline const char* output_format_to_string(DirectOutputFormat fmt) {
+    switch (fmt) {
+        case DirectOutputFormat::COMPLEX64:
+            return "complex64";
+        case DirectOutputFormat::FP16:
+            return "fp16";
+        case DirectOutputFormat::INT8X2:
+            return "int8x2";
+        case DirectOutputFormat::INT4X2:
+            return "int4x2";
+        default:
+            return "complex64";
+    }
+}
+
+inline std::size_t output_format_sample_bytes(DirectOutputFormat fmt) {
+    switch (fmt) {
+        case DirectOutputFormat::COMPLEX64:
+            return 8U;
+        case DirectOutputFormat::FP16:
+            return 4U;
+        case DirectOutputFormat::INT8X2:
+            return 2U;
+        case DirectOutputFormat::INT4X2:
+            return 1U;
+        default:
+            return 8U;
+    }
+}
+
+inline float default_output_scale(DirectOutputFormat fmt) {
+    switch (fmt) {
+        case DirectOutputFormat::INT4X2:
+            return 0.6f;
+        case DirectOutputFormat::INT8X2:
+            return 0.05f;
+        default:
+            return 1.0f;
+    }
+}
+
 enum class DirectBeamformerMode : int {
     DIRECT = 0,       // Arbitrary tracked sky directions (FP32 FMA / Tensor Core WMMA)
     FFT_2D_ALLSKY = 1 // Separable 2D factorized 8x8 (64) or 16x16 (256) stationary all-sky FFT
@@ -403,6 +464,15 @@ void launch_direct_beamformer_fp16(
     std::size_t n_pol = 1, DirectPolLayout pol_layout = DirectPolLayout::INTERLEAVED,
     DirectInputFormat input_format = DirectInputFormat::INT4X2, bool enable_tensor_core = true);
 
+void launch_direct_beamformer_formatted(
+    const int4x2_t* d_packed, const float2* d_weights, const float2* d_step_weights,
+    void* d_voltages_out, std::size_t n_time, std::size_t n_freq, std::size_t n_ant,
+    std::size_t num_active_beams, std::size_t max_beams_stride, std::size_t time_chunk_size = 256,
+    std::size_t time_unroll = 4, std::size_t beam_tile_size = 4, cudaStream_t stream = nullptr,
+    std::size_t n_pol = 1, DirectPolLayout pol_layout = DirectPolLayout::INTERLEAVED,
+    DirectInputFormat input_format = DirectInputFormat::INT4X2, bool enable_tensor_core = true,
+    DirectOutputFormat output_format = DirectOutputFormat::COMPLEX64, float output_scale = 1.0f);
+
 inline void launch_direct_beamformer(const int4x2_t* d_packed, const float2* d_weights,
                                      float2* d_voltages, std::size_t n_time, std::size_t n_freq,
                                      std::size_t n_ant, std::size_t num_active_beams,
@@ -555,8 +625,19 @@ void launch_reduce_beam_power_fp16(const void* d_voltages_fp16, float* d_power, 
                                    std::size_t n_pol = 1, const std::uint8_t* d_rfi_mask = nullptr,
                                    std::size_t chunk_size = 256);
 
+void launch_reduce_beam_power_formatted(
+    const void* d_voltages, float* d_power, std::size_t n_time, std::size_t n_freq,
+    std::size_t active_beams, std::size_t max_beams_stride, cudaStream_t stream = nullptr,
+    std::size_t n_pol = 1, const std::uint8_t* d_rfi_mask = nullptr, std::size_t chunk_size = 256,
+    DirectOutputFormat output_format = DirectOutputFormat::COMPLEX64, float output_scale = 1.0f);
+
 void launch_convert_complex64_to_complex32(const float2* d_in, void* d_out_fp16,
                                            std::size_t n_elements, cudaStream_t stream = nullptr);
+
+void launch_convert_complex64_to_output_format(const float2* d_in, void* d_out,
+                                               std::size_t n_elements,
+                                               DirectOutputFormat output_format, float output_scale,
+                                               cudaStream_t stream = nullptr);
 
 void launch_direct_beamformer_power_only(
     const int4x2_t* d_packed, const float2* d_weights, const float2* d_step_weights,

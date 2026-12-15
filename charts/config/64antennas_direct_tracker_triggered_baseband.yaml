@@ -267,11 +267,10 @@ gpu:
           time_unroll: 4
           beam_tile_size: 4
           enable_cuda_graph: false
-          gains_file: charts/config/gains/gains_sun_transit_1027_interp.npy
+          gains_file: charts/config/gains/gains_sun_20261202_672x64.npy # Format-2 placeholder (12-02 15-ant); re-solve after restart (#78)
           gain_weight_mode: "phase_only"
           conjugate_gains: false
           min_gain_amp: 0.3
-          gains_antennas: [0, 5, 32, 37]
           site_lat_deg: -33.4211146
           site_lon_deg: -70.8634710
           site_alt_m: 458.0
@@ -312,11 +311,10 @@ gpu:
           time_unroll: 4
           beam_tile_size: 4
           enable_cuda_graph: false
-          gains_file: charts/config/gains/gains_sun_transit_1027_interp.npy
+          gains_file: charts/config/gains/gains_sun_20261202_672x64.npy # Format-2 placeholder (12-02 15-ant); re-solve after restart (#78)
           gain_weight_mode: "phase_only"
           conjugate_gains: false
           min_gain_amp: 0.3
-          gains_antennas: [0, 5, 32, 37]
           site_lat_deg: -33.4211146
           site_lon_deg: -70.8634710
           site_alt_m: 458.0
