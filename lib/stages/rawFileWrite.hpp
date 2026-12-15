@@ -37,6 +37,11 @@
  * @conf create_base_dir    Bool. Create base_dir and its parents at construction. Default
  *                          false, in which case a missing base_dir fails at the first write,
  *                          or at start with continue_numbering.
+ * @conf compact_metadata   Bool. Write a 24-byte compact metadata header containing
+ *                          (frame_counter, fpga_seq_num, time0_fpga) at the standard
+ *                          chartsMetadata offsets (8 and size-8) instead of the full
+ *                          serialized metadata struct. Reduces per-frame header overhead
+ *                          on small high-cadence frames (e.g. beam power). Default false.
  *
  * @par Metrics
  * @metric kotekan_rawfilewrite_write_time_seconds
@@ -70,6 +75,7 @@ private:
     uint32_t _skip_frames = 0;
     uint32_t _write_every_n_frames = 1;
     bool _skip_zero_frames = false;
+    bool _compact_metadata = false;
 };
 
 #endif

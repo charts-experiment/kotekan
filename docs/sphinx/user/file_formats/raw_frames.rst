@@ -42,7 +42,10 @@ frame's size prefix in turn.
 Configuration: ``base_dir``, ``file_name``, ``file_ext`` (all required);
 ``num_frames_per_file`` (default 1); ``exit_after_n_files`` (default 0 =
 unlimited); ``prefix_hostname`` (default true); ``continue_numbering``
-(default false); ``create_base_dir`` (default false).
+(default false); ``create_base_dir`` (default false); ``compact_metadata``
+(default false; when true and the serialized metadata is at least 24 bytes,
+writes a 24-byte header preserving ``frame_counter`` at offset 0,
+``fpga_seq_num`` at offset 8, and ``time0_fpga`` in the last 8 bytes).
 
 nDiskFileWrite
 ==============

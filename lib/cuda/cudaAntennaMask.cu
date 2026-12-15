@@ -11,9 +11,9 @@ namespace kotekan {
 // Device Helpers (Fast Branchless Bitfield Extraction)
 // ============================================================================
 
-template <bool SWAPPED_WITH_OFFSET = false>
+template <DirectInputFormat INPUT_FMT = DirectInputFormat::INT4X2>
 __device__ __forceinline__ void decode_int4x2_fast(std::uint32_t byte_val, int& re, int& im) {
-    if constexpr (SWAPPED_WITH_OFFSET) {
+    if constexpr (INPUT_FMT == DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET) {
 #if defined(__CUDA_ARCH__)
         asm("bfe.u32 %0, %1, 4, 4;" : "=r"(re) : "r"(byte_val));
         asm("bfe.u32 %0, %1, 0, 4;" : "=r"(im) : "r"(byte_val));
@@ -22,6 +22,14 @@ __device__ __forceinline__ void decode_int4x2_fast(std::uint32_t byte_val, int& 
 #else
         re = static_cast<int>((byte_val >> 4) & 0x0Fu) - 8;
         im = static_cast<int>(byte_val & 0x0Fu) - 8;
+#endif
+    } else if constexpr (INPUT_FMT == DirectInputFormat::INT4X2_SWAPPED) {
+#if defined(__CUDA_ARCH__)
+        asm("bfe.s32 %0, %1, 4, 4;" : "=r"(re) : "r"(byte_val));
+        asm("bfe.s32 %0, %1, 0, 4;" : "=r"(im) : "r"(byte_val));
+#else
+        re = (static_cast<int>(byte_val) << 24) >> 28;
+        im = (static_cast<int>(byte_val) << 28) >> 28;
 #endif
     } else {
 #if defined(__CUDA_ARCH__)
@@ -38,7 +46,7 @@ __device__ __forceinline__ void decode_int4x2_fast(std::uint32_t byte_val, int& 
 // Multi-Moment Coalesced Inspection Kernel
 // ============================================================================
 
-template <int BLOCK_ANT, int BLOCK_SPEC, bool SWAPPED_WITH_OFFSET = false>
+template <int BLOCK_ANT, int BLOCK_SPEC, DirectInputFormat INPUT_FMT = DirectInputFormat::INT4X2>
 __global__ void __launch_bounds__(512, 2)
 inspect_antenna_moments_kernel(
     const std::uint8_t* __restrict__ raw_bytes,
@@ -70,7 +78,7 @@ inspect_antenna_moments_kernel(
         const std::uint32_t byte_val = __ldg(&raw_bytes[s * n_elem + ant]);
 
         int re, im;
-        decode_int4x2_fast<SWAPPED_WITH_OFFSET>(byte_val, re, im);
+        decode_int4x2_fast<INPUT_FMT>(byte_val, re, im);
 
         const int r2 = re * re;
         const int i2 = im * im;
@@ -249,7 +257,7 @@ __global__ void inject_faults_coalesced_kernel(
 // Launch Wrappers
 // ============================================================================
 
-void launch_inspect_antenna_moments(
+void launch_inspect_antenna_moments_fmt(
     const int4x2_t* __restrict__ d_voltages,
     AntennaRawStats* __restrict__ d_raw_stats,
     float* __restrict__ d_antenna_powers,
@@ -259,7 +267,7 @@ void launch_inspect_antenna_moments(
     std::size_t n_elem,
     std::size_t sample_stride,
     cudaStream_t stream,
-    bool is_swapped_withoffset)
+    DirectInputFormat input_format)
 {
     const std::size_t total_spectra = n_time * n_freq;
     if (total_spectra == 0 || n_elem == 0) return;
@@ -282,7 +290,7 @@ void launch_inspect_antenna_moments(
     constexpr unsigned int NUM_BLOCKS = 256;
 
     auto dispatch_kernel = [&](auto fmt_tag) {
-        constexpr bool F_O = decltype(fmt_tag)::value;
+        constexpr DirectInputFormat F_O = decltype(fmt_tag)::value;
         if (n_elem <= 32) {
             const dim3 block(32, 8);
             inspect_antenna_moments_kernel<32, 8, F_O><<<NUM_BLOCKS, block, 0, stream>>>(
@@ -311,10 +319,16 @@ void launch_inspect_antenna_moments(
         }
     };
 
-    if (is_swapped_withoffset) {
-        dispatch_kernel(std::true_type{});
+    if (input_format == DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET) {
+        dispatch_kernel(
+            std::integral_constant<DirectInputFormat,
+                                   DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET>{});
+    } else if (input_format == DirectInputFormat::INT4X2_SWAPPED) {
+        dispatch_kernel(
+            std::integral_constant<DirectInputFormat, DirectInputFormat::INT4X2_SWAPPED>{});
     } else {
-        dispatch_kernel(std::false_type{});
+        dispatch_kernel(
+            std::integral_constant<DirectInputFormat, DirectInputFormat::INT4X2>{});
     }
 }
 
@@ -415,7 +429,7 @@ void launch_inject_faults(
         d_fault_types, total_spectra, n_ant, seed);
 }
 
-template <bool SWAPPED_WITH_OFFSET = false>
+template <DirectInputFormat INPUT_FMT = DirectInputFormat::INT4X2>
 __global__ void __launch_bounds__(64, 4)
 inspect_channel_coherence_kernel(
     const std::uint8_t* __restrict__ raw_bytes,
@@ -462,7 +476,7 @@ inspect_channel_coherence_kernel(
         if (a < n_elem) {
             const std::size_t offset = (t * n_freq + f) * n_elem + a;
             const std::uint32_t byte_val = __ldg(&raw_bytes[offset]);
-            decode_int4x2_fast<SWAPPED_WITH_OFFSET>(byte_val, re, im);
+            decode_int4x2_fast<INPUT_FMT>(byte_val, re, im);
         }
 
         const int row_non_zero = __syncthreads_or((re != 0) || (im != 0));
@@ -543,7 +557,7 @@ inspect_channel_coherence_kernel(
     }
 }
 
-void launch_inspect_channel_coherence(
+void launch_inspect_channel_coherence_fmt(
     const int4x2_t* __restrict__ d_voltages,
     float* __restrict__ d_chan_power,
     float* __restrict__ d_chan_coh,
@@ -551,18 +565,24 @@ void launch_inspect_channel_coherence(
     std::size_t n_freq,
     std::size_t n_elem,
     cudaStream_t stream,
-    bool is_swapped_withoffset)
+    DirectInputFormat input_format)
 {
     if (n_time == 0 || n_freq == 0 || n_elem == 0 || n_elem > 64) return;
     const auto* raw_bytes = reinterpret_cast<const std::uint8_t*>(d_voltages);
     const dim3 grid(static_cast<unsigned int>(n_freq));
     const dim3 block(64U);
-    if (is_swapped_withoffset) {
-        inspect_channel_coherence_kernel<true><<<grid, block, 0, stream>>>(
-            raw_bytes, d_chan_power, d_chan_coh, n_time, n_freq, n_elem);
+    if (input_format == DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET) {
+        inspect_channel_coherence_kernel<DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET>
+            <<<grid, block, 0, stream>>>(raw_bytes, d_chan_power, d_chan_coh, n_time, n_freq,
+                                         n_elem);
+    } else if (input_format == DirectInputFormat::INT4X2_SWAPPED) {
+        inspect_channel_coherence_kernel<DirectInputFormat::INT4X2_SWAPPED>
+            <<<grid, block, 0, stream>>>(raw_bytes, d_chan_power, d_chan_coh, n_time, n_freq,
+                                         n_elem);
     } else {
-        inspect_channel_coherence_kernel<false><<<grid, block, 0, stream>>>(
-            raw_bytes, d_chan_power, d_chan_coh, n_time, n_freq, n_elem);
+        inspect_channel_coherence_kernel<DirectInputFormat::INT4X2>
+            <<<grid, block, 0, stream>>>(raw_bytes, d_chan_power, d_chan_coh, n_time, n_freq,
+                                         n_elem);
     }
 }
 

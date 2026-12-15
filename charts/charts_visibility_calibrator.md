@@ -22,7 +22,7 @@ Aplicar en la GPU las gains instrumentales a las visibilities, justo después de
 - `baseline = recv_a*(recv_a+1)/2 + recv_b` con `recv_a >= recv_b` (triángulo inferior). Con 64 antenas: 32 receivers × 2 pols = 528 bloques, igual que `num_blocks`.
 - Elemento raw `r`: receiver `r//2`, pol `r%2`.
 - **Orden de antenas invertido:** la antena CHARTS `a` es el elemento raw `N-1-a` (`charts_utils/core/antenna_indices.py`).
-- Convención `V_ab = x_a · conj(x_b)`. `apply_gains` calcula `V/(g_i g_j*)`.
+- El correlador guarda `S = Σ x_Y · conj(x_X)`, con Y y X los dos elementos raw del producto. La tabla es `1/(conj(g_Y) · g_X)`, con g las gains en format 2 de charts-utils (dominio de v = conj(x)). Convención completa en `charts/SIGN_CONVENTION.md`.
 - Dos shards de frecuencia (`corr_freq_0` y `corr_freq_1`), 336 canales cada uno. La tabla es de banda completa (672 canales) y cada comando toma su rebanada con `freq_offset` (0 y 336).
 
 ## 3. Qué se implementó

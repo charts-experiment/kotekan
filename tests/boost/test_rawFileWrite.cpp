@@ -3,7 +3,9 @@
 #include "Config.hpp"                // for Config
 #include "buffer.hpp"                // for Buffer
 #include "bufferContainer.hpp"       // for bufferContainer
+#include "chartsMetadata.hpp"        // for chartsMetadata
 #include "kotekanLoggingFixture.hpp" // for kotekan_logging_fixture
+#include "metadata.hpp"              // for metadataPool
 #include "rawFileWrite.hpp"          // for rawFileWrite
 
 #include "json.hpp" // for json
@@ -16,6 +18,7 @@
 #include <set>                               // for set
 #include <stdint.h>                          // for uint32_t
 #include <stdlib.h>                          // for mkdtemp
+#include <string.h>                          // for memset
 #include <string>                            // for string
 #include <system_error>                      // for error_code
 #include <thread>                            // for sleep_for
@@ -317,4 +320,106 @@ BOOST_AUTO_TEST_CASE(test_partial_file_closed_on_stop) {
     BOOST_CHECK_EQUAL(fs::file_size(out_file), expected_bytes);
     if (fds_before > 0)
         BOOST_CHECK_EQUAL(count_open_fds(), fds_before);
+}
+
+BOOST_AUTO_TEST_CASE(test_compact_metadata) {
+    tmp_dir dir;
+    auto pool = metadataPool::create(4, sizeof(chartsMetadata), "charts_compact_pool",
+                                     "chartsMetadata");
+
+    auto run_case = [&](const char* stage_name, const char* file_name, bool compact) {
+        json cfg = writer_config(stage_name, dir.path);
+        cfg[stage_name]["file_name"] = file_name;
+        cfg[stage_name]["num_frames_per_file"] = 2;
+        cfg[stage_name]["exit_after_n_files"] = 1;
+        cfg[stage_name]["compact_metadata"] = compact;
+
+        Config config;
+        config.update_config(cfg);
+
+        Buffer buf(2, frame_size, pool, "in_buf", "standard", 0, false, false, std::vector<int>{},
+                   true);
+        buf.register_producer("test");
+        bufferContainer bc;
+        bc.add_buffer("in_buf", &buf);
+        rawFileWrite writer(config, std::string("/") + stage_name, bc);
+
+        for (uint32_t i = 0; i < 2; ++i) {
+            uint8_t* ptr = buf.wait_for_empty_frame("test", i);
+            BOOST_REQUIRE(ptr != nullptr);
+            memset(ptr, static_cast<int>(0xA0 + i), frame_size);
+            buf.allocate_new_metadata_object(i);
+            auto meta = std::dynamic_pointer_cast<chartsMetadata>(buf.get_metadata(i));
+            BOOST_REQUIRE(meta != nullptr);
+            meta->set_frame_counter(100 + i);
+            meta->set_fpga_seq_num(5000 + i * 512);
+            meta->set_time0_fpga(1796220000000000ULL + i * 1707ULL);
+            buf.mark_frame_full("test", i);
+        }
+        writer.main_thread();
+        return dir.path / (std::string(file_name) + "_0000000.dat");
+    };
+
+    chartsMetadata sample_meta;
+    const size_t full_meta_size = sample_meta.get_serialized_size();
+    const fs::path full_file = run_case("full_meta", "full", false);
+    const fs::path compact_file = run_case("compact_meta", "compact", true);
+
+    BOOST_CHECK_EQUAL(fs::file_size(full_file),
+                      2 * (sizeof(uint32_t) + full_meta_size + frame_size));
+    BOOST_CHECK_EQUAL(fs::file_size(compact_file), 2 * (sizeof(uint32_t) + 24 + frame_size));
+
+    std::ifstream in(compact_file, std::ios::binary);
+    BOOST_REQUIRE(in.is_open());
+    for (uint32_t i = 0; i < 2; ++i) {
+        uint32_t msz = 0;
+        int32_t fctr = 0;
+        int32_t pad = 0;
+        int64_t seq = 0;
+        uint64_t t0 = 0;
+        std::vector<uint8_t> payload(frame_size);
+        in.read(reinterpret_cast<char*>(&msz), sizeof(msz));
+        in.read(reinterpret_cast<char*>(&fctr), sizeof(fctr));
+        in.read(reinterpret_cast<char*>(&pad), sizeof(pad));
+        in.read(reinterpret_cast<char*>(&seq), sizeof(seq));
+        in.read(reinterpret_cast<char*>(&t0), sizeof(t0));
+        in.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(frame_size));
+        BOOST_CHECK_EQUAL(msz, 24u);
+        BOOST_CHECK_EQUAL(fctr, static_cast<int32_t>(100 + i));
+        BOOST_CHECK_EQUAL(pad, 0);
+        BOOST_CHECK_EQUAL(seq, static_cast<int64_t>(5000 + i * 512));
+        BOOST_CHECK_EQUAL(t0, 1796220000000000ULL + i * 1707ULL);
+        for (uint8_t b : payload)
+            BOOST_CHECK_EQUAL(b, static_cast<uint8_t>(0xA0 + i));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(test_fpga_spec_to_time0_us) {
+    using kotekan::charts::constants::fpga_spec_to_time0_us;
+    using kotekan::charts::constants::fpga_spectra_per_second;
+
+    // Anchor at an arbitrary non-zero spectra_count within a GPS second (mod 3 == 2).
+    const uint64_t anchor_sec = 1796200503ULL;
+    const uint64_t anchor_spectra_count = 244328ULL;
+    const uint64_t anchor_spec = 11794744320ULL;
+    const uint64_t anchor_total_specs = anchor_sec * fpga_spectra_per_second + anchor_spectra_count;
+
+    // Frame length divisible by 3 (15360 spectra = 51200 us exact): zero drift over 1000 frames.
+    const uint64_t t0 = fpga_spec_to_time0_us(anchor_spec, anchor_spec, anchor_total_specs);
+    for (uint64_t f = 0; f < 1000; ++f) {
+        const uint64_t tf =
+            fpga_spec_to_time0_us(anchor_spec + f * 15360ULL, anchor_spec, anchor_total_specs);
+        BOOST_CHECK_EQUAL(tf - t0, f * 51200ULL);
+    }
+
+    // Frame length not divisible by 3 (512 spectra = 1706.6667 us): nearest-us rounding stays
+    // within <= 0.34 us of exact rational time across 60,000 frames (102.4 s).
+    const uint64_t t_end =
+        fpga_spec_to_time0_us(anchor_spec + 60000ULL * 512ULL, anchor_spec, anchor_total_specs);
+    BOOST_CHECK_EQUAL(t_end - t0, 102400000ULL);
+
+    // Works even when computing a frame start earlier than the triggering anchor packet.
+    const uint64_t t_prev =
+        fpga_spec_to_time0_us(anchor_spec - 90ULL, anchor_spec, anchor_total_specs);
+    BOOST_CHECK_EQUAL(t0 - t_prev, 300ULL);
 }

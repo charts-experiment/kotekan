@@ -118,7 +118,7 @@ run_dtv_detector:
     gpu_0:
         kotekan_stage: cudaProcess
         gpu_id: 0
-        # same streams as the detector in config/fengine/include/dtv_chord.j2
+        # Keep detector on dedicated streams 3 and 4.
         num_cuda_streams: 5
         in_buffers:
             host_voltage_ringbuffer: host_voltage_ringbuffer

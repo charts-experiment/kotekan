@@ -133,21 +133,13 @@ python test_charts/kotekan_tracker_dashboard.py
 bash test_charts/stop_continuous_pipeline.sh
 ```
 
-### Mode B: Live 32-Antenna Online Pipeline (DPDK + RFSoC)
-Ingests live network packets over DPDK port 0, zeroes dropped samples, runs GPU beam tracking, and writes complex voltages:
+### Mode B: Live 64-Antenna Online Pipeline (DPDK + RFSoC)
+Ingests live network packets over DPDK, zeroes dropped samples and runs GPU beam tracking. DPDK needs root:
 
 ```bash
 cd ~/charts_workspace/kotekan
-source .venv/bin/activate
 
-# 1. Launch live 32-antenna tracker
-bash charts/start_32antennas_tracker.sh
-
-# Or run directly in the foreground:
-./build/kotekan/kotekan -c charts/32antennas_tracker.yaml -b 127.0.0.1:12048
-
-# 2. Monitor logs
-tail -f /tmp/kotekan_32ant_tracker.log
+sudo ./build/kotekan/kotekan -c charts/config/64antennas_direct_tracker.yaml
 ```
 
 ### Mode C: Centralized Simulation & Verification Suite (PC & Trillium)

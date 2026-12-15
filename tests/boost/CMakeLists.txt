@@ -7,6 +7,13 @@ target_link_libraries(test_chartsTriggeredBasebandReadout
 target_include_directories(test_chartsTriggeredBasebandReadout
     PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages ${CUDA_INCLUDE_DIR} ${CUDA_INCLUDE_DIRS})
 
+add_executable(test_chartsTriggeredRawWrite test_chartsTriggeredRawWrite.cpp)
+target_link_libraries(test_chartsTriggeredRawWrite
+    PRIVATE libexternal kotekan_stages kotekan_libs kotekan_utils kotekan_core
+    -Wl,--whole-archive kotekan_metadata -Wl,--no-whole-archive)
+target_include_directories(test_chartsTriggeredRawWrite
+    PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages)
+
 # Prep ourselves for compiling boost
 find_package(Boost REQUIRED COMPONENTS unit_test_framework filesystem)
 
@@ -19,6 +26,9 @@ include_directories(SYSTEM ${Boost_INCLUDE_DIRS})
 # hand the tests lib/core's headers without the compile definitions those headers branch on, e.g.
 # WITH_SSL in Config.hpp.
 link_libraries(kotekan_core_headers)
+
+add_executable(test_chartsDispersedBaseband test_chartsDispersedBaseband.cpp)
+target_link_libraries(test_chartsDispersedBaseband PRIVATE kotekan_core_headers)
 
 add_executable(test_truncate test_truncate.cpp)
 target_link_libraries(test_truncate PRIVATE kotekan_libs kotekan_utils)
@@ -499,3 +509,7 @@ target_link_libraries(test_chartsAccumulate PRIVATE kotekan_core kotekan_metadat
                                                     libexternal)
 target_include_directories(test_chartsAccumulate PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages
                                                          ${KOTEKAN_SOURCE_DIR}/lib/metadata)
+
+# test_chartsMvdr - gains loader and correlation-domain MVDR engine behind chartsMVDRBeams
+add_executable(test_chartsMvdr test_chartsMvdr.cpp)
+target_link_libraries(test_chartsMvdr PRIVATE kotekan_utils)

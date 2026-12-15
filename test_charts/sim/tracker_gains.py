@@ -39,6 +39,7 @@ def create_tracker_gains_yaml(
     buffer_depth: int = 2,
     cpu_cores: Optional[List[int]] = None,
     cuda_device: int = 0,
+    output_fp16: bool = False,
 ) -> Path:
     """Write the YAML config and return its path."""
     if not beams:
@@ -57,6 +58,8 @@ def create_tracker_gains_yaml(
         beam_lines.append(f"      source_l0{sfx}: {float(l)!r}")
         beam_lines.append(f"      source_m0{sfx}: {float(m)!r}")
     beam_str = "\n".join(beam_lines)
+    sample_bytes_sym = "sizeof_complex_half" if output_fp16 else "sizeof_complex_float"
+    fp16_line = "\n      output_fp16: true" if output_fp16 else ""
     cal = ""
     if gains_file is not None:
         cal = f'\n      gains_file: "{Path(gains_file).as_posix()}"'
@@ -80,6 +83,7 @@ samples_per_data_set: {samples_per_data_set}
 max_beams: {max_beams}
 buffer_depth: {buffer_depth}
 sizeof_complex_float: 8
+sizeof_complex_half: 4
 
 main_pool:
   kotekan_metadata_pool: chartsMetadata
@@ -97,7 +101,7 @@ network_capture_buf:
 host_formed_beams_buffer:
   kotekan_buffer: standard
   num_frames: buffer_depth
-  frame_size: samples_per_data_set * num_local_freq * max_beams * sizeof_complex_float
+  frame_size: samples_per_data_set * num_local_freq * max_beams * {sample_bytes_sym}
   numa_node: 0
   metadata_pool: main_pool
   zero_new_frames: true
@@ -133,7 +137,9 @@ gpu:
       time_chunk_size: 256
       time_unroll: 4
       beam_tile_size: 4
+      taper_type: "none"
       antenna_order: {antenna_order}
+      int4x2_real_high_nibble: false{fp16_line}
       freq_start_hz: {float(freq_start_hz):.1f}
       freq_step_hz: {float(freq_step_hz):.1f}
 {beam_str}{cal}

@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 
 namespace kotekan {
 namespace charts {
@@ -18,8 +19,24 @@ inline constexpr double two_pi = 6.283185307179586476925286766559;
 inline constexpr double adc_sampling_freq_hz = 2457.6e6;
 inline constexpr double adc_sampling_freq_mhz = 2457.6;
 inline constexpr std::size_t fpga_num_samp_fft = 8192;
+inline constexpr std::uint64_t fpga_spectra_per_second = 300'000ULL;
 inline constexpr double fpga_time_resolution_s =
     8192.0 / 2457.6e6; // ~3.3333333333333335 us ((10.0 / 3.0) * 1e-6)
+
+/// Convert an FPGA spectrum sequence number to UNIX UTC microseconds using a locked
+/// (anchor_spec, anchor_total_specs) GPS reference where 1 spectrum = 10/3 us.
+/// Rounds to the nearest integer microsecond; exact (0 us error) whenever the step
+/// from anchor_spec is divisible by 3 spectra (10 us).
+inline constexpr std::uint64_t fpga_spec_to_time0_us(std::uint64_t spec, std::uint64_t anchor_spec,
+                                                     std::uint64_t anchor_total_specs) {
+    const std::int64_t delta_specs =
+        static_cast<std::int64_t>(spec) - static_cast<std::int64_t>(anchor_spec);
+    const std::int64_t total_specs = static_cast<std::int64_t>(anchor_total_specs) + delta_specs;
+    if (total_specs <= 0) {
+        return 0;
+    }
+    return (static_cast<std::uint64_t>(total_specs) * 10ULL + 1ULL) / 3ULL;
+}
 
 // Band & Channel Specifications
 inline constexpr float charts_channel_width_hz = 300'000.0F;

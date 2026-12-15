@@ -305,6 +305,7 @@ raw_file_write_1:
 # No startup capture: POST /charts/baseband to request an interval during correlation.
 baseband_capture:
   kotekan_stage: chartsTriggeredBasebandReadout
+  cpu_affinity: [10, 11] # One copy thread per stream, off the cores shared by the other stages.
   in_bufs: [network_capture_buf_0, network_capture_buf_1]
   out_bufs: [baseband_output_buffer_0, baseband_output_buffer_1]
   freq_ids: [0, 336]
