@@ -270,6 +270,13 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
     }
     _int4x2_real_high_nibble =
         config.get_default<bool>(unique_name, "int4x2_real_high_nibble", false);
+    if (_int4x2_real_high_nibble) {
+        throw std::invalid_argument(fmt::format(
+            "{:s}: int4x2_real_high_nibble=true is rejected because reading real from the high "
+            "nibble produces x instead of i*v and mirrors formed beams under CHARTS sign "
+            "convention; omit it or set int4x2_real_high_nibble: false",
+            unique_name));
+    }
     const bool apply_calibration_gains =
         config.get_default<bool>(unique_name, "apply_calibration_gains", true);
     const auto uncalibrated_beams =

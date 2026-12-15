@@ -161,4 +161,15 @@ if(CUDAToolkit_FOUND)
         ${CMAKE_CURRENT_SOURCE_DIR}/../lib/core/errors.c)
     target_link_libraries(test_stage7_traceability_suite PRIVATE CUDA::cudart Threads::Threads)
     target_include_directories(test_stage7_traceability_suite PRIVATE ${COMMON_INCLUDE_DIRS})
+
+    # 16. Direct Beam Tracker Sign Convention & Format-2 Gains Suite
+    add_executable(
+        test_tracker_sign_convention
+        test_tracker_sign_convention.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/cuda/cudaDirectBeamTracker.cu
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/utils/chartsMvdr.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/core/kotekanLogging.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/core/errors.c)
+    target_link_libraries(test_tracker_sign_convention PRIVATE CUDA::cudart Threads::Threads)
+    target_include_directories(test_tracker_sign_convention PRIVATE ${COMMON_INCLUDE_DIRS})
 endif()

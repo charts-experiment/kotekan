@@ -72,8 +72,10 @@ const TargetInfo* lookup_target(const std::string& scenario_name) {
 }
 
 inline uint8_t pack_int4x2(int8_t real, int8_t imag) {
-    uint8_t r_nibble = static_cast<uint8_t>(real & 0x0F);
-    uint8_t i_nibble = static_cast<uint8_t>((imag & 0x0F) << 4);
+    // Live F-engine format (kotekan::int4x2): 4-bit two's complement,
+    // real in high nibble, imag in low nibble.
+    uint8_t r_nibble = static_cast<uint8_t>((real & 0x0F) << 4);
+    uint8_t i_nibble = static_cast<uint8_t>(imag & 0x0F);
     return r_nibble | i_nibble;
 }
 } // namespace
@@ -140,13 +142,13 @@ void chartsFEngineSim::main_thread() {
     INFO("chartsFEngineSim: Running target '{:s}' (RA={:.2f} deg, Dec={:.2f} deg, amp={:.2f})",
          target->name, target->ra_deg, target->dec_deg, target->nominal_amp);
 
-    // Antenna physical grid positions (8x8)
+    // Antenna physical ENU grid positions (8x8): col 0 is East edge, col 7 is West (-col * spacing)
     std::vector<double> pos_x(_num_elements), pos_y(_num_elements);
     for (int a = 0; a < _num_elements; ++a) {
         int dish = a % 64;
         int col = dish & 7;
         int row = dish >> 3;
-        pos_x[a] = col * _spacing_m;
+        pos_x[a] = -col * _spacing_m;
         pos_y[a] = row * _spacing_m;
     }
 
@@ -185,8 +187,9 @@ void chartsFEngineSim::main_thread() {
 
         // Initialize metadata object for downstream stages (rawFileWrite, cudaInputData)
         out_buf->allocate_new_metadata_object(frame_id);
-        auto meta = get_chord_metadata(out_buf, frame_id);
-        auto charts_meta = get_charts_metadata(out_buf, frame_id);
+        auto meta_obj = out_buf->get_metadata(frame_id);
+        auto charts_meta = std::dynamic_pointer_cast<chartsMetadata>(meta_obj);
+        auto meta = std::dynamic_pointer_cast<chordMetadata>(meta_obj);
 
         const int coarse_start = static_cast<int>(std::lround(
             (_freq_start_mhz * 1e6 - kotekan::charts::constants::charts_frequency_start_hz)
@@ -210,13 +213,12 @@ void chartsFEngineSim::main_thread() {
             charts_meta->set_lost_timesamples(0);
             charts_meta->set_first_packet_recv_time(tv);
             charts_meta->set_name("E");
-            charts_meta->dims = 4;
+            charts_meta->dims = 3;
             charts_meta->set_array_dimension(0, _samples_per_data_set, "T");
             charts_meta->set_array_dimension(1, _num_local_freq, "F");
-            charts_meta->set_array_dimension(2, 2, "P");
-            charts_meta->set_array_dimension(3, 64, "D");
+            charts_meta->set_array_dimension(2, _num_elements, "E");
             charts_meta->set_strides_simple();
-            charts_meta->type = kotekan::int4x2_swapped_withoffset;
+            charts_meta->type = kotekan::int4x2;
             charts_meta->set_coarse_freq(coarse_freq);
         } else if (meta) {
             meta->set_fpga_seq_num(frame_seq);
@@ -224,13 +226,12 @@ void chartsFEngineSim::main_thread() {
             meta->set_lost_timesamples(0);
             meta->set_first_packet_recv_time(tv);
             meta->set_name("E");
-            meta->dims = 4;
+            meta->dims = 3;
             meta->set_array_dimension(0, _samples_per_data_set, "T", 1);
             meta->set_array_dimension(1, _num_local_freq, "F", 1);
-            meta->set_array_dimension(2, 2, "P", 1);
-            meta->set_array_dimension(3, 64, "D", 1);
+            meta->set_array_dimension(2, _num_elements, "E", 1);
             meta->set_strides_simple();
-            meta->type = kotekan::int4x2_swapped_withoffset;
+            meta->type = kotekan::int4x2;
             meta->set_coarse_freq(coarse_freq);
             std::vector<int> freq_upchan_factor(_num_local_freq, 1);
             meta->set_freq_upchan_factor(freq_upchan_factor);
@@ -264,8 +265,10 @@ void chartsFEngineSim::main_thread() {
                 }
 
                 for (int a = 0; a < _num_elements; ++a) {
+                    // CHARTS F-engine raw sample convention: x proportional to exp(+i k p . s),
+                    // stored in descending logical antenna order r = (N - 1) - a.
                     double delay_s = (l_t * pos_x[a] + m_t * pos_y[a]) * c_inv;
-                    double total_phase = base_phase - (two_pi * freq_hz * delay_s);
+                    double total_phase = base_phase + (two_pi * freq_hz * delay_s);
 
                     float v_r = 0.0f;
                     float v_i = 0.0f;
@@ -295,8 +298,9 @@ void chartsFEngineSim::main_thread() {
                     int r_q = std::clamp(static_cast<int>(std::round(v_r)), -7, 7);
                     int i_q = std::clamp(static_cast<int>(std::round(v_i)), -7, 7);
 
+                    const int raw_elem = (_num_elements - 1) - a;
                     size_t out_offset =
-                        (static_cast<size_t>(t) * _num_local_freq + f) * _num_elements + a;
+                        (static_cast<size_t>(t) * _num_local_freq + f) * _num_elements + raw_elem;
                     frame_ptr[out_offset] =
                         pack_int4x2(static_cast<int8_t>(r_q), static_cast<int8_t>(i_q));
                 }
