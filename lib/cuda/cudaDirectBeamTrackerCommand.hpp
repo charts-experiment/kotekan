@@ -4,12 +4,15 @@
 #include "Config.hpp"
 #include "bufferContainer.hpp"
 #include "chartsConstants.hpp"
+#include "chartsFastSlowBridge.hpp"
+#include "chartsMvdr.hpp"
 #include "cudaCommand.hpp"
 #include "cudaDeviceInterface.hpp"
 #include "cudaDirectBeamTracker.hpp"
 #include "driver_types.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -29,6 +32,13 @@ struct TrackerGroup {
     DirectBeamTrackerConfig config;
     std::vector<cudaDirectBeamTrackerCommand*> instances;
     bool endpoints_registered = false;
+    std::string gains_file;
+    std::string sefd_weights_file;
+    charts_mvdr::GainWeightMode gain_weight_mode = charts_mvdr::GainWeightMode::inverse;
+    float min_gain_amp = 0.0f;
+    bool gain_params_initialized = false;
+    std::uint64_t gains_generation = 1;
+    bool gains_reloaded_via_rest = false; // set true by POST /reload_gains
 };
 
 class cudaDirectBeamTrackerCommand : public cudaCommand {
@@ -70,20 +80,62 @@ public:
     const float* get_host_beam_power() const {
         return _h_beam_power;
     }
+    std::vector<float> get_last_beam_power() const {
+        std::lock_guard<std::mutex> lk(_beam_power_mutex);
+        return _last_beam_power;
+    }
     std::uint64_t get_last_frame_id() const {
         return _last_frame_id.load(std::memory_order_relaxed);
     }
     double get_last_timestamp_utc() const {
         return _last_timestamp_utc.load(std::memory_order_relaxed);
     }
+    int32_t get_gains_first_channel() const {
+        return _gains_first_channel;
+    }
+    int32_t get_num_antennas() const {
+        return _num_antennas;
+    }
+    const std::vector<int>& get_gains_antennas() const {
+        return _gains_antennas;
+    }
+    bool get_conjugate_gains() const {
+        return _conjugate_gains;
+    }
+    charts_mvdr::GainWeightMode get_gain_weight_mode() const {
+        return _gain_weight_mode;
+    }
+    float get_min_gain_amp() const {
+        return _min_gain_amp;
+    }
+    bool is_klt_spatial_filter_enabled() const {
+        return _enable_klt_spatial_filter;
+    }
+    std::uint64_t get_applied_spatial_generation() const {
+        return _applied_spatial_generation;
+    }
+    std::size_t get_spatial_active_count() const {
+        return _spatial_active_count;
+    }
 
 private:
     void allocate_device_buffers();
     void free_device_buffers();
     void invalidate_cuda_graphs();
+    bool poll_and_upload_spatial_filter(cudaStream_t stream);
+    void publish_tracked_beams_if_needed(const DirectBeamTrackerConfig& cfg);
+    void publish_beam_weight_norms_if_needed(const DirectBeamTrackerConfig& cfg,
+                                             std::size_t active_beams,
+                                             std::uint64_t beam_cal_mask);
     void update_weights_if_needed(const DirectBeamTrackerConfig& cfg, cudaStream_t stream,
-                                   double frame_timestamp_utc = -1.0);
-    void upload_calibration_gains(const DirectBeamTrackerConfig& cfg);
+                                   double frame_timestamp_utc = -1.0,
+                                   bool* out_has_motion = nullptr, bool force_update = false);
+    void upload_calibration_gains(const DirectBeamTrackerConfig& cfg,
+                                  cudaStream_t stream = nullptr,
+                                  std::uint64_t gains_gen = 1);
+    void apply_per_channel_weight_normalization(const DirectBeamTrackerConfig& cfg,
+                                                cudaStream_t stream = nullptr);
+    void upload_wavenumbers(cudaStream_t stream = nullptr);
 
     std::string _rest_prefix = "/direct_tracker";
     double _freq_start_hz = 300.0e6;
@@ -121,6 +173,8 @@ private:
     // Per-instance generation trackers for multi-stream synchronization
     std::uint64_t _applied_config_generation = 0;
     std::uint64_t _applied_mask_generation = 0;
+    std::uint64_t _applied_gains_generation = 0;
+    std::uint64_t _applied_beam_calibration_mask = ~0ULL;
 
     // CUDA Graph state
     bool _enable_cuda_graph = false;
@@ -131,8 +185,12 @@ private:
 
     std::string _gpu_mem_voltage;
     std::string _gpu_mem_formed_beams;
+    std::string _gpu_mem_beam_power;
+    std::string _gpu_mem_rfi_mask;
 
     std::vector<double> _frequencies_hz;
+    std::vector<double> _h_wavenumbers;
+    double _loaded_freq_start_hz = -1.0;
 
     // Persistent GPU buffers
     float2* _d_weights = nullptr;
@@ -143,21 +201,62 @@ private:
     float3* _d_antenna_positions = nullptr;
     float* _d_norm_taper = nullptr;
     float2* _d_calibration_gains = nullptr;
+    float2* _d_klt_correctors = nullptr; // plain 1/g correctors used by the KLT beamformer path
 
-    // Complex antenna gains (charts-utils .npy, x_obs = g x; conjugated on load); empty: none
+    // Complex antenna gains (charts-utils format-2 voltage-domain v_obs = g v by default;
+    // set conjugate_gains = true for legacy format-1 conj(g_v) files); empty: none
     std::string _gains_file;
+    std::string _sefd_weights_file;
     int32_t _gains_first_channel = 0;
+    int32_t _loaded_gains_first_channel = -1;
     std::vector<int> _gains_antennas;
+    std::vector<float2> _h_base_correctors;
+    std::vector<float2> _h_calibration_gains;
+    std::vector<float2> _h_klt_correctors; // plain 1/g correctors for the KLT beamformer path
+    bool _conjugate_gains = false;
+    charts_mvdr::GainWeightMode _gain_weight_mode = charts_mvdr::GainWeightMode::inverse;
+    float _min_gain_amp = 0.0f;
+    std::uint64_t _applied_gains_taper_mask_gen = 0;
+    bool _gains_reloaded = false; // set when upload_calibration_gains ran; forces re-upload
+    bool _int4x2_real_high_nibble = false;
 
     // Power reduction buffers
     float* _d_beam_power = nullptr;
     float* _h_beam_power = nullptr;
+    mutable std::mutex _beam_power_mutex;
+    std::vector<float> _last_beam_power;
+    bool _last_frame_copied_power = false;
+
+    // Optional complex32 (2x float16) voltage output mode (50% DMA/disk size)
+    bool _output_fp16 = false;
+    float2* _d_voltages_fp32 = nullptr;
+
+    // Stage 4 async KLT + Protected Subspace spatial filter (Fast/Slow Bridge)
+    bool _enable_klt_spatial_filter = false;
+    float2* _d_spatial_operators = nullptr;
+    std::uint8_t* _d_spatial_active = nullptr;
+    std::size_t _spatial_alloc_elems = 0;
+    std::uint64_t _applied_spatial_generation = 0;
+    bool _spatial_has_active_channels = false;
+    float _spatial_max_wng_linear = 4.0f;
+    std::size_t _spatial_active_count = 0;
+    std::uint64_t _published_beams_generation = 0;
+    std::vector<charts_fast_slow::TrackedBeamDirection> _published_beam_dirs;
+    std::shared_ptr<const charts_fast_slow::SpatialFilterSnapshot> _spatial_snap;
+    std::chrono::steady_clock::time_point _last_klt_gains_warn; // throttled KLT gains-mismatch WARN
 
     // Sky grid support
     bool _grid_mode_enabled = false;
+    bool _compute_power_inline_only = false;
+    bool _enable_tensor_core = true;
+    DirectBeamformerMode _beamformer_mode = DirectBeamformerMode::DIRECT;
+    std::size_t _fft_2d_size = 16;
+    bool _applied_grid_apply_cal = true;
     float _grid_step = 0.02f;
     std::size_t _num_grid_points = 0;
+    SkyGridIndex _sky_grid_index;
     std::vector<float2> _h_grid_lms;
+    std::vector<DirectDirection3D> _h_directions_scratch;
     float2* _d_grid_weights = nullptr;
     float2* _d_grid_lms = nullptr;
 

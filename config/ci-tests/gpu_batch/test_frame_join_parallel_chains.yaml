@@ -11,8 +11,7 @@
 #   /gpu_3stream  two slow device-to-host copies (streams 0 and 3) and a small
 #                 host-to-device copy LAST on stream 4 -- two siblings, the
 #                 shape of the 35 stages carrying two or more on their first
-#                 frame -- 11 of them in the steady state too -- among them
-#                 config/fengine/chord.j2's /run_bb.
+#                 frame, 11 of them in the steady state too.
 #   /gpu_2stream  one slow copy and the same small copy last -- one sibling,
 #                 the shape of the other 141.
 #

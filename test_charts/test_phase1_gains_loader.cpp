@@ -3,9 +3,11 @@
 #include <vector>
 #include <complex>
 #include <cmath>
+#undef NDEBUG
 #include <cassert>
 #include <fstream>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 
 // Helper to write a simple .npy file (C-order, little-endian complex128)
@@ -34,6 +36,31 @@ static void write_test_npy(const std::string& path, long rows, long cols, const 
     
     // Data
     out.write(reinterpret_cast<const char*>(data.data()), data.size() * sizeof(std::complex<double>));
+}
+
+template <typename T>
+static void write_test_real_npy(const std::string& path, long rows, long cols, bool is_1d,
+                                const std::vector<T>& data) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out)
+        throw std::runtime_error("Cannot create test npy: " + path);
+    const char magic[6] = {'\x93', 'N', 'U', 'M', 'P', 'Y'};
+    out.write(magic, 6);
+    unsigned char ver[2] = {1, 0};
+    out.write(reinterpret_cast<char*>(ver), 2);
+    const std::string descr = (sizeof(T) == 4) ? "'<f4'" : "'<f8'";
+    const std::string shape = is_1d
+                                  ? ("(" + std::to_string(cols) + ",)")
+                                  : ("(" + std::to_string(rows) + ", " + std::to_string(cols) + ")");
+    std::string header = "{'descr': " + descr + ", 'fortran_order': False, 'shape': " + shape + ", }";
+    size_t total_len = 10 + header.size() + 1;
+    size_t pad = (64 - (total_len % 64)) % 64;
+    header.append(pad, ' ');
+    header.push_back('\n');
+    uint16_t hlen = static_cast<uint16_t>(header.size());
+    out.write(reinterpret_cast<char*>(&hlen), 2);
+    out.write(header.data(), header.size());
+    out.write(reinterpret_cast<const char*>(data.data()), data.size() * sizeof(T));
 }
 
 int main() {
@@ -324,6 +351,210 @@ int main() {
             // Non-redundant UV coverage: Baselines available are 0.6m, 3.0m, 3.6m, 4.2m
             std::cout << "   Physical 1D East-West Baselines: {0.6, 3.0, 3.6, 4.2}m verified [PASS]\n";
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Voltage-Domain Gains Toggle (conjugate_gains = true vs false)
+    // -------------------------------------------------------------------------
+    std::cout << "5. Testing conjugate_gains toggle (format-1 vs voltage-domain .npy)...\n";
+    {
+        const std::string tmp_conj =
+            (std::filesystem::temp_directory_path() / "test_gains_conjugate_toggle.npy").string();
+        std::vector<std::complex<double>> raw_vals = {
+            std::complex<double>(2.0, 3.0),
+            std::complex<double>(-1.5, 0.25),
+            std::complex<double>(0.5, -2.0),
+            std::complex<double>(4.0, 0.0),
+        };
+        write_test_npy(tmp_conj, 1, 4, raw_vals);
+
+        const auto conj_default =
+            charts_mvdr::load_gains_npy(tmp_conj, 0, 1, 64, active_antennas);
+        const auto conj_true =
+            charts_mvdr::load_gains_npy(tmp_conj, 0, 1, 64, active_antennas, true);
+        const auto conj_false =
+            charts_mvdr::load_gains_npy(tmp_conj, 0, 1, 64, active_antennas, false);
+
+        for (std::size_t idx = 0; idx < active_antennas.size(); ++idx) {
+            const int ant = active_antennas[idx];
+            assert(std::abs(conj_default[ant] - raw_vals[idx]) < 1e-12);
+            assert(std::abs(conj_true[ant] - std::conj(raw_vals[idx])) < 1e-12);
+            assert(std::abs(conj_false[ant] - raw_vals[idx]) < 1e-12);
+        }
+        std::filesystem::remove(tmp_conj);
+        std::cout << "   default=false preserves, conjugate_gains=true conjugates, false preserves [PASS]\n";
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Inverse-SEFD / maxSNR Weighting (CAL-2.1)
+    // -------------------------------------------------------------------------
+    std::cout << "6. Testing load_sefd_weights_npy & apply_inverse_sefd_weights...\n";
+    {
+        const std::string tmp_sefd1d =
+            (std::filesystem::temp_directory_path() / "test_sefd_1d.npy").string();
+        const std::string tmp_sefd2d =
+            (std::filesystem::temp_directory_path() / "test_sefd_2d.npy").string();
+
+        // Ant 0 SEFD=100, Ant 5 SEFD=400, Ant 32 SEFD=200, Ant 37 SEFD=NaN (dropped)
+        std::vector<float> s1d = {100.0f, 400.0f, 200.0f, std::numeric_limits<float>::quiet_NaN()};
+        write_test_real_npy<float>(tmp_sefd1d, 1, 4, true, s1d);
+        const auto sefd1d =
+            charts_mvdr::load_sefd_weights_npy(tmp_sefd1d, 0, 2, 64, active_antennas);
+        assert(std::abs(sefd1d[0 * 64 + 0] - 100.0) < 1e-6);
+        assert(std::abs(sefd1d[1 * 64 + 5] - 400.0) < 1e-6);
+        assert(sefd1d[0 * 64 + 37] == 0.0);
+
+        // 2D float64 (4 chans x 4 subset ants) sliced at first_channel=1, num_freq=2
+        std::vector<double> s2d(4 * 4, 200.0);
+        for (int f = 0; f < 4; ++f) {
+            s2d[f * 4 + 0] = 100.0;
+            s2d[f * 4 + 1] = 400.0;
+            s2d[f * 4 + 2] = 200.0;
+            s2d[f * 4 + 3] = 200.0;
+        }
+        write_test_real_npy<double>(tmp_sefd2d, 4, 4, false, s2d);
+        const auto sefd2d =
+            charts_mvdr::load_sefd_weights_npy(tmp_sefd2d, 1, 2, 64, active_antennas);
+
+        auto elem_to_ant = charts_mvdr::element_to_antenna(64, "descending");
+        std::vector<std::complex<double>> g_test(2 * 64, std::complex<double>(0.0, 0.0));
+        for (int f = 0; f < 2; ++f) {
+            for (int a : active_antennas) {
+                g_test[f * 64 + a] = std::complex<double>(1.0, 0.0);
+            }
+        }
+        auto corr = charts_mvdr::calibration_correctors(g_test, 2, 64, elem_to_ant);
+        double norm_before = 0.0;
+        for (int e = 0; e < 64; ++e)
+            norm_before += std::norm(corr[e]);
+
+        charts_mvdr::apply_inverse_sefd_weights(corr, sefd2d, 2, 64, elem_to_ant, 1, false);
+        double norm_after = 0.0;
+        for (int e = 0; e < 64; ++e)
+            norm_after += std::norm(corr[e]);
+        assert(std::abs(norm_after - norm_before) < 1e-5);
+
+        // Descending order: raw e0=63 -> ant 0 (SEFD=100), raw e1=58 -> ant 5 (SEFD=400)
+        const float w0 = std::abs(corr[63]);
+        const float w5 = std::abs(corr[58]);
+        assert(std::abs((w0 / w5) - 4.0f) < 1e-5f);
+
+        std::filesystem::remove(tmp_sefd1d);
+        std::filesystem::remove(tmp_sefd2d);
+        std::cout << "   Inverse-SEFD weights (|w0|/|w5|=" << (w0 / w5) << ", norm preserved) [PASS]\n";
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Gain Weight Modes ("phase_only", "matched") & min_gain_amp Masking
+    // -------------------------------------------------------------------------
+    std::cout << "7. Testing gain_weight_mode (phase_only, matched) & min_gain_amp masking...\n";
+    {
+        auto elem_to_ant = charts_mvdr::element_to_antenna(64, "descending");
+        const int num_freq = 4;
+        const int num_ant = 64;
+        std::vector<std::complex<double>> g_mix(num_freq * num_ant, std::complex<double>(0.0, 0.0));
+        const std::vector<double> amps = {1.5, 0.5, 0.17, 2.0};
+        const std::vector<double> phases = {0.4, -1.1, 2.2, -0.75};
+        for (int f = 0; f < num_freq; ++f) {
+            for (std::size_t idx = 0; idx < active_antennas.size(); ++idx) {
+                const double a = amps[(idx + f) % amps.size()];
+                const double ph = phases[(idx + f) % phases.size()];
+                g_mix[f * num_ant + active_antennas[idx]] = std::polar(a, ph);
+            }
+        }
+
+        // 7a. "phase_only": unit amplitude, zero residual phase error on active antennas
+        int dropped_po = 0;
+        const auto corr_po = charts_mvdr::calibration_correctors(
+            g_mix, num_freq, num_ant, elem_to_ant, &dropped_po, "phase_only", 0.0f);
+        assert(dropped_po == num_freq * (num_ant - static_cast<int>(active_antennas.size())));
+        for (int f = 0; f < num_freq; ++f) {
+            for (int e = 0; e < num_ant; ++e) {
+                const int a = elem_to_ant[e];
+                const auto c = corr_po[static_cast<std::size_t>(f) * num_ant + e];
+                const auto g = g_mix[static_cast<std::size_t>(f) * num_ant + a];
+                if (std::abs(g) > 0.0) {
+                    assert(std::abs(std::abs(c) - 1.0f) < 1e-6f);
+                    const std::complex<double> prod = std::complex<double>(c.real(), c.imag()) * g;
+                    const double phase_deg = std::abs(std::arg(prod)) * 180.0 / M_PI;
+                    assert(phase_deg < 1e-4);
+                    (void)phase_deg;
+                } else {
+                    assert(c.real() == 0.0f && c.imag() == 0.0f);
+                }
+            }
+        }
+        std::cout << "   phase_only: unit amplitude, zero residual phase error [PASS]\n";
+
+        // 7b. "matched": conj(g) (amplitude == |g|, zero residual phase error)
+        int dropped_m = 0;
+        const auto corr_m = charts_mvdr::calibration_correctors(
+            g_mix, num_freq, num_ant, elem_to_ant, &dropped_m, "matched", 0.0f);
+        assert(dropped_m == dropped_po);
+        for (int f = 0; f < num_freq; ++f) {
+            for (int e = 0; e < num_ant; ++e) {
+                const int a = elem_to_ant[e];
+                const auto c = corr_m[static_cast<std::size_t>(f) * num_ant + e];
+                const auto g = g_mix[static_cast<std::size_t>(f) * num_ant + a];
+                if (std::abs(g) > 0.0) {
+                    assert(std::abs(std::abs(c) - static_cast<float>(std::abs(g))) < 1e-5f);
+                    const std::complex<double> prod = std::complex<double>(c.real(), c.imag()) * g;
+                    const double phase_deg = std::abs(std::arg(prod)) * 180.0 / M_PI;
+                    assert(phase_deg < 1e-4);
+                    (void)phase_deg;
+                } else {
+                    assert(c.real() == 0.0f && c.imag() == 0.0f);
+                }
+            }
+        }
+        std::cout << "   matched: amplitude == |g|, zero residual phase error [PASS]\n";
+
+        // 7c. min_gain_amp = 0.3 masks |g| = 0.17 (and <= 1e-12) cleanly across channels
+        int dropped_thr = 0;
+        const auto corr_thr = charts_mvdr::calibration_correctors(
+            g_mix, num_freq, num_ant, elem_to_ant, &dropped_thr, "phase_only", 0.3f);
+        // Each channel has 1 of the 4 active antennas at |g|=0.17 < 0.3
+        assert(dropped_thr == dropped_po + num_freq);
+        for (int f = 0; f < num_freq; ++f) {
+            double norm_sq = 0.0;
+            int alive_f = 0;
+            for (int e = 0; e < num_ant; ++e) {
+                const int a = elem_to_ant[e];
+                const auto c = corr_thr[static_cast<std::size_t>(f) * num_ant + e];
+                assert(std::isfinite(c.real()) && std::isfinite(c.imag()));
+                const double ag = std::abs(g_mix[static_cast<std::size_t>(f) * num_ant + a]);
+                if (ag > 0.0 && ag < 0.3) {
+                    assert(c.real() == 0.0f && c.imag() == 0.0f);
+                } else if (ag >= 0.3) {
+                    assert(std::abs(std::abs(c) - 1.0f) < 1e-6f);
+                    norm_sq += static_cast<double>(c.real()) * c.real() +
+                               static_cast<double>(c.imag()) * c.imag();
+                    ++alive_f;
+                }
+            }
+            assert(alive_f == 3);
+            assert(std::abs(norm_sq - 3.0) < 1e-5);
+        }
+
+        // Verify <= 1e-12 floor drops even with min_gain_amp=0.0 and invalid mode throws
+        std::vector<std::complex<double>> g_tiny(num_ant, std::complex<double>(0.0, 0.0));
+        g_tiny[0] = std::complex<double>(5e-13, 0.0);
+        int dropped_tiny = 0;
+        const auto corr_tiny = charts_mvdr::calibration_correctors(
+            g_tiny, 1, num_ant, elem_to_ant, &dropped_tiny, "inverse", 0.0f);
+        assert(dropped_tiny == 64);
+        assert(corr_tiny[63].real() == 0.0f && corr_tiny[63].imag() == 0.0f);
+
+        bool caught_bad_mode = false;
+        try {
+            (void)charts_mvdr::calibration_correctors(g_tiny, 1, num_ant, elem_to_ant,
+                                                      &dropped_tiny, "invalid_mode", 0.0f);
+        } catch (const std::invalid_argument&) {
+            caught_bad_mode = true;
+        }
+        assert(caught_bad_mode);
+        (void)caught_bad_mode;
+        std::cout << "   min_gain_amp=0.3 zeroed |g|=0.17 cleanly, 1e-12 floor & validation [PASS]\n";
     }
 
     std::cout << "\n========================================================\n";

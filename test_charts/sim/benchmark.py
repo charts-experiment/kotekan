@@ -739,6 +739,11 @@ def run_hardware_benchmarks_matrix(
     bench_bin = repo_root / "build" / "test_charts" / "benchmark_direct_beam_tracker"
     if not bench_bin.exists():
         bench_bin = repo_root / "build-2404" / "test_charts" / "benchmark_direct_beam_tracker"
+    if not bench_bin.exists():
+        raise FileNotFoundError(
+            "benchmark_direct_beam_tracker not found in build/ or build-2404/; build it with "
+            "`cmake --build build --target benchmark_direct_beam_tracker`"
+        )
 
     gpu = detect_target_gpu()
     live = query_live_gpu_telemetry()
@@ -780,9 +785,6 @@ def run_hardware_benchmarks_matrix(
                         }
                         matrix_records.append(rec)
                         print(f"| Ant={n_ant:<3} | Time={n_time:<5} | Beams={beams:<2} | Depth={depth} | [OUT_OF_VRAM: Req {req_mb:.0f} MB > {vram_total_mb:.0f} MB]")
-                        continue
-
-                    if not bench_bin.exists():
                         continue
 
                     tmp_json = Path(f"/tmp/bench_ant{n_ant}_t{n_time}_b{beams}.json")

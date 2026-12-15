@@ -38,6 +38,8 @@ add_library(
     streamSingleDishVDIF.cpp
     accumulate.cpp
     chartsAccumulate.cpp
+    chartsKltSpatialFilterStage.cpp
+    chartsTraceabilityMetadataStage.cpp
     chartsMVDRBeams.cpp
     chartsFEngineSim.cpp
     bufferStatus.cpp
@@ -46,7 +48,6 @@ add_library(
     simpleAutocorr.cpp
     SampleAutocorr.cpp
     SimpleCrosscorr.cpp
-    $<$<STREQUAL:${WITH_SPAWN_PROCESS},ON>:SpawnProcess.cpp>
     freqSplit.cpp
     FreqSubset.cpp
     prodSubset.cpp
@@ -59,6 +60,7 @@ add_library(
     basebandReadout.cpp
     chartsBasebandReadout.cpp
     chartsTriggeredBasebandReadout.cpp
+    chartsTriggeredRawWrite.cpp
     chartsBasebandAntennaSelect.cpp
     chartsBasebandCaptureSelect.cpp
     BasebandWriter.cpp
@@ -70,6 +72,7 @@ add_library(
     HFBRawReader.cpp
     restInspectFrame.cpp
     frbNetworkSend.cpp
+    pirateNetworkSend.cpp
     pulsarNetworkProcess.cpp
     bufferMerge.cpp
     bufferCopy.cpp

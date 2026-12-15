@@ -7,6 +7,13 @@ target_link_libraries(test_chartsTriggeredBasebandReadout
 target_include_directories(test_chartsTriggeredBasebandReadout
     PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages ${CUDA_INCLUDE_DIR} ${CUDA_INCLUDE_DIRS})
 
+add_executable(test_chartsTriggeredRawWrite test_chartsTriggeredRawWrite.cpp)
+target_link_libraries(test_chartsTriggeredRawWrite
+    PRIVATE libexternal kotekan_stages kotekan_libs kotekan_utils kotekan_core
+    -Wl,--whole-archive kotekan_metadata -Wl,--no-whole-archive)
+target_include_directories(test_chartsTriggeredRawWrite
+    PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages)
+
 # Prep ourselves for compiling boost
 find_package(Boost REQUIRED COMPONENTS unit_test_framework filesystem)
 
@@ -19,6 +26,9 @@ include_directories(SYSTEM ${Boost_INCLUDE_DIRS})
 # hand the tests lib/core's headers without the compile definitions those headers branch on, e.g.
 # WITH_SSL in Config.hpp.
 link_libraries(kotekan_core_headers)
+
+add_executable(test_chartsDispersedBaseband test_chartsDispersedBaseband.cpp)
+target_link_libraries(test_chartsDispersedBaseband PRIVATE kotekan_core_headers)
 
 add_executable(test_truncate test_truncate.cpp)
 target_link_libraries(test_truncate PRIVATE kotekan_libs kotekan_utils)
@@ -141,6 +151,20 @@ add_executable(test_buffer_swap test_buffer_swap.cpp)
 target_link_libraries(test_buffer_swap PRIVATE pthread libexternal kotekan_libs kotekan_utils
                                                kotekan_core kotekan_metadata)
 
+# test_bufferSend - tests for bufferSend stage
+add_executable(test_bufferSend test_bufferSend.cpp)
+target_link_libraries(test_bufferSend PRIVATE libexternal kotekan_stages kotekan_libs kotekan_utils
+                                              kotekan_core)
+target_include_directories(test_bufferSend PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages)
+
+# test_pirateNetworkSend - tests for the pirateNetworkSend stage
+add_executable(test_pirateNetworkSend test_pirateNetworkSend.cpp)
+target_link_libraries(test_pirateNetworkSend PRIVATE libexternal kotekan_stages kotekan_libs
+                                                     kotekan_utils kotekan_core)
+target_include_directories(test_pirateNetworkSend PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages)
+target_compile_definitions(test_pirateNetworkSend
+                           PRIVATE TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata")
+
 # test_prometheus_metrics needs fmt and prometheusMetrics
 add_executable(test_prometheus_metrics test_prometheus_metrics.cpp)
 target_link_libraries(test_prometheus_metrics PRIVATE libexternal kotekan_libs kotekan_core)
@@ -159,6 +183,12 @@ add_executable(test_chime_stacking test_chime_stacking.cpp)
 target_link_libraries(test_chime_stacking PRIVATE libexternal kotekan_utils kotekan_stages
                                                   kotekan_core)
 target_include_directories(test_chime_stacking PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages)
+
+# test_rawFileWrite - tests for the rawFileWrite stage
+add_executable(test_rawFileWrite test_rawFileWrite.cpp)
+target_link_libraries(test_rawFileWrite PRIVATE libexternal kotekan_stages kotekan_libs
+                                                kotekan_utils kotekan_core)
+target_include_directories(test_rawFileWrite PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages)
 
 # source files for broker test
 add_executable(dataset_broker_producer dataset_broker_producer.cpp)
@@ -262,7 +292,9 @@ add_custom_target(
     COMMENT "Generating timeUtil.py script")
 
 # visFileData unit test + end-to-end writer test (HDF5 backend)
-if(HDF5_FOUND AND HighFive_FOUND)
+if(HDF5_FOUND
+   AND HighFive_FOUND
+   AND HDF5Plugin_PLUGIN_DIR)
     add_executable(test_hdf5N2Write test_hdf5N2Write.cpp)
     target_link_libraries(
         test_hdf5N2Write
@@ -470,3 +502,14 @@ add_executable(test_ProcessPacketMask test_ProcessPacketMask.cpp
                                       ${KOTEKAN_SOURCE_DIR}/lib/stages/ProcessPacketMask.cpp)
 target_link_libraries(test_ProcessPacketMask PRIVATE kotekan_core kotekan_metadata kotekan_utils
                                                      libexternal)
+
+add_executable(test_chartsAccumulate test_chartsAccumulate.cpp
+                                     ${KOTEKAN_SOURCE_DIR}/lib/stages/chartsAccumulate.cpp)
+target_link_libraries(test_chartsAccumulate PRIVATE kotekan_core kotekan_metadata kotekan_utils
+                                                    libexternal)
+target_include_directories(test_chartsAccumulate PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages
+                                                         ${KOTEKAN_SOURCE_DIR}/lib/metadata)
+
+# test_chartsMvdr - gains loader and correlation-domain MVDR engine behind chartsMVDRBeams
+add_executable(test_chartsMvdr test_chartsMvdr.cpp)
+target_link_libraries(test_chartsMvdr PRIVATE kotekan_utils)

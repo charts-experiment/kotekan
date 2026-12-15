@@ -12,8 +12,9 @@ namespace charts_mvdr {
 
 namespace {
 
-constexpr double speed_of_light_m_per_s = 299792458.0;
-constexpr double two_pi = 6.283185307179586476925286766559;
+using kotekan::charts::constants::speed_of_light_m_per_s;
+using kotekan::charts::constants::two_pi;
+constexpr double pi = 0.5 * two_pi; // exact: equals M_PI and numpy.pi
 
 /// Eigenvalues of a real symmetric tridiagonal matrix (implicit QL, Numerical Recipes tqli
 /// without eigenvectors). d: diagonal, e[i]: element (i, i+1), e[n-1] unused.
@@ -105,16 +106,43 @@ double median_sorted(const std::vector<double>& v) {
 LoadingRef parse_loading_ref(const std::string& name) {
     if (name == "noise")
         return LoadingRef::noise;
+    if (name == "min")
+        return LoadingRef::min;
     if (name == "trace")
         return LoadingRef::trace;
     if (name == "absolute")
         return LoadingRef::absolute;
-    throw std::invalid_argument("loading_ref must be one of noise, trace, absolute; got " + name);
+    throw std::invalid_argument("loading_ref must be one of noise, min, trace, absolute; got "
+                                + name);
+}
+
+GainWeightMode parse_gain_weight_mode(const std::string& name) {
+    if (name == "inverse")
+        return GainWeightMode::inverse;
+    if (name == "phase_only")
+        return GainWeightMode::phase_only;
+    if (name == "matched")
+        return GainWeightMode::matched;
+    throw std::invalid_argument("gain_weight_mode must be one of inverse, phase_only, matched; got "
+                                + name);
+}
+
+std::string gain_weight_mode_to_string(GainWeightMode mode) {
+    switch (mode) {
+    case GainWeightMode::inverse:
+        return "inverse";
+    case GainWeightMode::phase_only:
+        return "phase_only";
+    case GainWeightMode::matched:
+        return "matched";
+    }
+    return "inverse";
 }
 
 std::vector<cplx> load_gains_npy(const std::string& path, int first_channel, int num_freq,
                                  int num_elements,
-                                 const std::vector<int>& antenna_subset) {
+                                 const std::vector<int>& antenna_subset,
+                                 bool conjugate_gains) {
     std::ifstream in(path, std::ios::binary);
     if (!in)
         throw std::runtime_error("charts_mvdr: cannot open gains file " + path);
@@ -164,31 +192,29 @@ std::vector<cplx> load_gains_npy(const std::string& path, int first_channel, int
         throw std::runtime_error("charts_mvdr: gains must be a 2D array (n_freq, n_ant): " + path);
 
     std::vector<int> col_map;
-    if (cols == num_elements) {
-        if (!antenna_subset.empty() && static_cast<long>(antenna_subset.size()) == cols) {
-            col_map = antenna_subset;
-        } else {
-            col_map.resize(cols);
-            for (long c = 0; c < cols; ++c)
-                col_map[c] = static_cast<int>(c);
-        }
-    } else if (!antenna_subset.empty() && static_cast<long>(antenna_subset.size()) == cols) {
+    if (!antenna_subset.empty() && static_cast<long>(antenna_subset.size()) == cols) {
         col_map = antenna_subset;
-    } else if (antenna_subset.empty() && cols == 4 && num_elements == 64) {
-        col_map.assign(std::begin(kotekan::charts::constants::calibrated_antennas_sun_transit),
-                       std::end(kotekan::charts::constants::calibrated_antennas_sun_transit));
+    } else if (antenna_subset.empty() && cols == num_elements) {
+        col_map.resize(cols);
+        for (long c = 0; c < cols; ++c)
+            col_map[c] = static_cast<int>(c);
     } else {
         throw std::runtime_error("charts_mvdr: gains file " + path + " has " + std::to_string(cols)
-                                 + " columns, expected " + std::to_string(num_elements)
-                                 + " or matching antenna_subset of size "
-                                 + std::to_string(antenna_subset.size()));
+                                 + " columns: expected " + std::to_string(num_elements)
+                                 + " (one per input) without an antenna subset, or an antenna "
+                                   "subset with one entry per column (got "
+                                 + std::to_string(antenna_subset.size()) + ")");
     }
+    std::vector<char> seen(static_cast<std::size_t>(num_elements), 0);
 
     for (int ant : col_map) {
         if (ant < 0 || ant >= num_elements)
             throw std::runtime_error("charts_mvdr: antenna index " + std::to_string(ant)
                                      + " in col_map out of range [0, "
                                      + std::to_string(num_elements) + ") for gains file " + path);
+        if (seen[ant]++)
+            throw std::runtime_error("charts_mvdr: antenna " + std::to_string(ant)
+                                     + " repeated in the antenna subset for gains file " + path);
     }
 
     if (first_channel < 0 || first_channel + num_freq > rows)
@@ -208,14 +234,98 @@ std::vector<cplx> load_gains_npy(const std::string& path, int first_channel, int
                 in.read(reinterpret_cast<char*>(re_im), 16);
                 val = cplx(re_im[0], re_im[1]);
             }
-            // File: charts-utils convention (x = conj(v)); returned: voltage domain.
+            // Default (conjugate_gains = false): format-2 voltage-domain gains (v_obs = g v).
+            // Set conjugate_gains = true only for legacy format-1 files storing conj(g_v).
             const int ant = col_map[c];
-            out[static_cast<std::size_t>(f) * num_elements + ant] = std::conj(val);
+            out[static_cast<std::size_t>(f) * num_elements + ant] =
+                conjugate_gains ? std::conj(val) : val;
         }
     }
     if (!in)
         throw std::runtime_error("charts_mvdr: truncated gains file: " + path);
     return out;
+}
+
+int interpolate_missing_gains(std::vector<cplx>& gains, int num_freq, int num_ant, int n_edge) {
+    if (static_cast<long>(gains.size()) != static_cast<long>(num_freq) * num_ant)
+        throw std::invalid_argument("charts_mvdr: gains must have num_freq * num_ant values");
+    auto solved = [](const cplx& g) {
+        return std::isfinite(g.real()) && std::isfinite(g.imag()) && std::abs(g) > 0.0;
+    };
+    std::vector<char> changed(static_cast<std::size_t>(num_freq), 0);
+    for (int a = 0; a < num_ant; ++a) {
+        std::vector<double> x, amp, ph;
+        for (int f = 0; f < num_freq; ++f) {
+            const cplx g = gains[static_cast<std::size_t>(f) * num_ant + a];
+            if (solved(g)) {
+                x.push_back(f);
+                amp.push_back(std::abs(g));
+                ph.push_back(std::arg(g));
+            }
+        }
+        const int n = static_cast<int>(x.size());
+        if (n < 2 || n == num_freq)
+            continue;
+        // Unwrap as numpy.unwrap: the differences come from the raw phases. Taking them from
+        // the already corrected phases (minus the correction) adds rounding that grows with
+        // the correction and can turn an exact +-pi step (quarter-turn gains) into a 2 pi
+        // jump that numpy does not make.
+        const std::vector<double> raw = ph;
+        double correction = 0.0;
+        for (int i = 1; i < n; ++i) {
+            const double d = raw[i] - raw[i - 1];
+            double dmod = d + pi - two_pi * std::floor((d + pi) / two_pi) - pi;
+            if (dmod == -pi && d > 0.0)
+                dmod = pi;
+            if (std::fabs(d) >= pi)
+                correction += dmod - d;
+            ph[i] = raw[i] + correction;
+        }
+        // Straight line through the k solved channels closest to each edge.
+        const int k = std::min(std::max(n_edge, 2), n);
+        auto fit = [&](int i0, double& slope, double& icpt) {
+            double mx = 0.0, my = 0.0;
+            for (int i = i0; i < i0 + k; ++i) {
+                mx += x[i];
+                my += ph[i];
+            }
+            mx /= k;
+            my /= k;
+            double sxy = 0.0, sxx = 0.0;
+            for (int i = i0; i < i0 + k; ++i) {
+                sxy += (x[i] - mx) * (ph[i] - my);
+                sxx += (x[i] - mx) * (x[i] - mx);
+            }
+            slope = sxy / sxx;
+            icpt = my - slope * mx;
+        };
+        double s_lo, c_lo, s_hi, c_hi;
+        fit(0, s_lo, c_lo);
+        fit(n - k, s_hi, c_hi);
+        int j = 0; // x[j] <= f < x[j + 1] inside the solved range
+        for (int f = 0; f < num_freq; ++f) {
+            cplx& g = gains[static_cast<std::size_t>(f) * num_ant + a];
+            if (solved(g))
+                continue;
+            double fa, fp;
+            if (f < x[0]) {
+                fa = amp[0];
+                fp = c_lo + s_lo * f;
+            } else if (f > x[n - 1]) {
+                fa = amp[n - 1];
+                fp = c_hi + s_hi * f;
+            } else {
+                while (x[j + 1] < f)
+                    ++j;
+                const double t = (f - x[j]) / (x[j + 1] - x[j]);
+                fa = amp[j] + t * (amp[j + 1] - amp[j]);
+                fp = ph[j] + t * (ph[j + 1] - ph[j]);
+            }
+            g = std::polar(fa, fp);
+            changed[f] = 1;
+        }
+    }
+    return static_cast<int>(std::count(changed.begin(), changed.end(), 1));
 }
 
 std::vector<int> element_to_antenna(int n, const std::string& antenna_order) {
@@ -247,11 +357,16 @@ std::vector<cplx> gains_to_elements(const std::vector<cplx>& gains, int num_freq
 std::vector<std::complex<float>> calibration_correctors(const std::vector<cplx>& gains,
                                                         int num_freq, int num_ant,
                                                         const std::vector<int>& elem_to_ant,
-                                                        int* num_dropped) {
+                                                        int* num_dropped,
+                                                        GainWeightMode gain_weight_mode,
+                                                        float min_gain_amp) {
     if (static_cast<long>(gains.size()) != static_cast<long>(num_freq) * num_ant)
         throw std::invalid_argument("charts_mvdr: gains must have num_freq * num_ant values");
+    if (!std::isfinite(min_gain_amp) || min_gain_amp < 0.0f)
+        throw std::invalid_argument("charts_mvdr: min_gain_amp must be finite and >= 0");
     const int n_elem = static_cast<int>(elem_to_ant.size());
     std::vector<std::complex<float>> out(static_cast<std::size_t>(num_freq) * n_elem);
+    const double amp_floor = std::max(1e-12, static_cast<double>(min_gain_amp));
     int dropped = 0;
     for (int f = 0; f < num_freq; ++f)
         for (int e = 0; e < n_elem; ++e) {
@@ -260,9 +375,23 @@ std::vector<std::complex<float>> calibration_correctors(const std::vector<cplx>&
                 throw std::invalid_argument("charts_mvdr: element maps outside the gains file");
             const cplx g = gains[static_cast<std::size_t>(f) * num_ant + a];
             const double ag = std::abs(g);
+            // Zero any non-finite, sub-floor, or near-singular gain so weak/uncalibrated slots drop cleanly.
             const bool ok = std::isfinite(g.real()) && std::isfinite(g.imag()) && std::isnormal(ag)
-                            && (ag > 1e-30);
-            const cplx v = ok ? (1.0 / g) : cplx(0.0, 0.0);
+                            && (ag > 1e-12) && (ag >= amp_floor);
+            cplx v(0.0, 0.0);
+            if (ok) {
+                switch (gain_weight_mode) {
+                case GainWeightMode::inverse:
+                    v = 1.0 / g;
+                    break;
+                case GainWeightMode::phase_only:
+                    v = std::conj(g) / ag;
+                    break;
+                case GainWeightMode::matched:
+                    v = std::conj(g);
+                    break;
+                }
+            }
             const bool v_ok = ok && std::isfinite(static_cast<float>(v.real()))
                               && std::isfinite(static_cast<float>(v.imag()));
             if (!v_ok)
@@ -274,6 +403,192 @@ std::vector<std::complex<float>> calibration_correctors(const std::vector<cplx>&
     if (num_dropped)
         *num_dropped = dropped;
     return out;
+}
+
+std::vector<std::complex<float>> calibration_correctors(const std::vector<cplx>& gains,
+                                                        int num_freq, int num_ant,
+                                                        const std::vector<int>& elem_to_ant,
+                                                        int* num_dropped,
+                                                        const std::string& gain_weight_mode,
+                                                        float min_gain_amp) {
+    return calibration_correctors(gains, num_freq, num_ant, elem_to_ant, num_dropped,
+                                  parse_gain_weight_mode(gain_weight_mode), min_gain_amp);
+}
+
+std::vector<double> load_sefd_weights_npy(const std::string& path, int first_channel, int num_freq,
+                                          int num_elements,
+                                          const std::vector<int>& antenna_subset) {
+    if (first_channel < 0 || num_freq <= 0 || num_elements <= 0)
+        throw std::invalid_argument("charts_mvdr: invalid dimensions for load_sefd_weights_npy");
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+        throw std::runtime_error("charts_mvdr: cannot open SEFD weights file " + path);
+    char magic[6];
+    in.read(magic, 6);
+    if (!in || std::memcmp(magic, "\x93NUMPY", 6) != 0)
+        throw std::runtime_error("charts_mvdr: SEFD file is not a .npy file: " + path);
+    unsigned char ver[2];
+    in.read(reinterpret_cast<char*>(ver), 2);
+    uint32_t hlen = 0;
+    if (ver[0] == 1) {
+        unsigned char b[2];
+        in.read(reinterpret_cast<char*>(b), 2);
+        hlen = b[0] | (b[1] << 8);
+    } else {
+        unsigned char b[4];
+        in.read(reinterpret_cast<char*>(b), 4);
+        hlen = b[0] | (b[1] << 8) | (b[2] << 16) | (static_cast<uint32_t>(b[3]) << 24);
+    }
+    std::string header(hlen, '\0');
+    in.read(&header[0], hlen);
+    if (!in)
+        throw std::runtime_error("charts_mvdr: truncated SEFD .npy header: " + path);
+
+    auto value_of = [&](const std::string& key) {
+        const auto k = header.find("'" + key + "'");
+        if (k == std::string::npos)
+            throw std::runtime_error("charts_mvdr: SEFD .npy header without " + key + ": " + path);
+        return header.substr(header.find(':', k) + 1);
+    };
+    const std::string descr = value_of("descr");
+    int bytes = 0;
+    if (descr.find("'<f4'") == 0 || descr.find(" '<f4'") == 0)
+        bytes = 4;
+    else if (descr.find("'<f8'") == 0 || descr.find(" '<f8'") == 0)
+        bytes = 8;
+    else
+        throw std::runtime_error(
+            "charts_mvdr: SEFD weights must be little-endian float32 or float64: " + path);
+    if (value_of("fortran_order").find("False") == std::string::npos)
+        throw std::runtime_error("charts_mvdr: SEFD weights must be in C order: " + path);
+
+    const std::string shape = value_of("shape");
+    long rows = -1, cols = -1;
+    int used = 0;
+    bool is_1d = false;
+    if (std::sscanf(shape.c_str(), " (%ld, %ld%n", &rows, &cols, &used) == 2
+        && (shape.compare(used, 1, ")") == 0 || shape.compare(used, 2, ",)") == 0)) {
+        is_1d = false;
+    } else if (std::sscanf(shape.c_str(), " (%ld,%n", &cols, &used) == 1
+               && (shape.find(')', used) != std::string::npos)) {
+        rows = 1;
+        is_1d = true;
+    } else {
+        throw std::runtime_error("charts_mvdr: SEFD weights must be 1D (n_ant,) or 2D "
+                                 "(n_freq, n_ant): "
+                                 + path);
+    }
+
+    std::vector<int> col_map;
+    if (cols == num_elements) {
+        if (!antenna_subset.empty() && static_cast<long>(antenna_subset.size()) == cols) {
+            col_map = antenna_subset;
+        } else {
+            col_map.resize(cols);
+            for (long c = 0; c < cols; ++c)
+                col_map[c] = static_cast<int>(c);
+        }
+    } else if (!antenna_subset.empty() && static_cast<long>(antenna_subset.size()) == cols) {
+        col_map = antenna_subset;
+    } else if (antenna_subset.empty() && cols == 4 && num_elements == 64) {
+        col_map.assign(std::begin(kotekan::charts::constants::calibrated_antennas_sun_transit),
+                       std::end(kotekan::charts::constants::calibrated_antennas_sun_transit));
+    } else {
+        throw std::runtime_error("charts_mvdr: SEFD file " + path + " has " + std::to_string(cols)
+                                 + " columns, expected " + std::to_string(num_elements));
+    }
+
+    for (int ant : col_map) {
+        if (ant < 0 || ant >= num_elements)
+            throw std::runtime_error("charts_mvdr: antenna index out of range in SEFD file " + path);
+    }
+
+    if (!is_1d && first_channel + num_freq > rows)
+        throw std::runtime_error("charts_mvdr: SEFD file does not cover requested channels: "
+                                 + path);
+
+    std::vector<double> out(static_cast<std::size_t>(num_freq) * num_elements, 0.0);
+    if (!is_1d)
+        in.seekg(static_cast<std::streamoff>(first_channel) * cols * bytes, std::ios::cur);
+
+    const int read_rows = is_1d ? 1 : num_freq;
+    for (int f = 0; f < read_rows; ++f) {
+        for (long c = 0; c < cols; ++c) {
+            double val = 0.0;
+            if (bytes == 4) {
+                float tmp = 0.0f;
+                in.read(reinterpret_cast<char*>(&tmp), 4);
+                val = static_cast<double>(tmp);
+            } else {
+                in.read(reinterpret_cast<char*>(&val), 8);
+            }
+            const int ant = col_map[c];
+            out[static_cast<std::size_t>(f) * num_elements + ant] =
+                (std::isfinite(val) && val > 0.0) ? val : 0.0;
+        }
+    }
+    if (!in)
+        throw std::runtime_error("charts_mvdr: truncated SEFD file: " + path);
+
+    if (is_1d) {
+        for (int f = 1; f < num_freq; ++f) {
+            std::copy(out.begin(), out.begin() + num_elements,
+                      out.begin() + static_cast<std::size_t>(f) * num_elements);
+        }
+    }
+    return out;
+}
+
+void apply_inverse_sefd_weights(std::vector<std::complex<float>>& correctors,
+                                const std::vector<double>& sefd, int num_freq, int num_ant,
+                                const std::vector<int>& elem_to_ant, int num_pols,
+                                bool planar_pol) {
+    const int n_elem = static_cast<int>(elem_to_ant.size());
+    if (static_cast<long>(correctors.size()) != static_cast<long>(num_freq) * n_elem)
+        throw std::invalid_argument(
+            "charts_mvdr: correctors size mismatch in apply_inverse_sefd_weights");
+    if (static_cast<long>(sefd.size()) != static_cast<long>(num_freq) * num_ant)
+        throw std::invalid_argument("charts_mvdr: sefd size mismatch in apply_inverse_sefd_weights");
+    const int np = std::max(1, num_pols);
+
+    for (int f = 0; f < num_freq; ++f) {
+        for (int pol = 0; pol < np; ++pol) {
+            double sum_old2 = 0.0;
+            double sum_new2 = 0.0;
+            for (int e = 0; e < n_elem; ++e) {
+                const int e_pol =
+                    (np == 1) ? 0 : (planar_pol ? (e / std::max(1, n_elem / np)) : (e % np));
+                if (e_pol != pol)
+                    continue;
+                const int ant = elem_to_ant[e];
+                const std::size_t c_idx = static_cast<std::size_t>(f) * n_elem + e;
+                const std::complex<float> c = correctors[c_idx];
+                const double c_norm =
+                    static_cast<double>(c.real()) * c.real() + static_cast<double>(c.imag()) * c.imag();
+                if (c_norm <= 0.0 || ant < 0 || ant >= num_ant)
+                    continue;
+                const double s = sefd[static_cast<std::size_t>(f) * num_ant + ant];
+                if (!std::isfinite(s) || s <= 0.0) {
+                    correctors[c_idx] = std::complex<float>(0.0f, 0.0f);
+                    continue;
+                }
+                sum_old2 += c_norm;
+                const float inv_s = static_cast<float>(1.0 / s);
+                correctors[c_idx] *= inv_s;
+                sum_new2 += c_norm * static_cast<double>(inv_s) * static_cast<double>(inv_s);
+            }
+            if (sum_old2 > 0.0 && sum_new2 > 0.0) {
+                const float scale = static_cast<float>(std::sqrt(sum_old2 / sum_new2));
+                for (int e = 0; e < n_elem; ++e) {
+                    const int e_pol =
+                        (np == 1) ? 0 : (planar_pol ? (e / std::max(1, n_elem / np)) : (e % np));
+                    if (e_pol != pol)
+                        continue;
+                    correctors[static_cast<std::size_t>(f) * n_elem + e] *= scale;
+                }
+            }
+        }
+    }
 }
 
 std::vector<int64_t> window_indices(int64_t t, int64_t last_index, int half_window, int guard) {
@@ -459,6 +774,7 @@ bool MvdrEngine::update(const std::vector<const int32_t*>& frames) {
     std::vector<std::vector<cplx>> w_new(F);
     const int N = p_.num_elements;
     std::vector<cplx> full;
+    int failed = 0, updated = 0;
     for (int f = 0; f < F; ++f) {
         unpack_astron(sum.data() + static_cast<std::size_t>(f) * floats_per_freq_, N, p_.block_size,
                       scale, full);
@@ -482,7 +798,11 @@ bool MvdrEngine::update(const std::vector<const int32_t*>& frames) {
             delta = p_.loading * tr / n;
         } else if (p_.loading != 0.0) {
             std::vector<cplx> tmp(Fm);
-            delta = p_.loading * median_sorted(hermitian_eigenvalues(tmp, n));
+            const auto ev = hermitian_eigenvalues(tmp, n);
+            // Rounding can leave the smallest eigenvalue of a singular F slightly negative.
+            delta = p_.loading
+                    * (p_.loading_ref == LoadingRef::min ? std::max(ev.front(), 0.0)
+                                                         : median_sorted(ev));
         }
         for (int i = 0; i < n; ++i)
             Fm[i * n + i] += delta;
@@ -491,8 +811,13 @@ bool MvdrEngine::update(const std::vector<const int32_t*>& frames) {
         for (int i = 0; i < n; ++i)
             for (int b = 0; b < n_beam_; ++b)
                 X[i * n_beam_ + b] = steer_[f][b * n + i];
-        if (!cholesky_solve(Fm, X, n, n_beam_))
-            return false;
+        if (!cholesky_solve(Fm, X, n, n_beam_)) {
+            // Keep this channel's previous weights (none before the first success).
+            w_new[f] = w_mvdr_[f];
+            ++failed;
+            continue;
+        }
+        ++updated;
         w_new[f].resize(static_cast<std::size_t>(n_beam_) * n);
         for (int b = 0; b < n_beam_; ++b) {
             cplx den = 0.0;
@@ -502,6 +827,9 @@ bool MvdrEngine::update(const std::vector<const int32_t*>& frames) {
                 w_new[f][b * n + i] = X[i * n_beam_ + b] / den;
         }
     }
+    failed_channels_ = failed;
+    if (updated == 0 && failed > 0)
+        return false;
     w_mvdr_.swap(w_new);
     has_weights_ = true;
     return true;
@@ -534,7 +862,7 @@ void MvdrEngine::beam_power(const int32_t* frame, float* out) const {
         };
         for (int b = 0; b < n_beam_; ++b) {
             dft[b] = static_cast<float>(quad(&steer_[f][b * n], 1.0 / n));
-            mv[b] = has_weights_ ? static_cast<float>(quad(&w_mvdr_[f][b * n], 1.0)) : nan;
+            mv[b] = w_mvdr_[f].empty() ? nan : static_cast<float>(quad(&w_mvdr_[f][b * n], 1.0));
         }
     }
 }

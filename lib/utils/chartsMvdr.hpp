@@ -13,11 +13,10 @@
  *    for elements (ry * block_size + py, rx * block_size + px). The kernel stores
  *    S_ij = sum conj(v_i) v_j; this code uses R_ij = conj(S_ij) = sum v_i conj(v_j).
  *  - Steering vector d_n = exp(-j 2 pi f (l x_n + m y_n) / c).
- *  - Gains files follow charts-utils (cal_pipeline_gpu): x_obs = g x for the visibilities
- *    V_ab = x_a conj(x_b) that charts-utils reads from these frames. charts-utils takes the
- *    stored S as V, so x = conj(v) and the voltage-domain gain is conj(g); load_gains_npy
- *    returns conj(g), and everything below uses v_obs = g_v v with g_v = conj(g_file):
- *    covariances are corrected as G_v^-1 R G_v^-H. Elements with a non-finite or zero gain
+ *  - Gains files follow charts-utils format >= 2 (cal_pipeline_gpu): voltage-domain gains
+ *    v_obs = g_v v stored directly (conjugate_gains = false, the default). Legacy format-1
+ *    files stored conj(g_v) from conjugated GPU visibilities and require conjugate_gains = true.
+ *    Covariances are corrected as G_v^-1 R G_v^-H. Elements with a non-finite or zero gain
  *    in a channel are left out of that channel (zero weight).
  *  - MVDR: w = (F + delta I)^-1 d / (d^H (F + delta I)^-1 d), DFT: w = d / N.
  *  - WNG = N ||w||^2 (0 dB for DFT, higher is worse), N = usable elements in the channel.
@@ -35,9 +34,14 @@ namespace charts_mvdr {
 
 using cplx = std::complex<double>;
 
-enum class LoadingRef { noise, trace, absolute };
+enum class LoadingRef { noise, min, trace, absolute };
 
 LoadingRef parse_loading_ref(const std::string& name);
+
+enum class GainWeightMode { inverse, phase_only, matched };
+
+GainWeightMode parse_gain_weight_mode(const std::string& name);
+std::string gain_weight_mode_to_string(GainWeightMode mode);
 
 struct MvdrParams {
     int num_elements = 0;
@@ -55,14 +59,28 @@ struct MvdrParams {
 /// Frame indices k with guard < |k - t| <= half_window inside [0, last_index].
 std::vector<int64_t> window_indices(int64_t t, int64_t last_index, int half_window, int guard);
 
-/// Read complex gains from a NumPy .npy file of shape (n_freq_file, num_elements) or
-/// (n_freq_file, subset_size) with antenna_subset, dtype complex64 or complex128,
-/// little-endian, C order (charts-utils cal_pipeline_gpu --save-avg-gains). Returns channels
-/// [first_channel, first_channel + num_freq) row-major for all num_elements antennas, as
-/// voltage-domain gains g_v = conj(g_file) (see Conventions).
+/// Read complex gains from a NumPy .npy file of shape (n_freq_file, num_elements), or
+/// (n_freq_file, n_cols) with an antenna_subset of n_cols distinct logical antennas (column
+/// j holds antenna antenna_subset[j]), dtype complex64 or complex128, little-endian, C order.
+/// Any other shape throws. Returns channels [first_channel, first_channel + num_freq)
+/// row-major for all num_elements antennas; antennas outside the subset get gain 0 (dropped).
+/// When conjugate_gains is false (default), reads format-2 voltage-domain gains
+/// (v_obs = g v) directly; set true only for legacy format-1 charts-utils files that
+/// stored conj(g_v).
 std::vector<cplx> load_gains_npy(const std::string& path, int first_channel, int num_freq,
                                  int num_elements,
-                                 const std::vector<int>& antenna_subset = {});
+                                 const std::vector<int>& antenna_subset = {},
+                                 bool conjugate_gains = false);
+
+/// Fill missing gains (non-finite or zero) of gains [freq][antenna] in place, per antenna, along
+/// the channel index: amplitude and unwrapped phase linear between solved channels; outside
+/// the solved range the amplitude of the nearest solved channel and the phase of a straight
+/// line fitted to the n_edge solved channels closest to that edge (the edge delay). Antennas
+/// with fewer than two solved channels are left unchanged. The phase across a gap of n channels
+/// is recovered only if it changes by less than pi, i.e. a relative delay below 1 / (2 n df)
+/// (22 ns for 75 channels of 0.3 MHz). Same rule as charts-mvdr
+/// tracking.interpolate_gains(edge="linear"). Returns the number of channels changed.
+int interpolate_missing_gains(std::vector<cplx>& gains, int num_freq, int num_ant, int n_edge = 20);
 
 /// Logical antenna of each correlator element: e (ascending) or n - 1 - e (descending, the
 /// order of CHARTS baseband frames and the cudaDirectBeamTracker default).
@@ -72,15 +90,39 @@ std::vector<int> element_to_antenna(int n, const std::string& antenna_order);
 std::vector<cplx> gains_to_elements(const std::vector<cplx>& gains, int num_freq,
                                     const std::vector<int>& elem_to_ant);
 
-/// Correctors c = 1 / g_v for a beamformer that multiplies its weights by c and forms
+/// Correctors c for a beamformer that multiplies its weights by c and forms
 /// y = sum_e w_e v_e (voltage-domain gains from load_gains_npy, v_obs = g_v v), laid out
-/// [freq][element]:
-/// element e takes the gain of antenna elem_to_ant[e]. Non-finite or zero gains give c = 0
-/// (the element is dropped). gains is [freq][antenna] with num_ant antennas.
+/// [freq][element]: element e takes the gain of antenna elem_to_ant[e].
+/// gain_weight_mode selects: "inverse" (1 / g_v), "phase_only" (conj(g_v) / |g_v|),
+/// or "matched" (conj(g_v)). Non-finite gains, |g_v| <= 1e-12, or |g_v| < min_gain_amp
+/// give c = 0 and increment num_dropped.
+std::vector<std::complex<float>> calibration_correctors(
+    const std::vector<cplx>& gains, int num_freq, int num_ant,
+    const std::vector<int>& elem_to_ant, int* num_dropped = nullptr,
+    GainWeightMode gain_weight_mode = GainWeightMode::inverse, float min_gain_amp = 0.0f);
+
 std::vector<std::complex<float>> calibration_correctors(const std::vector<cplx>& gains,
                                                         int num_freq, int num_ant,
                                                         const std::vector<int>& elem_to_ant,
-                                                        int* num_dropped = nullptr);
+                                                        int* num_dropped,
+                                                        const std::string& gain_weight_mode,
+                                                        float min_gain_amp = 0.0f);
+
+/// Read per-antenna or per-(freq, antenna) SEFD weights (Jy) from a NumPy .npy file of shape
+/// (n_ant,), (n_freq, n_ant), or subset columns with antenna_subset, dtype float32 or float64,
+/// little-endian C order. Returns [num_freq][num_elements] in antenna order; invalid, <=0, or
+/// non-finite entries are returned as 0.0.
+std::vector<double> load_sefd_weights_npy(const std::string& path, int first_channel, int num_freq,
+                                          int num_elements,
+                                          const std::vector<int>& antenna_subset = {});
+
+/// Scale calibration correctors [freq][element] by 1 / SEFD[freq, elem_to_ant[e]] (zeroing
+/// invalid/non-positive SEFD elements) while preserving total per-channel (and per-pol when
+/// num_pols == 2, interleaved or planar) Frobenius norm across valid elements.
+void apply_inverse_sefd_weights(std::vector<std::complex<float>>& correctors,
+                                const std::vector<double>& sefd, int num_freq, int num_ant,
+                                const std::vector<int>& elem_to_ant, int num_pols = 1,
+                                bool planar_pol = false);
 
 /// Weight update rule: the first frame whose window holds at least min_frames frames, then
 /// frames with t % update_every == 0 (and at least min_frames frames in the window).
@@ -110,11 +152,18 @@ public:
     }
 
     /// Recompute the MVDR weights from the sum of the given frames (F = sum / (n K_s)).
-    /// Returns false (weights unchanged) if a covariance is not positive definite.
+    /// A channel whose loaded covariance is not positive definite keeps its previous weights
+    /// (none before its first success: MVDR power NaN there). Returns false, weights
+    /// unchanged, if every such factorization failed.
     bool update(const std::vector<const int32_t*>& frames);
 
+    /// Channels whose factorization failed in the last update.
+    int failed_channels() const {
+        return failed_channels_;
+    }
+
     /// Beam power of one frame: out[2][num_freq][num_beams], plane 0 DFT, plane 1 MVDR
-    /// (NaN until the first update), power per sample.
+    /// (NaN in a channel without weights), power per sample.
     void beam_power(const int32_t* frame, float* out) const;
 
     /// WNG = N ||w||^2 of the current MVDR weights, [num_freq][num_beams] (0 without weights).
@@ -139,6 +188,7 @@ private:
     std::vector<std::vector<cplx>> steer_;    // per channel [beam][good element]
     std::vector<std::vector<cplx>> w_mvdr_;   // per channel [beam][good element]
     bool has_weights_ = false;
+    int failed_channels_ = 0;
 };
 
 } // namespace charts_mvdr

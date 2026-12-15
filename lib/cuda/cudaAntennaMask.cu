@@ -11,9 +11,9 @@ namespace kotekan {
 // Device Helpers (Fast Branchless Bitfield Extraction)
 // ============================================================================
 
-template <bool SWAPPED_WITH_OFFSET = false>
+template <DirectInputFormat INPUT_FMT = DirectInputFormat::INT4X2>
 __device__ __forceinline__ void decode_int4x2_fast(std::uint32_t byte_val, int& re, int& im) {
-    if constexpr (SWAPPED_WITH_OFFSET) {
+    if constexpr (INPUT_FMT == DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET) {
 #if defined(__CUDA_ARCH__)
         asm("bfe.u32 %0, %1, 4, 4;" : "=r"(re) : "r"(byte_val));
         asm("bfe.u32 %0, %1, 0, 4;" : "=r"(im) : "r"(byte_val));
@@ -22,6 +22,14 @@ __device__ __forceinline__ void decode_int4x2_fast(std::uint32_t byte_val, int& 
 #else
         re = static_cast<int>((byte_val >> 4) & 0x0Fu) - 8;
         im = static_cast<int>(byte_val & 0x0Fu) - 8;
+#endif
+    } else if constexpr (INPUT_FMT == DirectInputFormat::INT4X2_SWAPPED) {
+#if defined(__CUDA_ARCH__)
+        asm("bfe.s32 %0, %1, 4, 4;" : "=r"(re) : "r"(byte_val));
+        asm("bfe.s32 %0, %1, 0, 4;" : "=r"(im) : "r"(byte_val));
+#else
+        re = (static_cast<int>(byte_val) << 24) >> 28;
+        im = (static_cast<int>(byte_val) << 28) >> 28;
 #endif
     } else {
 #if defined(__CUDA_ARCH__)
@@ -38,7 +46,7 @@ __device__ __forceinline__ void decode_int4x2_fast(std::uint32_t byte_val, int& 
 // Multi-Moment Coalesced Inspection Kernel
 // ============================================================================
 
-template <int BLOCK_ANT, int BLOCK_SPEC, bool SWAPPED_WITH_OFFSET = false>
+template <int BLOCK_ANT, int BLOCK_SPEC, DirectInputFormat INPUT_FMT = DirectInputFormat::INT4X2>
 __global__ void __launch_bounds__(512, 2)
 inspect_antenna_moments_kernel(
     const std::uint8_t* __restrict__ raw_bytes,
@@ -70,7 +78,7 @@ inspect_antenna_moments_kernel(
         const std::uint32_t byte_val = __ldg(&raw_bytes[s * n_elem + ant]);
 
         int re, im;
-        decode_int4x2_fast<SWAPPED_WITH_OFFSET>(byte_val, re, im);
+        decode_int4x2_fast<INPUT_FMT>(byte_val, re, im);
 
         const int r2 = re * re;
         const int i2 = im * im;
@@ -82,8 +90,8 @@ inspect_antenna_moments_kernel(
         local_im2 += static_cast<unsigned int>(i2);
         local_p2  += static_cast<unsigned int>(p * p);
 
-        local_clips += static_cast<std::uint32_t>((re == 7) | (re == -8))
-                     + static_cast<std::uint32_t>((im == 7) | (im == -8));
+        local_clips += static_cast<std::uint32_t>((re >= 7) | (re <= -7))
+                     + static_cast<std::uint32_t>((im >= 7) | (im <= -7));
     }
 
     // Intra-block reduction across BLOCK_SPEC rows in shared memory
@@ -177,7 +185,8 @@ __global__ void extract_alive_antennas_coalesced_kernel(
     int num_to_extract,
     int max_alive_antennas,
     std::size_t total_spectra,
-    std::size_t n_ant)
+    std::size_t n_ant,
+    std::uint8_t zero_byte)
 {
     __shared__ int s_alive[MAX_MASK_ANTENNAS];
     const unsigned int tid = threadIdx.y * blockDim.x + threadIdx.x;
@@ -196,7 +205,7 @@ __global__ void extract_alive_antennas_coalesced_kernel(
     std::uint8_t* out_row = out_bytes + s * static_cast<std::size_t>(max_alive_antennas);
 
     for (int i = static_cast<int>(threadIdx.x); i < max_alive_antennas; i += static_cast<int>(blockDim.x)) {
-        out_row[i] = (i < num_to_extract) ? __ldg(&in_row[s_alive[i]]) : 0U;
+        out_row[i] = (i < num_to_extract) ? __ldg(&in_row[s_alive[i]]) : zero_byte;
     }
 }
 
@@ -248,7 +257,7 @@ __global__ void inject_faults_coalesced_kernel(
 // Launch Wrappers
 // ============================================================================
 
-void launch_inspect_antenna_moments(
+void launch_inspect_antenna_moments_fmt(
     const int4x2_t* __restrict__ d_voltages,
     AntennaRawStats* __restrict__ d_raw_stats,
     float* __restrict__ d_antenna_powers,
@@ -258,7 +267,7 @@ void launch_inspect_antenna_moments(
     std::size_t n_elem,
     std::size_t sample_stride,
     cudaStream_t stream,
-    bool is_swapped_withoffset)
+    DirectInputFormat input_format)
 {
     const std::size_t total_spectra = n_time * n_freq;
     if (total_spectra == 0 || n_elem == 0) return;
@@ -281,7 +290,7 @@ void launch_inspect_antenna_moments(
     constexpr unsigned int NUM_BLOCKS = 256;
 
     auto dispatch_kernel = [&](auto fmt_tag) {
-        constexpr bool F_O = decltype(fmt_tag)::value;
+        constexpr DirectInputFormat F_O = decltype(fmt_tag)::value;
         if (n_elem <= 32) {
             const dim3 block(32, 8);
             inspect_antenna_moments_kernel<32, 8, F_O><<<NUM_BLOCKS, block, 0, stream>>>(
@@ -310,10 +319,16 @@ void launch_inspect_antenna_moments(
         }
     };
 
-    if (is_swapped_withoffset) {
-        dispatch_kernel(std::true_type{});
+    if (input_format == DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET) {
+        dispatch_kernel(
+            std::integral_constant<DirectInputFormat,
+                                   DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET>{});
+    } else if (input_format == DirectInputFormat::INT4X2_SWAPPED) {
+        dispatch_kernel(
+            std::integral_constant<DirectInputFormat, DirectInputFormat::INT4X2_SWAPPED>{});
     } else {
-        dispatch_kernel(std::false_type{});
+        dispatch_kernel(
+            std::integral_constant<DirectInputFormat, DirectInputFormat::INT4X2>{});
     }
 }
 
@@ -370,7 +385,8 @@ void launch_extract_alive_antennas(
     int max_alive_antennas,
     std::size_t total_spectra,
     std::size_t n_ant,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool is_swapped_withoffset)
 {
     if (max_alive_antennas <= 0 || total_spectra == 0) return;
     if (num_to_extract < 0) num_to_extract = 0;
@@ -384,11 +400,12 @@ void launch_extract_alive_antennas(
     const dim3 block(WARP_SIZE, SPECTRA_PER_BLOCK);
     const unsigned int num_blocks =
         static_cast<unsigned int>((total_spectra + SPECTRA_PER_BLOCK - 1) / SPECTRA_PER_BLOCK);
+    const std::uint8_t zero_byte = is_swapped_withoffset ? 0x88U : 0x00U;
 
     extract_alive_antennas_coalesced_kernel<<<num_blocks, block, 0, stream>>>(
         reinterpret_cast<const std::uint8_t*>(d_voltages),
         reinterpret_cast<std::uint8_t*>(d_alive_voltages),
-        d_alive_antennas, num_to_extract, max_alive_antennas, total_spectra, n_ant);
+        d_alive_antennas, num_to_extract, max_alive_antennas, total_spectra, n_ant, zero_byte);
 }
 
 void launch_inject_faults(
@@ -412,7 +429,7 @@ void launch_inject_faults(
         d_fault_types, total_spectra, n_ant, seed);
 }
 
-template <bool SWAPPED_WITH_OFFSET = false>
+template <DirectInputFormat INPUT_FMT = DirectInputFormat::INT4X2>
 __global__ void __launch_bounds__(64, 4)
 inspect_channel_coherence_kernel(
     const std::uint8_t* __restrict__ raw_bytes,
@@ -459,7 +476,7 @@ inspect_channel_coherence_kernel(
         if (a < n_elem) {
             const std::size_t offset = (t * n_freq + f) * n_elem + a;
             const std::uint32_t byte_val = __ldg(&raw_bytes[offset]);
-            decode_int4x2_fast<SWAPPED_WITH_OFFSET>(byte_val, re, im);
+            decode_int4x2_fast<INPUT_FMT>(byte_val, re, im);
         }
 
         const int row_non_zero = __syncthreads_or((re != 0) || (im != 0));
@@ -494,7 +511,7 @@ inspect_channel_coherence_kernel(
     if (a < MAX_COH_ANT) {
         s_pwr[a] = p_a;
         s_kurt[a] = k_a;
-        s_valid[a] = (a < n_elem && p_a > 0.5f && p_a < 12.0f && k_a < 2.8f) ? 1U : 0U;
+        s_valid[a] = (a < n_elem && p_a > 0.5f && p_a < 40.0f && k_a < 2.8f) ? 1U : 0U;
     }
     __syncthreads();
 
@@ -505,9 +522,10 @@ inspect_channel_coherence_kernel(
         for (int b = 0; b < lim; ++b) {
             if (b == static_cast<int>(a) || s_valid[b] == 0U) continue;
             // Exclude same-RFSoC ADC-tile interleaving crosstalk partners (|a - b| % 8 == 0)
+            // and adjacent board/balun trace neighbors (|a - b| <= 2 on the same RFSoC)
             if (n_elem == 64 && ((a / 32U) == (static_cast<unsigned int>(b) / 32U))) {
                 const int diff = (static_cast<int>(a) > b) ? (static_cast<int>(a) - b) : (b - static_cast<int>(a));
-                if ((diff & 7) == 0) continue;
+                if ((diff & 7) == 0 || diff <= 2) continue;
             }
 
             int re_ab = 0;
@@ -539,7 +557,7 @@ inspect_channel_coherence_kernel(
     }
 }
 
-void launch_inspect_channel_coherence(
+void launch_inspect_channel_coherence_fmt(
     const int4x2_t* __restrict__ d_voltages,
     float* __restrict__ d_chan_power,
     float* __restrict__ d_chan_coh,
@@ -547,18 +565,24 @@ void launch_inspect_channel_coherence(
     std::size_t n_freq,
     std::size_t n_elem,
     cudaStream_t stream,
-    bool is_swapped_withoffset)
+    DirectInputFormat input_format)
 {
     if (n_time == 0 || n_freq == 0 || n_elem == 0 || n_elem > 64) return;
     const auto* raw_bytes = reinterpret_cast<const std::uint8_t*>(d_voltages);
     const dim3 grid(static_cast<unsigned int>(n_freq));
     const dim3 block(64U);
-    if (is_swapped_withoffset) {
-        inspect_channel_coherence_kernel<true><<<grid, block, 0, stream>>>(
-            raw_bytes, d_chan_power, d_chan_coh, n_time, n_freq, n_elem);
+    if (input_format == DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET) {
+        inspect_channel_coherence_kernel<DirectInputFormat::INT4X2_SWAPPED_WITHOFFSET>
+            <<<grid, block, 0, stream>>>(raw_bytes, d_chan_power, d_chan_coh, n_time, n_freq,
+                                         n_elem);
+    } else if (input_format == DirectInputFormat::INT4X2_SWAPPED) {
+        inspect_channel_coherence_kernel<DirectInputFormat::INT4X2_SWAPPED>
+            <<<grid, block, 0, stream>>>(raw_bytes, d_chan_power, d_chan_coh, n_time, n_freq,
+                                         n_elem);
     } else {
-        inspect_channel_coherence_kernel<false><<<grid, block, 0, stream>>>(
-            raw_bytes, d_chan_power, d_chan_coh, n_time, n_freq, n_elem);
+        inspect_channel_coherence_kernel<DirectInputFormat::INT4X2>
+            <<<grid, block, 0, stream>>>(raw_bytes, d_chan_power, d_chan_coh, n_time, n_freq,
+                                         n_elem);
     }
 }
 
