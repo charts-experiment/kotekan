@@ -513,3 +513,10 @@ target_include_directories(test_chartsAccumulate PRIVATE ${KOTEKAN_SOURCE_DIR}/l
 # test_chartsMvdr - gains loader and correlation-domain MVDR engine behind chartsMVDRBeams
 add_executable(test_chartsMvdr test_chartsMvdr.cpp)
 target_link_libraries(test_chartsMvdr PRIVATE kotekan_utils)
+
+# test_chartsFEngineSim - simulator int4x2 packing, metadata, and sky phase sign convention
+add_executable(test_chartsFEngineSim test_chartsFEngineSim.cpp
+                                     ${KOTEKAN_SOURCE_DIR}/lib/stages/chartsFEngineSim.cpp)
+target_link_libraries(test_chartsFEngineSim PRIVATE kotekan_core kotekan_metadata kotekan_utils
+                                                   ${OpenMP_CXX_LIBRARIES})
+target_include_directories(test_chartsFEngineSim PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages)

@@ -72,18 +72,15 @@ These are the only places where a conjugate belongs.
   - Samples: with `int4x2_real_high_nibble: false` (the default and every config) it reads the low
     nibble as real and gets i·v, already in the analysis convention. Its steering phase
     exp(+i k p·ŝ0) is the beam of the table above, so it points at ŝ0. Setting
-    `int4x2_real_high_nibble: true` would give x and mirrored beams with the same weights.
+    `int4x2_real_high_nibble: true` would give x and mirrored beams with the same weights, and is
+    rejected at stage construction.
   - Gains: with `conjugate_gains: false` (the default and every config) the correctors are those of
     format-2 gains: 1/g (`inverse`), conj(g)/|g| (`phase_only`) or conj(g) (`matched`), all with the
     phase of 1/g. This is right. The tracker and KLT configs load
-    `charts/config/gains/gains_sun_20261202_672x64.npy` as a format-2 placeholder (from the
-    2026-12-02 15-input array `[0..7, 32..38]`, matching
-    `gains_sun_20261202T172651_20261202T173249.npz`); the older `gains_sun_transit_1027_*.npy`
-    files remain only for the legacy loader unit tests.
-  - Open item (#78 task 1): `gains_sun_20261202_672x64.npy` predates the 12-08 C0/C1 swap
-    (inputs 32/33), the 12-11 22-antenna expansion (missing inputs 8, 9, 12, 13, 42, 43, 45, 46),
-    and the 12-11/12-13 RFSoC restarts, so it will not phase the current array. Re-solve on the
-    first Sun transit after Kotekan comes back.
+    `charts/config/gains/gains_sun_20261215_672x64.npy` (format-2 Sun gains solved 2026-12-15 for
+    the active 15-input array `[0, 1, 2, 3, 4, 5, 6, 8, 9, 12, 13, 42, 43, 45, 46]`, validated
+    on the live Sun with `conjugate_gains: false` vs `true`: 2.63x vs 1.00x on/off ratio). The
+    legacy format-1 `gains_sun_transit_1027_*.npy` files have been retired.
   - The recorded beams (`complex64`, `fp16`, `int8x2`, or `int4x2` with low nibble = real, high
     nibble = imag) are i·B; coherent dedispersion of them uses sign −1, as for v.
 - MVDR (`chartsMvdr`, `chartsMVDRBeams`) follows this convention: R = conj(S), gains loaded

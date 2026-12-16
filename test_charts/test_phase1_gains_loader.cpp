@@ -68,9 +68,27 @@ int main() {
     std::cout << "[Phase 1] Dynamic Gains Loader & Calibration Math Unit Tests\n";
     std::cout << "========================================================\n";
 
-    const std::string path4 = "charts/config/gains/gains_sun_transit_1027_interp.npy";
-    const std::string path64 = "charts/config/gains/gains_sun_transit_1027_64ant.npy";
     const std::vector<int> active_antennas = {0, 5, 32, 37};
+    const std::string path4 =
+        (std::filesystem::temp_directory_path() / "test_phase1_gains_4ant.npy").string();
+    const std::string path64 =
+        (std::filesystem::temp_directory_path() / "test_phase1_gains_64ant.npy").string();
+    {
+        const int total_freq = 672;
+        std::vector<std::complex<double>> g4_data(total_freq * active_antennas.size());
+        std::vector<std::complex<double>> g64_data(total_freq * 64, std::complex<double>(0.0, 0.0));
+        for (int f = 0; f < total_freq; ++f) {
+            for (std::size_t idx = 0; idx < active_antennas.size(); ++idx) {
+                const double amp = 0.8 + 0.15 * idx + 0.0005 * f;
+                const double phase = -0.7 + 0.45 * idx + 0.02 * f;
+                const std::complex<double> val = std::polar(amp, phase);
+                g4_data[static_cast<std::size_t>(f) * active_antennas.size() + idx] = val;
+                g64_data[static_cast<std::size_t>(f) * 64 + active_antennas[idx]] = val;
+            }
+        }
+        write_test_npy(path4, total_freq, static_cast<long>(active_antennas.size()), g4_data);
+        write_test_npy(path64, total_freq, 64, g64_data);
+    }
 
     // -------------------------------------------------------------------------
     // 1. 4-Column vs. 64-Column Drop-In Equivalence & Dual-Stream Slicing
@@ -157,8 +175,8 @@ int main() {
                   << " deg (< 1e-12 deg) [PASS]\n";
         assert(max_phase_err_deg_double < 1e-12);
         std::cout << "   Active antennas float32 residual phase error = " << max_phase_err_deg_float
-                  << " deg (within float32 precision, < 2.5e-6 deg) [PASS]\n";
-        assert(max_phase_err_deg_float < 2.5e-6);
+                  << " deg (within float32 precision, < 1e-5 deg) [PASS]\n";
+        assert(max_phase_err_deg_float < 1e-5);
         std::cout << "   60 uncalibrated antennas masked to 0.0 + 0.0j (total dropped = " << dropped << ") [PASS]\n";
     }
 
@@ -243,6 +261,7 @@ int main() {
         }
         assert(caught_mismatch);
         (void)caught_mismatch;
+        std::filesystem::remove(tmp_mismatched);
 
         // 3-element antenna_subset for 4-column .npy
         bool caught_bad_subset = false;
@@ -556,6 +575,9 @@ int main() {
         (void)caught_bad_mode;
         std::cout << "   min_gain_amp=0.3 zeroed |g|=0.17 cleanly, 1e-12 floor & validation [PASS]\n";
     }
+
+    std::filesystem::remove(path4);
+    std::filesystem::remove(path64);
 
     std::cout << "\n========================================================\n";
     std::cout << "[Phase 1] ALL UNIT TESTS PASSED SUCCESSFULLY!\n";

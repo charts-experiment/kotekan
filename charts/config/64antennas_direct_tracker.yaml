@@ -302,7 +302,7 @@ gpu:
           time_unroll: 4
           beam_tile_size: 4        # Fuses beams in warp registers; cuts VRAM bandwidth by 4x
           enable_cuda_graph: false # Direct launch takes <3 us; graphs unnecessary and unsafe in multi-threaded stages
-          gains_file: charts/config/gains/gains_sun_20261202_672x64.npy # Format-2 placeholder (12-02 15-ant); re-solve after restart (#78)
+          gains_file: charts/config/gains/gains_sun_20261215_672x64.npy # Format-2 Sun gains (2026-12-15, 15 active ants)
           gain_weight_mode: "phase_only"
           conjugate_gains: false
           min_gain_amp: 0.3
@@ -380,7 +380,7 @@ gpu:
           time_unroll: 4
           beam_tile_size: 4
           enable_cuda_graph: false
-          gains_file: charts/config/gains/gains_sun_20261202_672x64.npy # Format-2 placeholder (12-02 15-ant); re-solve after restart (#78)
+          gains_file: charts/config/gains/gains_sun_20261215_672x64.npy # Format-2 Sun gains (2026-12-15, 15 active ants)
           gain_weight_mode: "phase_only"
           conjugate_gains: false
           min_gain_amp: 0.3
