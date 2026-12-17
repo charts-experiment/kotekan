@@ -18,7 +18,9 @@
 #include <stdint.h>   // for uint32_t, uint8_t
 #include <string.h>   // for strerror
 #include <sys/stat.h> // for stat
-#include <thread>     // for sleep_for
+#include <chrono>     // for nanoseconds, system_clock
+#include <stdexcept>  // for runtime_error
+#include <thread>     // for sleep_for, sleep_until
 #include <unistd.h>   // for gethostname, sleep
 
 
@@ -56,6 +58,10 @@ rawFileRead::rawFileRead(Config& config, const std::string& unique_name,
     // something downstream is tied to the wall clock. See the class doc: this is a floor
     // on the frame period, not a rate lock.
     frame_period_us = config.get_default<uint64_t>(unique_name, "frame_period_us", 0);
+    frame_start_unix_ns = config.get_default<int64_t>(unique_name, "frame_start_unix_ns", 0);
+    frame_period_ns = config.get_default<uint64_t>(unique_name, "frame_period_ns", 0);
+    if (frame_start_unix_ns > 0 && frame_period_ns == 0)
+        throw std::runtime_error("rawFileRead: frame_start_unix_ns needs frame_period_ns");
 }
 
 rawFileRead::~rawFileRead() {}
@@ -65,6 +71,7 @@ void rawFileRead::main_thread() {
     int file_num = 0;
     int repeats_done = 0;
     int frame_id = 0;
+    uint64_t frames_published = 0;
     uint8_t* frame = nullptr;
     char hostname[64];
     gethostname(hostname, 64);
@@ -170,12 +177,19 @@ void rawFileRead::main_thread() {
 
             INFO("rawFileRead: Read frame data from {:s} into {:s}[{:d}]", full_path,
                  buf->buffer_name, frame_id);
+            if (frame_start_unix_ns > 0) {
+                const std::chrono::nanoseconds t(frame_start_unix_ns
+                                                 + frames_published * frame_period_ns);
+                std::this_thread::sleep_until(std::chrono::system_clock::time_point(
+                    std::chrono::duration_cast<std::chrono::system_clock::duration>(t)));
+            }
             buf->mark_frame_full(unique_name, frame_id);
             frame_id = (frame_id + 1) % buf->num_frames;
+            frames_published++;
 
             // sleep_for, not usleep: useconds_t is 32-bit, so a period past
             // ~4.29 s would silently truncate (and POSIX.1-2008 dropped usleep).
-            if (frame_period_us > 0)
+            if (frame_period_us > 0 && frame_start_unix_ns == 0)
                 std::this_thread::sleep_for(std::chrono::microseconds(frame_period_us));
         }
 

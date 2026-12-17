@@ -46,6 +46,13 @@
  *                          A consumer that needs to know where in the file it is
  *                          should derive that from the frame metadata, not from
  *                          elapsed wall time.
+ * @conf   frame_start_unix_ns  Int64. If > 0, publish frame k (counted from 0 across
+ *                          files) no earlier than frame_start_unix_ns + k *
+ *                          frame_period_ns on the system clock, instead of sleeping
+ *                          frame_period_us after each frame. The schedule is absolute,
+ *                          so the read time does not accumulate. Default 0 = off.
+ * @conf   frame_period_ns  Uint64. Frame period for frame_start_unix_ns. Required when
+ *                          frame_start_unix_ns is set.
  */
 class rawFileRead : public kotekan::Stage {
 public:
@@ -68,6 +75,8 @@ private:
     int max_repeats;
     // Realtime replay pacing: microseconds to sleep per frame (0 = unthrottled)
     uint64_t frame_period_us;
+    int64_t frame_start_unix_ns;
+    uint64_t frame_period_ns;
 };
 
 #endif
