@@ -1,0 +1,9 @@
+minichunks registrados: 17878 (shard 0: 8941, shard 1: 8937)
+shard 0: período medio entre chunks 2.185779 s (1118 chunks)
+shard 0: duración del envío (listo -> fin) p50 207.3 ms, máx 1397.1 ms
+shard 0: atraso al quedar listo (listo - t_obj) p50 0.06 ms, máx 642.51 ms, > 10 ms: 4
+shard 0: fin del envío - t_obj p50 207.4 ms, máx 1397.2 ms
+shard 1: período medio entre chunks 2.190302 s (1116 chunks)
+shard 1: duración del envío (listo -> fin) p50 207.1 ms, máx 859.5 ms
+shard 1: atraso al quedar listo (listo - t_obj) p50 0.06 ms, máx 99.20 ms, > 10 ms: 2
+shard 1: fin del envío - t_obj p50 207.2 ms, máx 859.5 ms

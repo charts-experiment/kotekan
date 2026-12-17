@@ -1,0 +1,17 @@
+variant: rfi
+frames: 8954
+first_seq: 655360
+last_seq: 734085120
+unix_ns_at_seq_0: 1797410651407898002
+utc_seq_0: '2026-12-16T08:44:11.407898+00:00'
+receiver: 192.168.100.2:5000
+frame_period_us: 230000
+noise_only: false
+expected_duration_s: 2445.0389333333333
+injections: 533
+mask: m1
+mask_rescale: true
+pacing: absolute
+t_start_ns: 1797410653865252242
+frame_period_ns: 273039360
+send_rule: seq sent at unix_ns_at_seq_0 + (seq + 81920) * 3333 ns
