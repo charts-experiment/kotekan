@@ -553,6 +553,37 @@ void apply_inverse_sefd_weights(std::vector<std::complex<float>>& correctors,
 
     for (int f = 0; f < num_freq; ++f) {
         for (int pol = 0; pol < np; ++pol) {
+            // First pass: find max inverse-SEFD in (double) so the per-antenna
+            // normalisation stays in (0, 1] and cannot overflow/underflow float32.
+            double max_inv_s = 0.0;
+            for (int e = 0; e < n_elem; ++e) {
+                const int e_pol =
+                    (np == 1) ? 0 : (planar_pol ? (e / std::max(1, n_elem / np)) : (e % np));
+                if (e_pol != pol)
+                    continue;
+                const int ant = elem_to_ant[e];
+                if (ant < 0 || ant >= num_ant)
+                    continue;
+                const double s = sefd[static_cast<std::size_t>(f) * num_ant + ant];
+                if (!std::isfinite(s) || s <= 0.0)
+                    continue;
+                const double inv_s = 1.0 / s;
+                if (inv_s > max_inv_s)
+                    max_inv_s = inv_s;
+            }
+            if (max_inv_s <= 0.0) {
+                // No valid SEFD in this (f, pol): zero every corrector of this pol.
+                for (int e = 0; e < n_elem; ++e) {
+                    const int e_pol =
+                        (np == 1) ? 0 : (planar_pol ? (e / std::max(1, n_elem / np)) : (e % np));
+                    if (e_pol != pol)
+                        continue;
+                    correctors[static_cast<std::size_t>(f) * n_elem + e] =
+                        std::complex<float>(0.0f, 0.0f);
+                }
+                continue;
+            }
+
             double sum_old2 = 0.0;
             double sum_new2 = 0.0;
             for (int e = 0; e < n_elem; ++e) {
@@ -561,31 +592,42 @@ void apply_inverse_sefd_weights(std::vector<std::complex<float>>& correctors,
                 if (e_pol != pol)
                     continue;
                 const int ant = elem_to_ant[e];
+                if (ant < 0 || ant >= num_ant)
+                    continue;  // out-of-range element mapping: skip safely
                 const std::size_t c_idx = static_cast<std::size_t>(f) * n_elem + e;
                 const std::complex<float> c = correctors[c_idx];
                 const double c_norm =
                     static_cast<double>(c.real()) * c.real() + static_cast<double>(c.imag()) * c.imag();
-                if (c_norm <= 0.0 || ant < 0 || ant >= num_ant)
+                if (c_norm <= 0.0)
                     continue;
                 const double s = sefd[static_cast<std::size_t>(f) * num_ant + ant];
                 if (!std::isfinite(s) || s <= 0.0) {
                     correctors[c_idx] = std::complex<float>(0.0f, 0.0f);
                     continue;
                 }
+                // inv_s_norm in (0, 1] in double: immune to float32 overflow/underflow.
+                // max_inv_s cancels out identically when multiplied by scale below.
+                const double inv_s_norm = (1.0 / s) / max_inv_s;
                 sum_old2 += c_norm;
-                const float inv_s = static_cast<float>(1.0 / s);
-                correctors[c_idx] *= inv_s;
-                sum_new2 += c_norm * static_cast<double>(inv_s) * static_cast<double>(inv_s);
+                sum_new2 += c_norm * inv_s_norm * inv_s_norm;
             }
-            if (sum_old2 > 0.0 && sum_new2 > 0.0) {
-                const float scale = static_cast<float>(std::sqrt(sum_old2 / sum_new2));
-                for (int e = 0; e < n_elem; ++e) {
-                    const int e_pol =
-                        (np == 1) ? 0 : (planar_pol ? (e / std::max(1, n_elem / np)) : (e % np));
-                    if (e_pol != pol)
-                        continue;
-                    correctors[static_cast<std::size_t>(f) * n_elem + e] *= scale;
-                }
+            double scale = 1.0;
+            if (sum_old2 > 0.0 && sum_new2 > 0.0)
+                scale = std::sqrt(sum_old2 / sum_new2);
+            for (int e = 0; e < n_elem; ++e) {
+                const int e_pol =
+                    (np == 1) ? 0 : (planar_pol ? (e / std::max(1, n_elem / np)) : (e % np));
+                if (e_pol != pol)
+                    continue;
+                const int ant = elem_to_ant[e];
+                if (ant < 0 || ant >= num_ant)
+                    continue;  // out-of-range element mapping: skip safely
+                const std::size_t c_idx = static_cast<std::size_t>(f) * n_elem + e;
+                const double s = sefd[static_cast<std::size_t>(f) * num_ant + ant];
+                if (!std::isfinite(s) || s <= 0.0)
+                    continue;  // already zeroed above
+                const double inv_s_norm = (1.0 / s) / max_inv_s;
+                correctors[c_idx] *= static_cast<float>(inv_s_norm * scale);
             }
         }
     }

@@ -360,12 +360,20 @@ def reload_kotekan_gains(
     url: str,
     gains_path: Path | str,
     sefd_weights_file: str = "",
+    gain_weight_mode: str | None = None,
     timeout_s: float = 3.0,
 ) -> Dict[str, Any]:
-    """Trigger kotekan POST /direct_tracker/reload_gains and return JSON reply."""
+    """Trigger kotekan POST /direct_tracker/reload_gains and return JSON reply.
+
+    gain_weight_mode ("inverse", "phase_only", or "matched") is forwarded in the POST
+    payload so a caller pushing a sefd_weights_file can switch the live tracker to
+    "inverse" in the same /reload_gains call (existing YAMLs default to "phase_only").
+    """
     payload: Dict[str, Any] = {"gains_file": str(Path(gains_path).resolve())}
     if sefd_weights_file:
         payload["sefd_weights_file"] = str(sefd_weights_file)
+    if gain_weight_mode is not None:
+        payload["gain_weight_mode"] = gain_weight_mode
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -408,6 +416,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--n-iter", type=int, default=25, help="WALS iterations")
     parser.add_argument("--out", required=True, help="Output (672, 64) complex64 .npy path")
     parser.add_argument("--reload-url", default="", help="Optional kotekan POST reload_gains URL")
+    parser.add_argument("--sefd-weights-file", default="", help="Optional SEFD weights .npy to POST with reload_gains")
+    parser.add_argument("--gain-weight-mode", default=None, choices=["inverse", "phase_only", "matched"], help="gain_weight_mode to POST with reload_gains")
     args = parser.parse_args(argv)
 
     epochs = []
@@ -441,7 +451,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     saved = save_gains_atomic(args.out, gains_full)
     diag["saved_path"] = str(saved)
     if args.reload_url:
-        diag["reload_reply"] = reload_kotekan_gains(args.reload_url, saved)
+        diag["reload_reply"] = reload_kotekan_gains(args.reload_url, saved, gain_weight_mode=args.gain_weight_mode)
     print(json.dumps(diag, indent=2))
     return 0
 

@@ -1,3 +1,6 @@
+#ifndef _USE_MATH_DEFINES
+#define _USE_MATH_DEFINES
+#endif
 #include "chartsMvdr.hpp"
 #include <iostream>
 #include <vector>
@@ -576,10 +579,210 @@ int main() {
         std::cout << "   min_gain_amp=0.3 zeroed |g|=0.17 cleanly, 1e-12 floor & validation [PASS]\n";
     }
 
+    // -------------------------------------------------------------------------
+    // 8. Inverse gain + true SEFD proxy: c = (1/g) * (1/SEFD) = conj(g) / sigma^2
+    //    SEFD[f, a] = sigma^2[f, a] / |g_v[f, a]|^2  =>  c = conj(g) / sigma^2
+    // -------------------------------------------------------------------------
+    {
+        std::cout << "8. Testing inverse gain + true SEFD proxy (c = conj(g) / sigma^2)\n";
+        auto elem_to_ant = charts_mvdr::element_to_antenna(64, "descending");
+        const int num_freq = 3;
+        const int num_ant = 64;
+        const int np = 2;
+
+        // Non-uniform per-antenna gains and per-channel noise variances
+        std::vector<std::complex<double>> g(num_freq * num_ant, std::complex<double>(0.0, 0.0));
+        std::vector<double> sigma2(num_freq * num_ant, 1.0);
+        for (int f = 0; f < num_freq; ++f) {
+            for (int a = 0; a < num_ant; ++a) {
+                const double mag = 0.5 + 0.1 * (a + f);
+                const double ph = 0.3 * (a - f);
+                g[static_cast<std::size_t>(f) * num_ant + a] = std::polar(mag, ph);
+                sigma2[static_cast<std::size_t>(f) * num_ant + a] = 1.0 + 0.5 * (a % 7) + 0.25 * f;
+            }
+        }
+
+        // Dead antenna: SEFD = 0 -> must be zeroed without perturbing survivors
+        const int dead_ant = 10;
+        for (int f = 0; f < num_freq; ++f) {
+            sigma2[static_cast<std::size_t>(f) * num_ant + dead_ant] = 0.0;
+        }
+
+        // SEFD = sigma^2 / |g|^2
+        std::vector<double> sefd(num_freq * num_ant, 0.0);
+        for (int f = 0; f < num_freq; ++f) {
+            for (int a = 0; a < num_ant; ++a) {
+                const double g2 = std::norm(g[static_cast<std::size_t>(f) * num_ant + a]);
+                if (g2 > 0.0 && sigma2[static_cast<std::size_t>(f) * num_ant + a] > 0.0)
+                    sefd[static_cast<std::size_t>(f) * num_ant + a] = sigma2[static_cast<std::size_t>(f) * num_ant + a] / g2;
+            }
+        }
+
+        int dropped = 0;
+        auto corr = charts_mvdr::calibration_correctors(
+            g, num_freq, num_ant, elem_to_ant, &dropped, "inverse", 0.0f);
+
+        // Apply SEFD weighting
+        charts_mvdr::apply_inverse_sefd_weights(corr, sefd, num_freq, num_ant, elem_to_ant, np, false);
+
+        // Verify: c[f, e] == conj(g) / sigma^2 up to a single positive scalar per (f, pol)
+        for (int f = 0; f < num_freq; ++f) {
+            for (int pol = 0; pol < np; ++pol) {
+                double ratio = 0.0;
+                int n_valid = 0;
+                for (int e = 0; e < num_ant; ++e) {
+                    const int e_pol = e % np;
+                    if (e_pol != pol)
+                        continue;
+                    const int a = elem_to_ant[e];
+                    const auto c = corr[static_cast<std::size_t>(f) * num_ant + e];
+                    const auto gv = g[static_cast<std::size_t>(f) * num_ant + a];
+                    const double s = sefd[static_cast<std::size_t>(f) * num_ant + a];
+                    if (!std::isfinite(s) || s <= 0.0) {
+                        assert(c.real() == 0.0f && c.imag() == 0.0f);
+                        continue;
+                    }
+                    const std::complex<double> expected = std::conj(gv) / sigma2[static_cast<std::size_t>(f) * num_ant + a];
+                    const std::complex<double> got(c.real(), c.imag());
+                    const double mag_exp = std::abs(expected);
+                    const double mag_got = std::abs(got);
+                    if (mag_exp > 0.0 && mag_got > 0.0) {
+                        const double r = mag_got / mag_exp;
+                        if (n_valid == 0)
+                            ratio = r;
+                        else
+                            assert(std::abs(r - ratio) < 1e-5);  // same scalar across antennas
+                        const double phase_err = std::abs(std::arg(got * std::conj(expected)));
+                        assert(phase_err < 1e-4);  // phase matches exactly
+                        ++n_valid;
+                    }
+                }
+                assert(n_valid > 0);
+                (void)ratio;
+            }
+        }
+
+        // Dead antenna (SEFD=0) is exactly zero in all channels
+        for (int f = 0; f < num_freq; ++f)
+            for (int e = 0; e < num_ant; ++e)
+                if (elem_to_ant[e] == dead_ant) {
+                    assert(corr[static_cast<std::size_t>(f) * num_ant + e].real() == 0.0f);
+                    assert(corr[static_cast<std::size_t>(f) * num_ant + e].imag() == 0.0f);
+                }
+        std::cout << "   inverse + SEFD == conj(g)/sigma^2 up to per-(freq,pol) scalar; dead antenna zeroed [PASS]\n";
+    }
+
+    // -------------------------------------------------------------------------
+    // 9a. Uniformly scaled SEFD -> scale invariance of correctors
+    // -------------------------------------------------------------------------
+    {
+        std::cout << "9a. Testing uniformly scaled SEFD (scale invariance)\n";
+        auto elem_to_ant = charts_mvdr::element_to_antenna(64, "descending");
+        const int num_freq = 2;
+        const int num_ant = 64;
+        const int np = 1;
+
+        std::vector<std::complex<double>> g(num_freq * num_ant, std::complex<double>(1.0, 0.0));
+        std::vector<double> sefd1(num_freq * num_ant, 1.0);
+        std::vector<double> sefd2(num_freq * num_ant, 4.0);  // uniformly 4x
+
+        int dropped = 0;
+        auto corr1 = charts_mvdr::calibration_correctors(g, num_freq, num_ant, elem_to_ant, &dropped, "inverse", 0.0f);
+        auto corr2 = corr1;
+        charts_mvdr::apply_inverse_sefd_weights(corr1, sefd1, num_freq, num_ant, elem_to_ant, np, false);
+        charts_mvdr::apply_inverse_sefd_weights(corr2, sefd2, num_freq, num_ant, elem_to_ant, np, false);
+
+        for (std::size_t i = 0; i < corr1.size(); ++i)
+            assert(std::abs(corr1[i] - corr2[i]) < 1e-6f);
+        std::cout << "   uniform SEFD scaling leaves correctors unchanged [PASS]\n";
+    }
+
+    // -------------------------------------------------------------------------
+    // 9b. Mixed extreme SEFD (finiteness only): huge and tiny SEFD must not crash
+    // -------------------------------------------------------------------------
+    {
+        std::cout << "9b. Testing mixed extreme SEFD (finiteness only)\n";
+        auto elem_to_ant = charts_mvdr::element_to_antenna(64, "descending");
+        const int num_freq = 1;
+        const int num_ant = 64;
+        const int np = 1;
+
+        std::vector<std::complex<double>> g(num_freq * num_ant, std::complex<double>(1.0, 0.0));
+        std::vector<double> sefd(num_freq * num_ant, 1.0);
+        sefd[0] = 1e30f;   // huge SEFD -> tiny weight
+        sefd[1] = 1e-30f;  // tiny SEFD -> huge weight (clamped by max_inv_s)
+
+        int dropped = 0;
+        auto corr = charts_mvdr::calibration_correctors(g, num_freq, num_ant, elem_to_ant, &dropped, "inverse", 0.0f);
+        charts_mvdr::apply_inverse_sefd_weights(corr, sefd, num_freq, num_ant, elem_to_ant, np, false);
+
+        for (std::size_t i = 0; i < corr.size(); ++i)
+            assert(std::isfinite(corr[i].real()) && std::isfinite(corr[i].imag()));
+        std::cout << "   extreme SEFD: all correctors finite, no overflow/underflow [PASS]\n";
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. All-zero-SEFD channel -> all correctors zeroed
+    // -------------------------------------------------------------------------
+    {
+        std::cout << "10. Testing all-zero-SEFD channel -> all correctors zeroed\n";
+        auto elem_to_ant = charts_mvdr::element_to_antenna(64, "descending");
+        const int num_freq = 1;
+        const int num_ant = 64;
+        const int np = 1;
+
+        std::vector<std::complex<double>> g(num_freq * num_ant, std::complex<double>(1.0, 0.0));
+        std::vector<double> sefd(num_freq * num_ant, 0.0);  // all SEFD = 0 -> all invalid
+
+        int dropped = 0;
+        auto corr = charts_mvdr::calibration_correctors(g, num_freq, num_ant, elem_to_ant, &dropped, "inverse", 0.0f);
+        charts_mvdr::apply_inverse_sefd_weights(corr, sefd, num_freq, num_ant, elem_to_ant, np, false);
+
+        for (std::size_t i = 0; i < corr.size(); ++i)
+            assert(corr[i].real() == 0.0f && corr[i].imag() == 0.0f);
+        std::cout << "   all-zero SEFD: every corrector exactly zero [PASS]\n";
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. Out-of-range / negative elem_to_ant entry (-1): no crash, no OOB sefd access.
+    //     Call apply_inverse_sefd_weights directly with pre-built correctors.
+    // -------------------------------------------------------------------------
+    {
+        std::cout << "11. Testing out-of-range elem_to_ant (-1) -> no crash\n";
+        const int num_freq = 1;
+        const int num_ant = 64;
+        const int n_elem = 64;
+        const int np = 1;
+
+        // elem 0 -> ant -1 (out of range), elems 1..63 -> ant 0..62
+        std::vector<int> elem_to_ant_bad(n_elem);
+        elem_to_ant_bad[0] = -1;
+        for (int e = 1; e < n_elem; ++e)
+            elem_to_ant_bad[e] = e - 1;
+
+        // Pre-built correctors: all 1.0f (as if from 1/g with g=1)
+        std::vector<std::complex<float>> corr(static_cast<std::size_t>(num_freq) * n_elem,
+                                              std::complex<float>(1.0f, 0.0f));
+        std::vector<double> sefd(num_freq * num_ant, 1.0);
+
+        charts_mvdr::apply_inverse_sefd_weights(corr, sefd, num_freq, num_ant, elem_to_ant_bad, np, false);
+
+        // Element 0 (ant -1) must be left untouched (skipped, not OOB access)
+        const auto c0 = corr[static_cast<std::size_t>(0) * n_elem + 0];
+        assert(std::abs(c0 - std::complex<float>(1.0f, 0.0f)) < 1e-6f);
+        // All other elements scaled by inv_s * scale (SEFD=1 -> inv_s_norm=1, scale=1)
+        for (int e = 1; e < n_elem; ++e) {
+            const auto c = corr[static_cast<std::size_t>(0) * n_elem + e];
+            assert(std::isfinite(c.real()) && std::isfinite(c.imag()));
+            assert(std::abs(c - std::complex<float>(1.0f, 0.0f)) < 1e-5f);
+        }
+        std::cout << "   out-of-range elem_to_ant: no crash, element 0 skipped, others scaled [PASS]\n";
+    }
+
     std::filesystem::remove(path4);
     std::filesystem::remove(path64);
 
-    std::cout << "\n========================================================\n";
+    std::cout << "\n========================================================";
     std::cout << "[Phase 1] ALL UNIT TESTS PASSED SUCCESSFULLY!\n";
     std::cout << "========================================================\n";
     return 0;
