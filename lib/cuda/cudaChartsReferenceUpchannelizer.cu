@@ -30,9 +30,11 @@ __global__ void reference_analysis_table_kernel(double2* table) {
     const double sinc = sinpi(4.0 * sp) / (3.141592653589793238462643383279502884 * 4.0 * sp);
     const double h = c * c * sinc / 32.0;
 
-    // exp(-2 pi i (u - 15.5) s / 32) = exp(-i pi (2u - 31) s / 32). The integer
-    // (2u - 31) s is reduced modulo 64 first, so the angle is exact in float64.
-    int n = ((2 * u - 31) * s) % 64;
+    // exp(+2 pi i (u - 15.5) s / 32) = exp(-i pi (31 - 2u) s / 32). The unpacked input
+    // low + i*high = i*conj(x_raw) = i*v has a reversed in-channel frequency axis, so the
+    // positive exponent puts output fine channel u in ascending RF order
+    // f_c + (u - 15.5)/32 * 300 kHz. Reducing (31 - 2u) s modulo 64 keeps the angle exact in fp64.
+    int n = ((31 - 2 * u) * s) % 64;
     if (n < 0)
         n += 64;
     double sn, cs;

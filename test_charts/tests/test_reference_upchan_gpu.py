@@ -5,7 +5,7 @@ Run with ~/miniconda3/envs/kotekan_test/bin/python -m test_charts.tests.test_ref
 
 Equation (both the reference command and the numpy expectation evaluate it directly):
 
-    Y[m, f*32 + u, e] = G[u] sum_{s=0}^{127} h_s x[32m - 96 + s, f, e] exp(-2 pi i (u - 15.5) s / 32)
+    Y[m, f*32 + u, e] = G[u] sum_{s=0}^{127} h_s x[32m - 96 + s, f, e] exp(+2 pi i (u - 15.5) s / 32)
     h_s = cos^2(pi s') sinc(4 s') / 32,  s' = (2s - 127) / 256
 
 x = low nibble + i*high nibble (-8..7); samples before a frame come from the previous frame of
@@ -81,11 +81,11 @@ def window(denominator: int = WINDOW_DENOMINATOR) -> np.ndarray:
 
 
 def analysis(denominator: int = WINDOW_DENOMINATOR, alternating: bool = True) -> np.ndarray:
-    """km[s][u] = h_s exp(-2 pi i (u - 15.5) s / 32). alternating=False drops the (-1)^(s//32)
+    """km[s][u] = h_s exp(+2 pi i (u - 15.5) s / 32). alternating=False drops the (-1)^(s//32)
     that the whole-prototype phase gives a branch implementation (negative control)."""
     s = np.arange(128)[:, None]
     u = np.arange(U)[None, :]
-    km = window(denominator)[:, None] * np.exp(-2j * np.pi * (u - 15.5) * s / 32)
+    km = window(denominator)[:, None] * np.exp(2j * np.pi * (u - 15.5) * s / 32)
     if not alternating:
         km = km * (-1.0) ** (s // 32)
     return km
@@ -253,7 +253,8 @@ def make_frames(t_raw: int, n_frames: int, shard: int, seed: int) -> list[np.nda
         for i, f in enumerate(range(64, 128)):
             nu = (bins[i % len(bins)] - 15.5) / 32
             amp = 3.0 + 4.0 * ((i // len(bins)) % 2)
-            ph = 2 * np.pi * (nu * t[:, None] + 0.37 * elements[None, :] + 0.11 * f)
+            # encode() packs s = low + i*high = i*conj(x_raw) directly; RF offset +nu is -nu in s.
+            ph = 2 * np.pi * (-nu * t[:, None] + 0.37 * elements[None, :] + 0.11 * f)
             z = amp * np.exp(1j * ph)
             fr[:, f] = encode(np.clip(np.rint(z.real), -8, 7), np.clip(np.rint(z.imag), -8, 7))
         noise = rng.standard_normal((t_raw, 192, E, 2), dtype=np.float32) * 2
@@ -438,7 +439,7 @@ class SmallSize(GpuCase):
                                                     "max_err_over_allow": worst}
                 self.assertEqual(bad, 0, f"shard {shard} frame {k}: {report}")
         # Closed-form impulses: one nonzero sample x at raw time t0 (frame k) gives
-        # Y[m,f*32+u,e] = G[u] h_s x exp(-2 pi i (u-15.5) s/32), s = t0 + 96 - 32m (+T if the
+        # Y[m,f*32+u,e] = G[u] h_s x exp(+2 pi i (u-15.5) s/32), s = t0 + 96 - 32m (+T if the
         # impulse is in the previous frame), and zero for every other m.
         h = window()
         checked = 0
@@ -457,7 +458,7 @@ class SmallSize(GpuCase):
                             s = tt + offset + 96 - 32 * m
                             if 0 <= s < 128:
                                 for u in range(U):
-                                    ang = -2 * math.pi * (u - 15.5) * s / 32
+                                    ang = 2 * math.pi * (u - 15.5) * s / 32
                                     want[m, u] += g[u] * h[s] * x * complex(math.cos(ang),
                                                                             math.sin(ang))
                     got = (re[:, f * U:(f + 1) * U, e].astype(np.float64)
@@ -577,6 +578,45 @@ class ProductionSize(GpuCase):
                 del prod, re, im
         record("test3_production_vs_reference", report)
         self.assertFalse(failures, f"bound violations: {failures}")
+
+
+# =========================================================================== 3b. asymmetric ramp
+
+class AsymmetricRampGain(GpuCase):
+    """Production vs the GPU reference with G = 1 and asymmetric ramp G[u] = 1 + u/31.
+    A mirrored gain index must fail the production bound."""
+
+    T_RAW = 1280
+    N_FRAMES = 2
+
+    def test_3b_asymmetric_ramp_gain_vs_reference(self):
+        t = self.T_RAW
+        seqs = [i * t for i in range(self.N_FRAMES)]
+        resets = {0}
+        ramp = [float(np.float32(1.0 + u / (U - 1))) for u in range(U)]
+        gains = {0: ramp, 1: [1.0] * U}
+        frames = {s: make_frames(t, self.N_FRAMES, s, 41) for s in (0, 1)}
+        run = run_pipeline(self.root / "asym_ramp", frames, t_raw=t, depth=2, sequences=seqs,
+                           gains=gains, fine_output=True, reference=True)
+        self.assert_run(run, self.N_FRAMES, ("fine", "fine_ref_re", "fine_ref_im"))
+        report = {"gain_shard0": ramp, "gain_shard1": gains[1]}
+        for shard in (0, 1):
+            for k in range(self.N_FRAMES):
+                f = run["files"]
+                _, prod = read_fine(f["fine", shard][k], t)
+                _, re = read_ref(f["fine_ref_re", shard][k], t)
+                _, im = read_ref(f["fine_ref_im", shard][k], t)
+                s_ref = compare_production(frames[shard], resets, k, gains[shard], prod, re, im)
+                report[f"shard{shard}_frame{k}"] = s_ref
+                self.assertEqual(s_ref["violations"], 0, json.dumps(s_ref))
+                if shard == 0:
+                    # Negative control: mirrored ramp G[31 - u] must fail on significant components.
+                    y_bad = numpy_fine(frames[0], resets, k, np.asarray(ramp[::-1], np.float64))
+                    bad = compare_production(frames[0], resets, k, ramp, prod,
+                                             y_bad.real, y_bad.imag)
+                    report[f"shard0_frame{k}_mirrored_gain_control"] = bad
+                    self.assertGreater(bad["violations"], 1000, json.dumps(bad))
+        record("test3b_asymmetric_ramp_gain", report)
 
 
 # =========================================================================== 4. fine output neutral

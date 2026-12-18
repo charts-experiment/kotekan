@@ -152,7 +152,7 @@ def fine_sigma_per_u(raw: np.ndarray, n_seg: int = 1024) -> tuple[np.ndarray, fl
     s = np.arange(128)
     var_u = []
     for u in range(U):
-        k = np.exp(-2j * np.pi * np.outer(nu - (u - 15.5) / 32, s)) @ h
+        k = np.exp(2j * np.pi * np.outer(nu + (u - 15.5) / 32, s)) @ h
         var_u.append(np.mean(p * np.abs(k) ** 2) / 2)
     return np.sqrt(np.array(var_u)), float(np.mean(p) / 2)
 

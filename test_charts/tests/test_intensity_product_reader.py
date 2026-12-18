@@ -32,14 +32,14 @@ B, GROUP = 128, 16
 
 
 def base_descriptor() -> dict:
-    """A v3 descriptor of the full product without a beams block (as written before
-    2026-11-24), with only the fields the reader uses. Self-contained: the stored real
-    descriptors live in test_charts/results, which is not versioned."""
+    """A v4 descriptor of the full product without a beams block, with only the fields
+    the reader uses. Self-contained: the stored real descriptors live in test_charts/results,
+    which is not versioned."""
     n_time, n_freq = 48, 10752
     return {
-        "schema": "charts-intensity-product-v3", "shard": 0, "T_raw": 15360, "U": 32, "K": 10,
+        "schema": "charts-intensity-product-v4", "shard": 0, "T_raw": 15360, "U": 32, "K": 10,
         "intensity": {"dtype": "int8", "shape": [n_time, n_freq, B]},
-        "frequency": {"nu0_hz": 300e6, "dnu_hz": 300e3},
+        "frequency": {"nu0_hz": 300e6, "dnu_hz": 300e3, "fine_order": "ascending"},
         "association": {"key": ["shard", "FPGA_SEQ_NUM", "T_raw"]},
         "history": {"fine_format": "fp16",
                     "upchan_gain": {"values": [1.0] * 32, "normalization": "none"}},
@@ -88,7 +88,10 @@ class StoredDescriptors(unittest.TestCase):
             self.skipTest("no stored v3 descriptor")
         real = json.loads(STORED[0].read_text())
         syn = base_descriptor()
-        for path in (("schema",), ("U",), ("K",), ("T_raw",), ("intensity", "shape"),
+        self.assertEqual(real["schema"], "charts-intensity-product-v3")
+        self.assertEqual(ip.fine_order(real), "descending")
+        self.assertEqual(ip.fine_order(syn), "ascending")
+        for path in (("U",), ("K",), ("T_raw",), ("intensity", "shape"),
                      ("int8", "chunk"), ("int8", "parameters", "frequency_tiles"),
                      ("int8", "parameters", "beam_tiles"), ("int8", "parameters", "count"),
                      ("history", "fine_format")):
@@ -98,17 +101,36 @@ class StoredDescriptors(unittest.TestCase):
             self.assertEqual(a, b, path)
 
     def test_v3_without_beams_must_have_128_beams(self):
+        for schema in ("charts-intensity-product-v3", "charts-intensity-product-v4"):
+            with self.subTest(schema=schema):
+                d = base_descriptor()
+                d["schema"] = schema
+                d["intensity"]["shape"][2] = 48
+                with self.assertRaisesRegex(ip.ProductError, "expected 128"):
+                    load(d)
+
+    def test_v4_requires_ascending_fine_order(self):
         d = base_descriptor()
-        d["intensity"]["shape"][2] = 48
-        with self.assertRaisesRegex(ip.ProductError, "expected 128"):
-            load(d)
+        self.assertEqual(ip.fine_order(load(d)), "ascending")
+        missing = copy.deepcopy(d)
+        del missing["frequency"]["fine_order"]
+        with self.assertRaisesRegex(ip.ProductError, "fine_order"):
+            load(missing)
+        wrong = copy.deepcopy(d)
+        wrong["frequency"]["fine_order"] = "descending"
+        with self.assertRaisesRegex(ip.ProductError, "fine_order"):
+            load(wrong)
 
     def test_older_schemas_still_accepted(self):
         d = base_descriptor()
-        for schema in ("charts-intensity-product-v1", "charts-intensity-product-v2"):
+        del d["frequency"]["fine_order"]
+        for schema in ("charts-intensity-product-v1", "charts-intensity-product-v2",
+                       "charts-intensity-product-v3"):
             with self.subTest(schema=schema):
                 old = dict(d, schema=schema)
-                np.testing.assert_array_equal(ip.beam_indices(load(old)), np.arange(B))
+                loaded = load(old)
+                np.testing.assert_array_equal(ip.beam_indices(loaded), np.arange(B))
+                self.assertEqual(ip.fine_order(loaded), "descending")
 
 
 class BeamsBlock(unittest.TestCase):

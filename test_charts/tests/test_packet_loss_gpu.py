@@ -74,7 +74,7 @@ def constant_fine_power(raw_n_time, *, reset, amplitude=7, previous_amplitude=7)
     s = np.arange(128)
     q = (2 * s - 127) / 256          # CHORD upchan.jl window
     h = np.cos(np.pi * q) ** 2 * np.sinc(4 * q) / 32
-    phase = np.exp(-2j * np.pi * (np.arange(32)[:, None] - 15.5) * s / 32)
+    phase = np.exp(2j * np.pi * (np.arange(32)[:, None] - 15.5) * s / 32)
     if reset:
         previous_amplitude = 0
     # Two constant plateaus, one on either side of the frame boundary. This also

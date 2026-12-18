@@ -6,7 +6,7 @@ Expectations are analytical, per fixture, never a port of the kernels:
 * Beamforming: V[t,f,b] = sum_e W[b,f,e] x[t,f,e] with x = low nibble + i*high nibble,
   P = sum over the window of |V|^2 (sum-power, tails sum only the supplied spectra).
 * Fine channelization: the documented section-2 equation, evaluated as a direct 128-tap sum
-  Y[m,f,u,e] = G[u] sum_s h_s x[32m-96+s,f,e] exp(-2 pi i (u-15.5) s/32) in float64, with the
+  Y[m,f,u,e] = G[u] sum_s h_s x[32m-96+s,f,e] exp(+2 pi i (u-15.5) s/32) in float64, with the
   CHORD upchan.jl window h_s = cos^2(pi s') sinc(4 s') / 32, s' = (2s - 127)/256, zero
   history at startup or after a sequence jump, then each component rounded to float16
   (round to nearest even), as the GPU stores it (fp32 FIR/FFT, no clamp, no int4 rounding).
@@ -106,7 +106,9 @@ def analysis_matrix(alternating_sign: bool = True,
     complete-prototype phase contributes to a branch implementation (s = 32j + p)."""
     s = np.arange(128)[:, None]
     u = np.arange(U)[None, :]
-    km = prototype(denominator)[:, None] * np.exp(-2j * np.pi * (u - 15.5) * s / 32)
+    # Unpacked x = low + i*high = i*conj(x_raw) reverses in-channel frequency, so +2j puts
+    # fine channel u in ascending RF frequency order f_c + (u - 15.5)/32 * 300 kHz.
+    km = prototype(denominator)[:, None] * np.exp(2j * np.pi * (u - 15.5) * s / 32)
     if not alternating_sign:
         km = km * ((-1.0) ** (s // 32))
     return km
@@ -465,7 +467,9 @@ def fine_fixture(t_raw: int, seed: int, n0: int = 0,
         g = f % 12
 
         def tone(offset_bins, a=amp[f]):
-            return a[None, :] * np.exp(1j * (2 * np.pi * offset_bins * n / 32 + phases[f][None, :]))
+            # quantize_input packs s = low + i*high = i*conj(x_raw) directly; a positive RF offset
+            # +offset_bins in x_raw therefore rotates as exp(-2 pi i * offset_bins * n / 32) in s.
+            return a[None, :] * np.exp(1j * (-2 * np.pi * offset_bins * n / 32 + phases[f][None, :]))
 
         if g < 5:
             u0 = TONE_BINS[g]

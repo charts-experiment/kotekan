@@ -10,9 +10,10 @@ fp16 fine path (FP16_TC_ARCHITECTURE.md). Acceptance:
 * Index wiring. With G = 1 except G[u0] = 3, only fine channels f*32 + u0 change, in every
   local coarse channel and on both shards, by a power ratio of 9 (linear path; fp16 rounding
   of 3X vs 3 x fp16(X) only perturbs it at the 1e-3 level). A second u0 checks the order.
-* Descriptor v3: history.upchan_gain carries the values, unity flag, source, reference,
+* Descriptor v4: history.upchan_gain carries the values, unity flag, source, reference,
   purpose, placement and the SHA-256 of the applied float32 [336*32] array;
-  ip.upchan_gain() returns that array; history.fine_format is fp16, no fine_quantization.
+  ip.upchan_gain() returns that array; history.fine_format is fp16, no fine_quantization;
+  frequency.fine_order is "ascending".
 * Invalid configurations are rejected with their message: wrong length, <= 0, > 3000 (fp16
   range), source inconsistent with the values, unknown source, the removed quantize_clamp.
   NaN is rejected by the kotekan config parser (JSON has no NaN) before the command's own
@@ -139,7 +140,8 @@ class UpchanGainGpu(unittest.TestCase):
     def test_descriptor_records_gain(self):
         unity = self.run_fine("d_unity", shard=0, fmt="float32")
         d = ip.load_descriptor(unity["descriptor"])
-        self.assertEqual(d["schema"], "charts-intensity-product-v3")
+        self.assertEqual(d["schema"], ip.SCHEMA)
+        self.assertEqual(d["frequency"]["fine_order"], "ascending")
         self.assertEqual(d["history"]["fine_format"], "fp16")
         self.assertNotIn("fine_quantization", d["history"])
         self.assertIn("(2s - 127)/256", d["history"]["pfb"])

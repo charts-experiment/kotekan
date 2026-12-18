@@ -30,7 +30,10 @@ namespace beamformer {
 // intensity.dtype "none" (output_format: none) were added to v3 on 2026-11-28 without a schema
 // bump; the int4 block is present only when an int4 output is configured, so the descriptor
 // of a configuration without int4 outputs is unchanged.
-inline constexpr const char* product_schema = "charts-intensity-product-v3";
+// v4 (2026-12-18): fine channels within each 300 kHz coarse channel are written in ascending
+// RF frequency order (frequency.fine_order = "ascending", f_c + (u - 15.5)/32 * dnu), fixing
+// v1..v3 where the unpacked low + i*high input inverted u within each coarse channel (31 - u).
+inline constexpr const char* product_schema = "charts-intensity-product-v4";
 
 struct ProductDescription {
     bool int8 = true;
@@ -100,6 +103,7 @@ inline nlohmann::json product_descriptor(const ProductDescription& p) {
          {{"nu0_hz", p.freq_zero_hz},
           {"dnu_hz", p.freq_step_hz},
           {"rule", "nu0 + (336*shard + f + (u - 15.5)/32) * dnu, index f*32 + u"},
+          {"fine_order", "ascending"},
           {"first_hz", p.frequencies_hz.front()},
           {"last_hz", p.frequencies_hz.back()},
           {"rf_mapping_confirmed", false}}},
@@ -113,7 +117,8 @@ inline nlohmann::json product_descriptor(const ProductDescription& p) {
         {"history",
          json{{"pfb", "4-tap sinc-Hanning, L=128, CHORD upchan.jl window "
                               "s' = (2s - 127)/256, coefficients include 1/32 and no other "
-                              "normalization, forward FFT, centered half-bin order, fp32 "
+                              "normalization, forward FFT with bin u mapped to 31 - u for "
+                              "ascending RF fine-channel order, centered half-bin grid, fp32 "
                               "arithmetic"},
                        {"fine_format", "fp16"},
                        {"fine_conversion", "fp32 -> fp16 round to nearest even after G(u); no "

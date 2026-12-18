@@ -3,7 +3,7 @@
 Run with /usr/bin/python3 -m test_charts.tests.test_stage_d_product_gpu [--results-dir PATH].
 
 Acceptance:
-* cudaChartsBeamformerCommand writes charts-intensity-product-v3 (product_descriptor_file);
+* cudaChartsBeamformerCommand writes charts-intensity-product-v4 (product_descriptor_file);
   its shape/dtype/U/K/frequency map/timing/weights identity/exposure/int8 sections match the
   configuration and the frame files, and test_charts.sim.intensity_product round-trips them.
 * int8 offset/scale per 1x16x16 chunk is exported per frame (gpu_mem_quant_params ->
@@ -236,6 +236,7 @@ class ProductGpu(unittest.TestCase):
         if fmt == "float32":
             self.assertIsNone(d["int8"])
         self.assertEqual(d["schema"], ip.SCHEMA)
+        self.assertEqual(d["frequency"]["fine_order"], "ascending")
         self.assertEqual(d["history"]["fine_format"], "fp16")
         self.assertNotIn("fine_quantization", d["history"])
         self.assertIn("(2s - 127)/256", d["history"]["pfb"])
@@ -246,9 +247,10 @@ class ProductGpu(unittest.TestCase):
         self.assertIn("not bit-reproducible", d["beamformer"]["arithmetic"])
         self.assertEqual(d["weights"]["device"]["precision"], "fp16")
         self.assertIn("normalization", d["history"]["upchan_gain"])
-        # The reader requires the complete v3 description.
+        # The reader requires the complete v4 description.
         for path in (("beamformer",), ("weights", "device"),
-                     ("history", "upchan_gain", "normalization"), ("history", "fine_format")):
+                     ("history", "upchan_gain", "normalization"), ("history", "fine_format"),
+                     ("frequency", "fine_order")):
             bad = json.loads(json.dumps(d))
             node = bad
             for key in path[:-1]:

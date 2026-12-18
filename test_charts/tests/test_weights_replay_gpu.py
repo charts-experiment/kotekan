@@ -79,8 +79,9 @@ def pack_fine_voltage(gains, shard, n_source, positions, h0):
     x_corr = amp[:, None] * g * np.exp(1j * phase)                           # x′ (correlator)
     x = bw.charts_logical_to_kotekan_raw(1j * np.conj(x_corr), axis=-1)       # [F][64]
     n = np.arange(FINE_T_RAW)[:, None]
-    # e^{2πi (u−15.5) n/32} with integer phase indexing: exact for any n.
-    tone = np.exp(2j * np.pi * (((2 * u[None, :] - 31) * n) % 64) / 64)       # [T][F]
+    # An RF tone exp(+2πi (u-15.5) n/32) on x_corr becomes exp(-2πi (u-15.5) n/32) after
+    # x = i*conj(x_corr) (packed low nibble real). Integer phase indexing is exact for any n.
+    tone = np.exp(-2j * np.pi * (((2 * u[None, :] - 31) * n) % 64) / 64)      # [T][F]
     y = x[None, :, :] * tone[:, :, None]
     re = np.clip(np.rint(y.real), -7, 7).astype(np.int64)
     im = np.clip(np.rint(y.imag), -7, 7).astype(np.int64)

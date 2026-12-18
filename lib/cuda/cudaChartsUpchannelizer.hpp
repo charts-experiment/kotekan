@@ -89,10 +89,11 @@ inline double upchannelized_bin_fraction(const std::size_t fine_bin) {
 // -----------------------------------------------------------------------------
 // Device Stage Launchers (Caller-Owned Buffers & Stream, Non-Blocking)
 // -----------------------------------------------------------------------------
-// Writes fp16 fine voltages fine_voltage[t][f*32 + u][e] (__half2: real, imag), with no
-// clamp or re-quantization. upchan_gain: optional device array [n_coarse * 32] of real gains
-// G[f*32 + u] (centred half-bin order) applied in fp32 after the FFT and before the fp16
-// conversion (CHORD upchan.jl step 7). nullptr is unity.
+// Writes fp16 fine voltages fine_voltage[t][f*32 + u][e] (__half2: real, imag), with u in
+// ascending RF frequency order f_c + (u - 15.5)/32 * 300 kHz and no clamp or re-quantization.
+// upchan_gain: optional device array [n_coarse * 32] of real gains G[f*32 + u] (output ascending
+// order) applied in fp32 after the FFT and before the fp16 conversion (CHORD upchan.jl step 7).
+// nullptr is unity.
 void launch_fused_upchannelizer(cudaStream_t stream, const std::uint8_t* raw_payload,
                                 const std::uint8_t* history_samples, bool history_initialized,
                                 __half2* fine_voltage, std::size_t raw_n_time,

@@ -249,12 +249,16 @@ __global__ void fused_upchannelizer_kernel(
 
     fft32_in_place(r_real, r_imag);
 
-    // Optional real fine-channel gain G[f*32 + u] (CHORD upchan.jl step 7, E5 = G * E4), in
-    // fp32 before the fp16 conversion. nullptr means unity.
+    // Ascending RF frequency order: unpack_complex_int4 decodes low + i*high = i*conj(x_raw) = i*v,
+    // which reverses the in-channel frequency axis under a forward FFT. FFT bin u therefore maps to
+    // output fine channel u_out = 31 - u, at f_c + (u_out - 15.5)/32 * 300 kHz.
+    // Optional real fine-channel gain G[f*32 + u_out] (CHORD upchan.jl step 7, E5 = G * E4) is
+    // indexed by output frequency and applied in fp32 before the fp16 conversion. nullptr is unity.
     if (upchan_gain != nullptr) {
         #pragma unroll
         for (std::size_t u = 0; u < 32; ++u) {
-            const float g = __ldg(&upchan_gain[f * 32 + u]);
+            const std::size_t u_out = (upchannelization_factor - 1) - u;
+            const float g = __ldg(&upchan_gain[f * 32 + u_out]);
             r_real[u] *= g;
             r_imag[u] *= g;
         }
@@ -264,7 +268,8 @@ __global__ void fused_upchannelizer_kernel(
     const std::size_t base_out_idx = (t_out * n_coarse + f) * 32;
     #pragma unroll
     for (std::size_t u = 0; u < 32; ++u) {
-        const std::size_t out_idx = (base_out_idx + u) * n_element + e;
+        const std::size_t u_out = (upchannelization_factor - 1) - u;
+        const std::size_t out_idx = (base_out_idx + u_out) * n_element + e;
         fine_voltage[out_idx] = __floats2half2_rn(r_real[u], r_imag[u]);
     }
 }

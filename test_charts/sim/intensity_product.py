@@ -1,4 +1,4 @@
-"""Reader/decoder for the CHARTS integrated intensity product (charts-intensity-product-v1..v3).
+"""Reader/decoder for the CHARTS integrated intensity product (charts-intensity-product-v1..v4).
 
 The descriptor is the JSON sidecar written by cudaChartsBeamformerCommand when
 `product_descriptor_file` is configured. Frame records are native rawFileWrite records:
@@ -19,12 +19,15 @@ import numpy as np
 
 from .packet_loss import read_product
 
-SCHEMA = "charts-intensity-product-v3"
+SCHEMA = "charts-intensity-product-v4"
 # v1 descriptors (before 2026-11-02) have no history.upchan_gain; their fine gain is unity.
 # v2: int4 fine path (beamform-64). v3: fp16 fine path, no fine_quantization block; fp16
 # device weights (weights.device), beamformer.{kernel, arithmetic} and
 # history.upchan_gain.normalization are required.
-SUPPORTED_SCHEMAS = ("charts-intensity-product-v1", "charts-intensity-product-v2", SCHEMA)
+# v4 (2026-12-18): fine channels inside each coarse channel are in ascending RF frequency
+# order (frequency.fine_order = "ascending"); v1..v3 wrote them inverted (31 - u).
+FP16_SCHEMAS = ("charts-intensity-product-v3", SCHEMA)
+SUPPORTED_SCHEMAS = ("charts-intensity-product-v1", "charts-intensity-product-v2", *FP16_SCHEMAS)
 BEAMFORMER_KERNELS = ("tensor_core", "scalar_reference")
 INVALID_CODE = -128
 BEAM_GROUP_SIZE = 16
@@ -42,26 +45,29 @@ def load_descriptor(path: Path) -> dict:
     for key in ("shard", "T_raw", "K", "U", "intensity", "frequency", "association"):
         if key not in d:
             raise ProductError(f"descriptor lacks {key!r}")
-    if d["schema"] == SCHEMA:
+    if d["schema"] in FP16_SCHEMAS:
         history = d.get("history") or {}
         if "fine_quantization" in history:
-            raise ProductError("v3 descriptor must not carry history.fine_quantization")
+            raise ProductError(f"{d['schema']} descriptor must not carry history.fine_quantization")
         if history.get("fine_format") != "fp16":
-            raise ProductError("v3 descriptor must declare history.fine_format = 'fp16'")
+            raise ProductError(f"{d['schema']} descriptor must declare history.fine_format = 'fp16'")
         if "normalization" not in (history.get("upchan_gain") or {}):
-            raise ProductError("v3 descriptor must declare history.upchan_gain.normalization")
+            raise ProductError(f"{d['schema']} descriptor must declare history.upchan_gain.normalization")
         device = (d.get("weights") or {}).get("device") or {}
         if device.get("precision") != "fp16" or not device.get("effective_sha256"):
-            raise ProductError("v3 descriptor must describe the fp16 device weights "
+            raise ProductError(f"{d['schema']} descriptor must describe the fp16 device weights "
                                "(weights.device.precision, effective_sha256)")
         if (d.get("beamformer") or {}).get("kernel") not in BEAMFORMER_KERNELS:
-            raise ProductError(f"v3 descriptor must name beamformer.kernel, one of "
+            raise ProductError(f"{d['schema']} descriptor must name beamformer.kernel, one of "
                                f"{BEAMFORMER_KERNELS}")
+    if d["schema"] == SCHEMA:
+        if (d.get("frequency") or {}).get("fine_order") != "ascending":
+            raise ProductError("v4 descriptor must declare frequency.fine_order = 'ascending'")
     if "beams" in d:
         _check_beams(d)
-    elif d["schema"] == SCHEMA and d["intensity"]["shape"][2] != 128:
-        # v3 without the block predates beam selection and always wrote B = 128.
-        raise ProductError(f"v3 descriptor without a beams block has intensity.shape[2] = "
+    elif d["schema"] in FP16_SCHEMAS and d["intensity"]["shape"][2] != 128:
+        # v3+ without the block predates beam selection and always wrote B = 128.
+        raise ProductError(f"{d['schema']} descriptor without a beams block has intensity.shape[2] = "
                            f"{d['intensity']['shape'][2]}, expected 128")
     return d
 
@@ -112,6 +118,15 @@ def beam_positions(d: dict, beams) -> np.ndarray:
         raise ProductError(f"beams {missing} were not written (beams.groups = "
                            f"{d.get('beams', {}).get('groups')})")
     return np.asarray([where[int(b)] for b in beams], dtype=np.int64)
+
+
+def fine_order(d: dict) -> str:
+    """In-coarse-channel RF fine-bin order: 'ascending' for v4+, 'descending' for v1..v3
+    (written before the 2026-12-18 fix, where fine index u sat at f_c + (15.5 - u)/32 * dnu)."""
+    order = (d.get("frequency") or {}).get("fine_order")
+    if order is not None:
+        return str(order)
+    return "descending"
 
 
 def frequencies_hz(d: dict) -> np.ndarray:
