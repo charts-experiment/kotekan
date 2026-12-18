@@ -56,7 +56,7 @@ def base_config(num_beams: int, out: Path) -> dict:
             cfg.pop(key)
         cfg[f"sengine_buf_{shard}"] = dict(cfg[f"exposure_buf_{shard}"],
                                            frame_size="sengine_frame_bytes")
-        gpu = cfg[f"gpu_beamformer_{shard}"]
+        gpu = cfg["gpu"][f"gpu_{shard}"]
         gpu["out_buffers"] = {"sengine": f"sengine_buf_{shard}",
                               "exposure": f"exposure_buf_{shard}"}
         cmds = []

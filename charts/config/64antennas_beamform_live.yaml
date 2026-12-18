@@ -178,124 +178,128 @@ zero_samples_1:
   sample_size: num_local_freq * num_elements
 
 ##########################################################################################
-# GPU beamformer, one cudaProcess per shard on the same GPU (distinct gpu_mem names).
+# GPU beamformer, one cudaProcess per shard on the same GPU (distinct gpu_mem names), at
+# /gpu/gpu_<shard> like the correlator (charts/CONTRIBUTING.md), so the monitoring host scrapes
+# REST /gpu_profile/gpu/gpu_<N>.
 # Streams: H2D 0, CHARTS command 2, all D2H copies 1.
 ##########################################################################################
-gpu_beamformer_0:
-  kotekan_stage: cudaProcess
-  gpu_id: 0
-  buffer_depth: gpu_buffer_depth
-  in_buffers:
-    raw: network_capture_buf_0
-    missing: mask_buffer_zeros_0
-  out_buffers:
-    intensity: intensity_buf_0
-    qparams: qparams_buf_0
-    exposure: exposure_buf_0
-  commands:
-    - name: cudaInputData
-      in_buf: raw
-      gpu_mem: charts.voltage.shard0
-      cuda_stream: 0
-    - name: cudaInputData
-      in_buf: missing
-      gpu_mem: charts.missing.shard0
-      cuda_stream: 0
-    - name: cudaSyncInput
-    - name: cudaChartsBeamformerCommand
-      input_mode: fine
-      output_format: int8
-      # output_beam_groups: [0, 1, 2, 3]   # write only these 16-beam groups (see frame bytes)
-      in_buf: raw
-      out_buf: intensity
-      shard_id: 0
-      gpu_mem_voltage: charts.voltage.shard0
-      gpu_mem_intensity: charts.intensity.shard0
-      in_buf_missing: missing
-      mask_shard_id: 0
-      gpu_mem_missing: charts.missing.shard0
-      out_buf_exposure: exposure
-      gpu_mem_exposure: charts.exposure.shard0
-      gpu_mem_quant_params: charts.qparams.shard0
-      out_buf_quant_params: qparams
-      product_descriptor_file: /dev/shm/charts_bf_live/intensity.shard0.product.json
-      # weights_file: /data/beamform/weights/weights_fine_shard0.npy
-      # weights_descriptor: /data/beamform/weights/weights_fine_shard0.json
-      cuda_stream: 2
-    - name: cudaSyncOutput
-    - name: cudaOutputData
-      in_buf: raw
-      gpu_mem: charts.intensity.shard0
-      out_buf: intensity
-      cuda_stream: 1
-    - name: cudaOutputData
-      in_buf: raw
-      gpu_mem: charts.exposure.shard0
-      out_buf: exposure
-      cuda_stream: 1
-    - name: cudaOutputData
-      in_buf: raw
-      gpu_mem: charts.qparams.shard0
-      out_buf: qparams
-      cuda_stream: 1
+gpu:
+  profiling: true   # REST /gpu_profile/gpu/gpu_<N>, scraped into Prometheus (kotekan_gpu_profile_*)
+  gpu_0:
+    kotekan_stage: cudaProcess
+    gpu_id: 0
+    buffer_depth: gpu_buffer_depth
+    in_buffers:
+      raw: network_capture_buf_0
+      missing: mask_buffer_zeros_0
+    out_buffers:
+      intensity: intensity_buf_0
+      qparams: qparams_buf_0
+      exposure: exposure_buf_0
+    commands:
+      - name: cudaInputData
+        in_buf: raw
+        gpu_mem: charts.voltage.shard0
+        cuda_stream: 0
+      - name: cudaInputData
+        in_buf: missing
+        gpu_mem: charts.missing.shard0
+        cuda_stream: 0
+      - name: cudaSyncInput
+      - name: cudaChartsBeamformerCommand
+        input_mode: fine
+        output_format: int8
+        # output_beam_groups: [0, 1, 2, 3]   # write only these 16-beam groups (see frame bytes)
+        in_buf: raw
+        out_buf: intensity
+        shard_id: 0
+        gpu_mem_voltage: charts.voltage.shard0
+        gpu_mem_intensity: charts.intensity.shard0
+        in_buf_missing: missing
+        mask_shard_id: 0
+        gpu_mem_missing: charts.missing.shard0
+        out_buf_exposure: exposure
+        gpu_mem_exposure: charts.exposure.shard0
+        gpu_mem_quant_params: charts.qparams.shard0
+        out_buf_quant_params: qparams
+        product_descriptor_file: /dev/shm/charts_bf_live/intensity.shard0.product.json
+        # weights_file: /data/beamform/weights/weights_fine_shard0.npy
+        # weights_descriptor: /data/beamform/weights/weights_fine_shard0.json
+        cuda_stream: 2
+      - name: cudaSyncOutput
+      - name: cudaOutputData
+        in_buf: raw
+        gpu_mem: charts.intensity.shard0
+        out_buf: intensity
+        cuda_stream: 1
+      - name: cudaOutputData
+        in_buf: raw
+        gpu_mem: charts.exposure.shard0
+        out_buf: exposure
+        cuda_stream: 1
+      - name: cudaOutputData
+        in_buf: raw
+        gpu_mem: charts.qparams.shard0
+        out_buf: qparams
+        cuda_stream: 1
 
-gpu_beamformer_1:
-  kotekan_stage: cudaProcess
-  gpu_id: 0
-  buffer_depth: gpu_buffer_depth
-  in_buffers:
-    raw: network_capture_buf_1
-    missing: mask_buffer_zeros_1
-  out_buffers:
-    intensity: intensity_buf_1
-    qparams: qparams_buf_1
-    exposure: exposure_buf_1
-  commands:
-    - name: cudaInputData
-      in_buf: raw
-      gpu_mem: charts.voltage.shard1
-      cuda_stream: 0
-    - name: cudaInputData
-      in_buf: missing
-      gpu_mem: charts.missing.shard1
-      cuda_stream: 0
-    - name: cudaSyncInput
-    - name: cudaChartsBeamformerCommand
-      input_mode: fine
-      output_format: int8
-      # output_beam_groups: [0, 1, 2, 3]   # write only these 16-beam groups (see frame bytes)
-      in_buf: raw
-      out_buf: intensity
-      shard_id: 1
-      gpu_mem_voltage: charts.voltage.shard1
-      gpu_mem_intensity: charts.intensity.shard1
-      in_buf_missing: missing
-      mask_shard_id: 1
-      gpu_mem_missing: charts.missing.shard1
-      out_buf_exposure: exposure
-      gpu_mem_exposure: charts.exposure.shard1
-      gpu_mem_quant_params: charts.qparams.shard1
-      out_buf_quant_params: qparams
-      product_descriptor_file: /dev/shm/charts_bf_live/intensity.shard1.product.json
-      # weights_file: /data/beamform/weights/weights_fine_shard1.npy
-      # weights_descriptor: /data/beamform/weights/weights_fine_shard1.json
-      cuda_stream: 2
-    - name: cudaSyncOutput
-    - name: cudaOutputData
-      in_buf: raw
-      gpu_mem: charts.intensity.shard1
-      out_buf: intensity
-      cuda_stream: 1
-    - name: cudaOutputData
-      in_buf: raw
-      gpu_mem: charts.exposure.shard1
-      out_buf: exposure
-      cuda_stream: 1
-    - name: cudaOutputData
-      in_buf: raw
-      gpu_mem: charts.qparams.shard1
-      out_buf: qparams
-      cuda_stream: 1
+  gpu_1:
+    kotekan_stage: cudaProcess
+    gpu_id: 0
+    buffer_depth: gpu_buffer_depth
+    in_buffers:
+      raw: network_capture_buf_1
+      missing: mask_buffer_zeros_1
+    out_buffers:
+      intensity: intensity_buf_1
+      qparams: qparams_buf_1
+      exposure: exposure_buf_1
+    commands:
+      - name: cudaInputData
+        in_buf: raw
+        gpu_mem: charts.voltage.shard1
+        cuda_stream: 0
+      - name: cudaInputData
+        in_buf: missing
+        gpu_mem: charts.missing.shard1
+        cuda_stream: 0
+      - name: cudaSyncInput
+      - name: cudaChartsBeamformerCommand
+        input_mode: fine
+        output_format: int8
+        # output_beam_groups: [0, 1, 2, 3]   # write only these 16-beam groups (see frame bytes)
+        in_buf: raw
+        out_buf: intensity
+        shard_id: 1
+        gpu_mem_voltage: charts.voltage.shard1
+        gpu_mem_intensity: charts.intensity.shard1
+        in_buf_missing: missing
+        mask_shard_id: 1
+        gpu_mem_missing: charts.missing.shard1
+        out_buf_exposure: exposure
+        gpu_mem_exposure: charts.exposure.shard1
+        gpu_mem_quant_params: charts.qparams.shard1
+        out_buf_quant_params: qparams
+        product_descriptor_file: /dev/shm/charts_bf_live/intensity.shard1.product.json
+        # weights_file: /data/beamform/weights/weights_fine_shard1.npy
+        # weights_descriptor: /data/beamform/weights/weights_fine_shard1.json
+        cuda_stream: 2
+      - name: cudaSyncOutput
+      - name: cudaOutputData
+        in_buf: raw
+        gpu_mem: charts.intensity.shard1
+        out_buf: intensity
+        cuda_stream: 1
+      - name: cudaOutputData
+        in_buf: raw
+        gpu_mem: charts.exposure.shard1
+        out_buf: exposure
+        cuda_stream: 1
+      - name: cudaOutputData
+        in_buf: raw
+        gpu_mem: charts.qparams.shard1
+        out_buf: qparams
+        cuda_stream: 1
 
 ##########################################################################################
 # Writers (one frame per file; Kotekan exits after run_frames files on each writer)
