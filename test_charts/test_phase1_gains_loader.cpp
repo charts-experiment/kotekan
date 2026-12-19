@@ -461,6 +461,26 @@ int main() {
         const float w5 = std::abs(corr[58]);
         assert(std::abs((w0 / w5) - 4.0f) < 1e-5f);
 
+        // 4-column SEFD file without antenna_subset must throw (no silent {0,5,32,37} fallback)
+        bool caught_no_subset = false;
+        try {
+            (void)charts_mvdr::load_sefd_weights_npy(tmp_sefd2d, 0, 2, 64, {});
+        } catch (const std::runtime_error&) {
+            caught_no_subset = true;
+        }
+        assert(caught_no_subset);
+        (void)caught_no_subset;
+
+        // Duplicate antenna index in antenna_subset must throw
+        bool caught_dup_subset = false;
+        try {
+            (void)charts_mvdr::load_sefd_weights_npy(tmp_sefd2d, 0, 2, 64, {0, 5, 5, 37});
+        } catch (const std::runtime_error&) {
+            caught_dup_subset = true;
+        }
+        assert(caught_dup_subset);
+        (void)caught_dup_subset;
+
         std::filesystem::remove(tmp_sefd1d);
         std::filesystem::remove(tmp_sefd2d);
         std::cout << "   Inverse-SEFD weights (|w0|/|w5|=" << (w0 / w5) << ", norm preserved) [PASS]\n";

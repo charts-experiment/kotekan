@@ -490,17 +490,21 @@ std::vector<double> load_sefd_weights_npy(const std::string& path, int first_cha
         }
     } else if (!antenna_subset.empty() && static_cast<long>(antenna_subset.size()) == cols) {
         col_map = antenna_subset;
-    } else if (antenna_subset.empty() && cols == 4 && num_elements == 64) {
-        col_map.assign(std::begin(kotekan::charts::constants::calibrated_antennas_sun_transit),
-                       std::end(kotekan::charts::constants::calibrated_antennas_sun_transit));
     } else {
         throw std::runtime_error("charts_mvdr: SEFD file " + path + " has " + std::to_string(cols)
-                                 + " columns, expected " + std::to_string(num_elements));
+                                 + " columns: expected " + std::to_string(num_elements)
+                                 + " (one per input), or an antenna subset with one entry per "
+                                   "column (got "
+                                 + std::to_string(antenna_subset.size()) + ")");
     }
 
+    std::vector<char> seen(static_cast<std::size_t>(num_elements), 0);
     for (int ant : col_map) {
         if (ant < 0 || ant >= num_elements)
             throw std::runtime_error("charts_mvdr: antenna index out of range in SEFD file " + path);
+        if (seen[ant]++)
+            throw std::runtime_error("charts_mvdr: antenna " + std::to_string(ant)
+                                     + " repeated in the antenna subset for SEFD file " + path);
     }
 
     if (!is_1d && first_channel + num_freq > rows)
