@@ -29,6 +29,7 @@ def test_beams_gains_and_shutdown(tmp_path):
         gains_file=tmp_path / "g.npy",
         gains_first_channel=0,
         conjugate_gains=False,
+        gain_weight_mode="inverse",
     )
     cfg = yaml.safe_load(p.read_text())
     c = _cmd(cfg)
@@ -37,6 +38,7 @@ def test_beams_gains_and_shutdown(tmp_path):
     assert c["max_beams"] == 2 and c["initial_active_beams"] == 2
     assert c["gains_file"].endswith("g.npy") and c["gains_first_channel"] == 0
     assert c["conjugate_gains"] is False
+    assert c["gain_weight_mode"] == "inverse"
     assert c["antenna_order"] == "descending"
     assert cfg["baseband_reader"]["end_interrupt"] is False
     assert cfg["tracker_dump"]["exit_after_n_files"] == 20
@@ -51,7 +53,20 @@ def test_without_gains(tmp_path):
     )
     c = _cmd(yaml.safe_load(p.read_text()))
     assert "gains_file" not in c and "gains_first_channel" not in c
+    assert "gain_weight_mode" not in c
     with pytest.raises(ValueError):
         create_tracker_gains_yaml(
             tmp_path / "t.yaml", tmp_path, "w", tmp_path, "b", 5, beams=[]
+        )
+    with pytest.raises(ValueError):
+        create_tracker_gains_yaml(
+            tmp_path / "t.yaml",
+            tmp_path,
+            "w",
+            tmp_path,
+            "b",
+            5,
+            beams=[(0.0, 0.0)],
+            gains_file=tmp_path / "g.npy",
+            gain_weight_mode="invalid",
         )
