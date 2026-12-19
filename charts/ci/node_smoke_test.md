@@ -38,10 +38,10 @@ sudo charts/ci/node_smoke_test.sh [-t SECONDS] [-o OUTDIR] [-b KOTEKAN_BIN] [-a 
 | `-t` | 120 | Run time per config, counted from the alignment. |
 | `-o` | `/data/smoke_test/<date>_<commit>` | Output directory. |
 | `-b` | `<repo>/build/kotekan/kotekan` | kotekan binary. The commit in the output directory name and `summary.md` is that of the source tree it was built from. |
-| `-a` | `signal_antennas` of `~/kotekan_charts_next/charts/config/64antennas_corr.yaml` | Antennas: `0,4,32,36`, or a config to take `signal_antennas` from. |
+| `-a` | `CHARTS_CONNECTED_INPUTS` of charts-constants, imported with the `-p` python; without charts-constants, `signal_antennas` of `~/kotekan_charts_next/charts/config/64antennas_corr.yaml` | Antennas: `0,4,32,36`, or a config to take `signal_antennas` from. |
 | `-k` | none | Calibration table for `cudaVisibilityCalibrator`, or `none` for pass-through. Also adds `64antennas_corr_cal` and `64antennas_corr_trigger_cal` to the default configs. |
 | `-r` | none | Production output directory to compare autocorrelation levels against (check 8). |
-| `-p` | `~/charts-utils/.venv/bin/python` | Python with pyyaml, and charts-utils for checks 7 and 8. |
+| `-p` | `~/charts-utils/.venv/bin/python` | Python with pyyaml, charts-constants for the default antennas, and charts-utils for checks 7 and 8. |
 | `-w` | 180 | Alignment timeout in seconds, counted from launch. |
 
 Without config arguments it runs `64antennas_corr`, `64antennas_corr_triggered_baseband` and
