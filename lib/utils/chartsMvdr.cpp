@@ -553,8 +553,9 @@ void apply_inverse_sefd_weights(std::vector<std::complex<float>>& correctors,
 
     for (int f = 0; f < num_freq; ++f) {
         for (int pol = 0; pol < np; ++pol) {
-            // First pass: find max inverse-SEFD in (double) so the per-antenna
-            // normalisation stays in (0, 1] and cannot overflow/underflow float32.
+            // First pass: find max inverse-SEFD in (double) over elements with non-zero
+            // correctors so the per-antenna normalisation stays in (0, 1] and an inactive slot
+            // with a tiny placeholder SEFD cannot underflow live weights.
             double max_inv_s = 0.0;
             for (int e = 0; e < n_elem; ++e) {
                 const int e_pol =
@@ -564,10 +565,18 @@ void apply_inverse_sefd_weights(std::vector<std::complex<float>>& correctors,
                 const int ant = elem_to_ant[e];
                 if (ant < 0 || ant >= num_ant)
                     continue;
+                const std::complex<float> c =
+                    correctors[static_cast<std::size_t>(f) * n_elem + e];
+                const double c_norm = static_cast<double>(c.real()) * c.real()
+                                      + static_cast<double>(c.imag()) * c.imag();
+                if (!std::isfinite(c_norm) || c_norm <= 0.0)
+                    continue;
                 const double s = sefd[static_cast<std::size_t>(f) * num_ant + ant];
                 if (!std::isfinite(s) || s <= 0.0)
                     continue;
                 const double inv_s = 1.0 / s;
+                if (!std::isfinite(inv_s) || inv_s <= 0.0)
+                    continue;
                 if (inv_s > max_inv_s)
                     max_inv_s = inv_s;
             }
@@ -598,16 +607,21 @@ void apply_inverse_sefd_weights(std::vector<std::complex<float>>& correctors,
                 const std::complex<float> c = correctors[c_idx];
                 const double c_norm =
                     static_cast<double>(c.real()) * c.real() + static_cast<double>(c.imag()) * c.imag();
+                if (!std::isfinite(c_norm)) {
+                    correctors[c_idx] = std::complex<float>(0.0f, 0.0f);
+                    continue;
+                }
                 if (c_norm <= 0.0)
                     continue;
                 const double s = sefd[static_cast<std::size_t>(f) * num_ant + ant];
-                if (!std::isfinite(s) || s <= 0.0) {
+                const double inv_s = (std::isfinite(s) && s > 0.0) ? (1.0 / s) : 0.0;
+                if (!std::isfinite(inv_s) || inv_s <= 0.0) {
                     correctors[c_idx] = std::complex<float>(0.0f, 0.0f);
                     continue;
                 }
                 // inv_s_norm in (0, 1] in double: immune to float32 overflow/underflow.
                 // max_inv_s cancels out identically when multiplied by scale below.
-                const double inv_s_norm = (1.0 / s) / max_inv_s;
+                const double inv_s_norm = inv_s / max_inv_s;
                 sum_old2 += c_norm;
                 sum_new2 += c_norm * inv_s_norm * inv_s_norm;
             }
@@ -623,10 +637,16 @@ void apply_inverse_sefd_weights(std::vector<std::complex<float>>& correctors,
                 if (ant < 0 || ant >= num_ant)
                     continue;  // out-of-range element mapping: skip safely
                 const std::size_t c_idx = static_cast<std::size_t>(f) * n_elem + e;
+                const std::complex<float> c = correctors[c_idx];
+                const double c_norm =
+                    static_cast<double>(c.real()) * c.real() + static_cast<double>(c.imag()) * c.imag();
+                if (!std::isfinite(c_norm) || c_norm <= 0.0)
+                    continue;
                 const double s = sefd[static_cast<std::size_t>(f) * num_ant + ant];
-                if (!std::isfinite(s) || s <= 0.0)
+                const double inv_s = (std::isfinite(s) && s > 0.0) ? (1.0 / s) : 0.0;
+                if (!std::isfinite(inv_s) || inv_s <= 0.0)
                     continue;  // already zeroed above
-                const double inv_s_norm = (1.0 / s) / max_inv_s;
+                const double inv_s_norm = inv_s / max_inv_s;
                 correctors[c_idx] *= static_cast<float>(inv_s_norm * scale);
             }
         }
