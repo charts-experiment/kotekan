@@ -5,11 +5,12 @@ cudaOutputData) -> rawFileWrite of the formed beams (complex float32, frame size
 samples_per_data_set * num_local_freq * max_beams * 8 bytes, one file per frame).
 
 Beams are fixed directions (source_l0 / source_m0 keys). gains_file is a charts-utils
-format-2 complex .npy (n_channels, n_antennas), convention v_obs = g v with v = conj(x);
-the tracker uses the corrector 1 / g per element (conjugate_gains=false default). No
-antenna-mask stage (its automatic detection could mask different antennas in runs that are
-compared). Kotekan exits after num_frames output files (the reader does not end the
-pipeline), so every frame is on disk.
+format-2 complex .npy (n_channels, n_antennas), convention v_obs = g v with v = conj(x)
+(conjugate_gains=false default). Since #72 cudaDirectBeamTrackerCommand defaults to
+gain_weight_mode="phase_only"; pass gain_weight_mode="inverse" when amplitude inversion
+(1 / g per element) is needed. No antenna-mask stage (its automatic detection could mask
+different antennas in runs that are compared). Kotekan exits after num_frames output files
+(the reader does not end the pipeline), so every frame is on disk.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ def create_tracker_gains_yaml(
     gains_file: Optional[Path] = None,
     gains_first_channel: Optional[int] = None,
     conjugate_gains: Optional[bool] = None,
+    gain_weight_mode: Optional[str] = None,
     num_elements: int = 64,
     num_local_freq: int = 336,
     samples_per_data_set: int = 15360,
@@ -47,6 +49,14 @@ def create_tracker_gains_yaml(
         raise ValueError("need at least one beam")
     if antenna_order not in ("descending", "ascending"):
         raise ValueError("antenna_order must be descending or ascending")
+    if gain_weight_mode is not None and gain_weight_mode not in (
+        "inverse",
+        "phase_only",
+        "matched",
+    ):
+        raise ValueError(
+            "gain_weight_mode must be 'inverse', 'phase_only', or 'matched'"
+        )
     yaml_path, output_dir = Path(yaml_path), Path(output_dir)
     yaml_path.parent.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -68,6 +78,8 @@ def create_tracker_gains_yaml(
             cal += f"\n      gains_first_channel: {int(gains_first_channel)}"
         if conjugate_gains is not None:
             cal += f"\n      conjugate_gains: {'true' if conjugate_gains else 'false'}"
+        if gain_weight_mode is not None:
+            cal += f'\n      gain_weight_mode: "{gain_weight_mode}"'
 
     content = f"""######################################################################
 # CHARTS replay: Direct Beam Tracker ({max_beams} fixed beams){' with calibration' if cal else ''}
