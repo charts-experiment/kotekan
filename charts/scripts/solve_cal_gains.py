@@ -451,7 +451,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     saved = save_gains_atomic(args.out, gains_full)
     diag["saved_path"] = str(saved)
     if args.reload_url:
-        diag["reload_reply"] = reload_kotekan_gains(args.reload_url, saved, gain_weight_mode=args.gain_weight_mode)
+        diag["reload_reply"] = reload_kotekan_gains(
+            args.reload_url,
+            saved,
+            sefd_weights_file=args.sefd_weights_file,
+            gain_weight_mode=args.gain_weight_mode,
+        )
     print(json.dumps(diag, indent=2))
     return 0
 
