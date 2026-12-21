@@ -722,6 +722,81 @@ int main() {
     }
 
     // -------------------------------------------------------------------------
+    // 9c. Zeroed/uncalibrated slot with tiny SEFD must not underflow live antennas
+    // -------------------------------------------------------------------------
+    {
+        std::cout << "9c. Testing zeroed corrector with tiny SEFD -> live weights preserved\n";
+        auto elem_to_ant = charts_mvdr::element_to_antenna(64, "descending");
+        const int num_freq = 1;
+        const int num_ant = 64;
+        const int np = 1;
+
+        std::vector<std::complex<double>> g(num_freq * num_ant, std::complex<double>(0.0, 0.0));
+        g[0] = std::complex<double>(1.0, 0.0);
+        g[5] = std::complex<double>(1.0, 0.0);
+        std::vector<double> sefd(num_freq * num_ant, 0.0);
+        sefd[0] = 100.0;
+        sefd[5] = 400.0;
+        sefd[1] = 1e-200; // inactive slot (g[1]=0) with tiny placeholder SEFD
+
+        int dropped = 0;
+        auto corr = charts_mvdr::calibration_correctors(
+            g, num_freq, num_ant, elem_to_ant, &dropped, "inverse", 0.0f);
+        double norm_before = 0.0;
+        for (const auto& c : corr)
+            norm_before += std::norm(c);
+
+        charts_mvdr::apply_inverse_sefd_weights(corr, sefd, num_freq, num_ant, elem_to_ant, np, false);
+
+        double norm_after = 0.0;
+        for (const auto& c : corr) {
+            assert(std::isfinite(c.real()) && std::isfinite(c.imag()));
+            norm_after += std::norm(c);
+        }
+        assert(std::abs(norm_after - norm_before) < 1e-5);
+        const float w0 = std::abs(corr[63]); // ant 0
+        const float w5 = std::abs(corr[58]); // ant 5
+        assert(w0 > 0.0f && w5 > 0.0f);
+        assert(std::abs((w0 / w5) - 4.0f) < 1e-5f);
+        assert(corr[62].real() == 0.0f && corr[62].imag() == 0.0f); // ant 1 remains zero
+        std::cout << "   zeroed slot tiny SEFD ignored (|w0|/|w5|=" << (w0 / w5) << ") [PASS]\n";
+    }
+
+    // -------------------------------------------------------------------------
+    // 9d. Subnormal positive SEFD (1/s == +inf) is zeroed without NaN on survivors
+    // -------------------------------------------------------------------------
+    {
+        std::cout << "9d. Testing subnormal positive SEFD (1/s == +inf) -> zeroed cleanly\n";
+        auto elem_to_ant = charts_mvdr::element_to_antenna(64, "descending");
+        const int num_freq = 1;
+        const int num_ant = 64;
+        const int np = 1;
+
+        std::vector<std::complex<double>> g(num_freq * num_ant, std::complex<double>(0.0, 0.0));
+        g[0] = std::complex<double>(1.0, 0.0);
+        g[5] = std::complex<double>(1.0, 0.0);
+        g[32] = std::complex<double>(1.0, 0.0);
+        std::vector<double> sefd(num_freq * num_ant, 0.0);
+        sefd[0] = 100.0;
+        sefd[5] = 400.0;
+        sefd[32] = 1e-320; // positive subnormal whose reciprocal overflows to +inf
+
+        int dropped = 0;
+        auto corr = charts_mvdr::calibration_correctors(
+            g, num_freq, num_ant, elem_to_ant, &dropped, "inverse", 0.0f);
+        charts_mvdr::apply_inverse_sefd_weights(corr, sefd, num_freq, num_ant, elem_to_ant, np, false);
+
+        for (const auto& c : corr)
+            assert(std::isfinite(c.real()) && std::isfinite(c.imag()));
+        assert(corr[31].real() == 0.0f && corr[31].imag() == 0.0f); // ant 32 zeroed
+        const float w0 = std::abs(corr[63]);
+        const float w5 = std::abs(corr[58]);
+        assert(w0 > 0.0f && w5 > 0.0f);
+        assert(std::abs((w0 / w5) - 4.0f) < 1e-5f);
+        std::cout << "   subnormal SEFD zeroed cleanly without NaN [PASS]\n";
+    }
+
+    // -------------------------------------------------------------------------
     // 10. All-zero-SEFD channel -> all correctors zeroed
     // -------------------------------------------------------------------------
     {
