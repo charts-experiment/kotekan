@@ -18,7 +18,8 @@
 #   -o  output directory (default /data/smoke_test/<date>_<commit>)
 #   -b  kotekan binary (default <repo>/build/kotekan/kotekan)
 #   -a  antennas: comma-separated list, or a config to take signal_antennas from
-#       (default: the production config below, if it exists)
+#       (default: CHARTS_CONNECTED_INPUTS from charts-constants, else the production
+#       config below, if it exists)
 #   -k  calibration table for cudaVisibilityCalibrator, or 'none' for pass-through; also
 #       adds the calibrator configs to the default list
 #   -r  production output directory to compare autocorrelation levels against
@@ -41,6 +42,7 @@ run_seconds=120
 outdir=""
 kotekan="$repo/build/kotekan/kotekan"
 antennas=""
+antennas_from=""
 cal_file=""
 reference=""
 python="$user_home/charts-utils/.venv/bin/python"
@@ -77,9 +79,15 @@ fi
 if [[ ! -x "$python" ]]; then
     python=python3
 fi
+if [[ -z "$antennas" ]]; then
+    antennas=$("$python" -c 'import charts_constants as c
+print(",".join(map(str, c.CHARTS_CONNECTED_INPUTS)))' 2> /dev/null)
+    antennas_from=${antennas:+charts_constants.CHARTS_CONNECTED_INPUTS}
+fi
 if [[ -z "$antennas" && -f "$production_config" ]]; then
     antennas=$production_config
 fi
+antennas_from=${antennas_from:-$antennas}
 if [[ ! -x "$kotekan" ]]; then
     echo "error: kotekan binary not found or not executable: $kotekan" >&2
     exit 2
@@ -361,7 +369,7 @@ summary="$outdir/summary.md"
     echo "- Host: $(hostname)"
     echo "- Binary: $kotekan (CMAKE_BUILD_TYPE ${build_type:-unknown}, CUDA architectures ${cuda_archs:-default}, source $source_dir)"
     echo "- Run time per config: ${run_seconds}s after alignment"
-    echo "- Antennas: ${summary_antennas:-from each config}${antennas:+ (from $antennas)}"
+    echo "- Antennas: ${summary_antennas:-from each config}${antennas_from:+ (from $antennas_from)}"
     echo "- Calibration file: ${cal_file:-from each config}"
     echo "- Reference: ${reference:-none}"
     echo
