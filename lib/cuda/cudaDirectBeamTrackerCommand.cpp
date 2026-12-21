@@ -1257,6 +1257,16 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
                                     "gains differ from KLT's loaded gains, KLT nulls may degrade.",
                                     group->rest_prefix);
                     }
+                    if (!target_sefd.empty()
+                        && target_mode != charts_mvdr::GainWeightMode::inverse) {
+                        WARN_NON_OO("reload_gains set sefd_weights_file={:s} with "
+                                    "gain_weight_mode={:s} (rest_prefix={:s}); optimal "
+                                    "inverse-SEFD SNR weighting requires gain_weight_mode=inverse "
+                                    "(phase_only omits 1/|g|, matched double-counts |g|^2).",
+                                    target_sefd,
+                                    charts_mvdr::gain_weight_mode_to_string(target_mode),
+                                    group->rest_prefix);
+                    }
 
                     nlohmann::json reply;
                     reply["status"] = "ok";
@@ -1509,6 +1519,14 @@ void cudaDirectBeamTrackerCommand::upload_calibration_gains(const DirectBeamTrac
         gains, _num_local_freq, _num_antennas, elem_to_ant, &dropped, _gain_weight_mode,
         _min_gain_amp);
     if (!_sefd_weights_file.empty()) {
+        if (_gain_weight_mode != charts_mvdr::GainWeightMode::inverse) {
+            WARN_NON_OO("Direct Beam Tracker: sefd_weights_file={:s} is active with "
+                        "gain_weight_mode={:s}; optimal inverse-SEFD SNR weighting requires "
+                        "gain_weight_mode=inverse (phase_only omits 1/|g|, matched "
+                        "double-counts |g|^2).",
+                        _sefd_weights_file,
+                        charts_mvdr::gain_weight_mode_to_string(_gain_weight_mode));
+        }
         const auto sefd = charts_mvdr::load_sefd_weights_npy(
             _sefd_weights_file, _gains_first_channel, _num_local_freq, _num_antennas,
             _gains_antennas);
