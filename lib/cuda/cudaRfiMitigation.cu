@@ -1114,14 +1114,48 @@ __global__ void __launch_bounds__(512, 2) evaluate_rfi_flags_v2_kernel(
                 (ema_p > 0.0f) && (local_med > 0.0f) && (flagged_chunks > 0U)
                 && ((chan_flag_bits & kNonBurstCoreMask) == 0U) && (fabsf(freq_z) < 2.5f)
                 && (chan_mad_p <= steady_mad_cap);
-            const bool allow_ema_init = (flagged_chunks == 0U) && !is_neg_dropout;
+            const std::uint32_t unflagged_chunks =
+                (n_chunks > flagged_chunks) ? (static_cast<std::uint32_t>(n_chunks) - flagged_chunks) : 0U;
+            const bool allow_ema_init =
+                (n_chunks > 0U) && (unflagged_chunks * 2U >= static_cast<std::uint32_t>(n_chunks))
+                && !is_neg_dropout;
             const bool allow_ema_update =
                 ((flagged_chunks == 0U) && !is_neg_dropout) || is_clean_passband_latch;
             if (ema_p <= 0.0f) {
                 if (allow_ema_init) {
-                    state.d_ema_power[f] = chan_med_p;
-                    if (state.d_ema_mad != nullptr) {
-                        state.d_ema_mad[f] = chan_mad_p;
+                    if (flagged_chunks == 0U) {
+                        state.d_ema_power[f] = chan_med_p;
+                        if (state.d_ema_mad != nullptr) {
+                            state.d_ema_mad[f] = chan_mad_p;
+                        }
+                    } else {
+                        float clean_buf[MAX_STACK_CHUNKS];
+                        int clean_cnt = 0;
+                        for (int c = 0; c < nc; ++c) {
+                            const std::size_t idx = static_cast<std::size_t>(c) * n_freq + f;
+                            if (d_chunk_rfi_mask[idx] == RFI_CLEAN) {
+                                clean_buf[clean_cnt++] = d_chunk_power[idx];
+                            }
+                        }
+                        if (clean_cnt > 0) {
+                            const float init_med = device_median_small(clean_buf, clean_cnt);
+                            if (init_med > 0.0f) {
+                                state.d_ema_power[f] = init_med;
+                                if (state.d_ema_mad != nullptr) {
+                                    int mad_cnt = 0;
+                                    for (int c = 0; c < nc; ++c) {
+                                        const std::size_t idx =
+                                            static_cast<std::size_t>(c) * n_freq + f;
+                                        if (d_chunk_rfi_mask[idx] == RFI_CLEAN) {
+                                            clean_buf[mad_cnt++] =
+                                                fabsf(d_chunk_power[idx] - init_med);
+                                        }
+                                    }
+                                    state.d_ema_mad[f] =
+                                        1.4826f * device_median_small(clean_buf, mad_cnt);
+                                }
+                            }
+                        }
                     }
                 }
             } else if (allow_ema_update) {

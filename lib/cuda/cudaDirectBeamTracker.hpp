@@ -471,7 +471,8 @@ void launch_direct_beamformer_formatted(
     std::size_t time_unroll = 4, std::size_t beam_tile_size = 4, cudaStream_t stream = nullptr,
     std::size_t n_pol = 1, DirectPolLayout pol_layout = DirectPolLayout::INTERLEAVED,
     DirectInputFormat input_format = DirectInputFormat::INT4X2, bool enable_tensor_core = true,
-    DirectOutputFormat output_format = DirectOutputFormat::COMPLEX64, float output_scale = 1.0f);
+    DirectOutputFormat output_format = DirectOutputFormat::COMPLEX64, float output_scale = 1.0f,
+    const std::uint8_t* d_rfi_mask = nullptr);
 
 inline void launch_direct_beamformer(const int4x2_t* d_packed, const float2* d_weights,
                                      float2* d_voltages, std::size_t n_time, std::size_t n_freq,

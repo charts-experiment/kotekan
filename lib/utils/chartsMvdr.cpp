@@ -657,6 +657,179 @@ void apply_inverse_sefd_weights(std::vector<std::complex<float>>& correctors,
     }
 }
 
+void renormalize_correctors_for_mask(
+    std::vector<std::complex<float>>& correctors,
+    const std::vector<std::complex<float>>& base_correctors,
+    const std::vector<float>& norm_taper, const std::vector<std::uint8_t>& active_mask,
+    int num_freq, int num_pols, bool planar_pol, GainWeightMode gain_weight_mode, bool has_sefd,
+    bool coherent_gain_norm) {
+    const std::size_t n_elem = norm_taper.size();
+    const std::size_t n_freq = static_cast<std::size_t>(std::max(0, num_freq));
+    const std::size_t np = static_cast<std::size_t>(std::max(1, num_pols));
+    if (n_elem == 0 || n_freq == 0 || active_mask.size() < n_elem
+        || correctors.size() < n_freq * n_elem || base_correctors.size() < n_freq * n_elem) {
+        return;
+    }
+
+    auto elem_pol = [&](std::size_t r) -> std::size_t {
+        if (np == 1)
+            return 0;
+        return planar_pol ? (r / std::max<std::size_t>(1, n_elem / np)) : (r % np);
+    };
+
+    const bool scale_by_weight_norm = (gain_weight_mode == GainWeightMode::matched) || has_sefd;
+
+    double sum_t_all[2] = {0.0, 0.0};
+    if (!scale_by_weight_norm) {
+        for (std::size_t r = 0; r < n_elem; ++r) {
+            if (active_mask[r] == 0)
+                continue;
+            const float ta = norm_taper[r];
+            if (ta <= 0.0f)
+                continue;
+            const std::size_t pol = elem_pol(r) & 1U;
+            sum_t_all[pol] += coherent_gain_norm
+                                  ? static_cast<double>(ta)
+                                  : static_cast<double>(ta) * static_cast<double>(ta);
+        }
+    }
+
+    for (std::size_t f = 0; f < n_freq; ++f) {
+        double sum_ref[2] = {sum_t_all[0], sum_t_all[1]};
+        double sum_surv[2] = {0.0, 0.0};
+        if (scale_by_weight_norm) {
+            sum_ref[0] = 0.0;
+            sum_ref[1] = 0.0;
+        }
+        for (std::size_t r = 0; r < n_elem; ++r) {
+            const float ta = norm_taper[r];
+            if (ta <= 0.0f)
+                continue;
+            const std::complex<float> c = base_correctors[f * n_elem + r];
+            const double c_mag2 =
+                static_cast<double>(c.real()) * c.real() + static_cast<double>(c.imag()) * c.imag();
+            if (!std::isfinite(c_mag2) || c_mag2 <= 0.0)
+                continue;
+            const std::size_t pol = elem_pol(r) & 1U;
+            if (scale_by_weight_norm) {
+                const double w = static_cast<double>(ta) * std::sqrt(c_mag2);
+                const double contrib = coherent_gain_norm ? w : (w * w);
+                sum_ref[pol] += contrib;
+                if (active_mask[r] != 0)
+                    sum_surv[pol] += contrib;
+            } else if (active_mask[r] != 0) {
+                sum_surv[pol] += coherent_gain_norm
+                                     ? static_cast<double>(ta)
+                                     : static_cast<double>(ta) * static_cast<double>(ta);
+            }
+        }
+
+        float ch_scale[2] = {1.0f, 1.0f};
+        for (std::size_t pol = 0; pol < np && pol < 2U; ++pol) {
+            if (sum_ref[pol] <= 0.0 || sum_surv[pol] <= 0.0) {
+                ch_scale[pol] = 0.0f;
+            } else if (coherent_gain_norm) {
+                ch_scale[pol] = static_cast<float>(sum_ref[pol] / sum_surv[pol]);
+            } else {
+                ch_scale[pol] = static_cast<float>(std::sqrt(sum_ref[pol] / sum_surv[pol]));
+            }
+        }
+
+        for (std::size_t r = 0; r < n_elem; ++r) {
+            const std::size_t pol = elem_pol(r) & 1U;
+            const float sc = (pol < 2U) ? ch_scale[pol] : 1.0f;
+            if (sc != 1.0f)
+                correctors[f * n_elem + r] *= sc;
+        }
+    }
+}
+
+ConstantRmsStats normalize_correctors_constant_rms(
+    std::vector<std::complex<float>>& correctors, const std::vector<double>& sigma2_elem,
+    const std::vector<float>& norm_taper, const std::vector<std::uint8_t>& active_mask,
+    int num_freq, int num_pols, bool planar_pol, double target_rms, double min_scale,
+    double max_scale) {
+    ConstantRmsStats stats;
+    const std::size_t n_elem = norm_taper.size();
+    const std::size_t n_freq = static_cast<std::size_t>(std::max(0, num_freq));
+    const std::size_t np = static_cast<std::size_t>(std::max(1, num_pols));
+    if (n_elem == 0 || n_freq == 0 || !std::isfinite(target_rms) || target_rms <= 0.0
+        || active_mask.size() < n_elem || correctors.size() < n_freq * n_elem
+        || sigma2_elem.size() < n_freq * n_elem) {
+        return stats;
+    }
+    const double lo = std::max(0.0, min_scale);
+    const double hi = std::max(lo, max_scale);
+    const double p_target = 2.0 * target_rms * target_rms;
+
+    auto elem_pol = [&](std::size_t r) -> std::size_t {
+        if (np == 1)
+            return 0;
+        return planar_pol ? (r / std::max<std::size_t>(1, n_elem / np)) : (r % np);
+    };
+
+    std::vector<double> scales;
+    scales.reserve(n_freq * np);
+
+    for (std::size_t f = 0; f < n_freq; ++f) {
+        double p_exp[2] = {0.0, 0.0};
+        for (std::size_t r = 0; r < n_elem; ++r) {
+            if (active_mask[r] == 0)
+                continue;
+            const float ta = norm_taper[r];
+            if (ta <= 0.0f)
+                continue;
+            const double sig2 = sigma2_elem[f * n_elem + r];
+            if (!std::isfinite(sig2) || sig2 <= 0.0)
+                continue;
+            const std::complex<float> c = correctors[f * n_elem + r];
+            const double c_mag2 =
+                static_cast<double>(c.real()) * c.real() + static_cast<double>(c.imag()) * c.imag();
+            if (!std::isfinite(c_mag2) || c_mag2 <= 0.0)
+                continue;
+            const std::size_t pol = elem_pol(r) & 1U;
+            p_exp[pol] += static_cast<double>(ta) * static_cast<double>(ta) * c_mag2 * sig2;
+        }
+
+        double ch_scale[2] = {1.0, 1.0};
+        bool pol_scaled[2] = {false, false};
+        for (std::size_t pol = 0; pol < np && pol < 2U; ++pol) {
+            if (p_exp[pol] > 0.0 && std::isfinite(p_exp[pol])) {
+                double sc = std::sqrt(p_target / p_exp[pol]);
+                if (sc < lo) {
+                    sc = lo;
+                    stats.channels_clamped_low++;
+                } else if (sc > hi) {
+                    sc = hi;
+                    stats.channels_clamped_high++;
+                }
+                ch_scale[pol] = sc;
+                pol_scaled[pol] = true;
+                scales.push_back(sc);
+            }
+        }
+        if (!pol_scaled[0] && !pol_scaled[1])
+            continue;
+        for (std::size_t r = 0; r < n_elem; ++r) {
+            const std::size_t pol = elem_pol(r) & 1U;
+            if (pol < 2U && pol_scaled[pol]) {
+                correctors[f * n_elem + r] *= static_cast<float>(ch_scale[pol]);
+            }
+        }
+    }
+
+    if (!scales.empty()) {
+        std::sort(scales.begin(), scales.end());
+        stats.channels_scaled = scales.size();
+        stats.min_scale = scales.front();
+        stats.max_scale = scales.back();
+        const std::size_t mid = scales.size() / 2;
+        stats.median_scale =
+            (scales.size() % 2 == 1) ? scales[mid] : 0.5 * (scales[mid - 1] + scales[mid]);
+    }
+    return stats;
+}
+
 std::vector<int64_t> window_indices(int64_t t, int64_t last_index, int half_window, int guard) {
     if (half_window < 1 || guard < 0 || guard >= half_window)
         throw std::invalid_argument("need half_window >= 1 and 0 <= guard < half_window");

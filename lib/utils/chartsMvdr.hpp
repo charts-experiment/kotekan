@@ -124,6 +124,34 @@ void apply_inverse_sefd_weights(std::vector<std::complex<float>>& correctors,
                                 const std::vector<int>& elem_to_ant, int num_pols = 1,
                                 bool planar_pol = false);
 
+struct ConstantRmsStats {
+    std::size_t channels_scaled = 0;
+    std::size_t channels_clamped_low = 0;
+    std::size_t channels_clamped_high = 0;
+    double min_scale = 0.0;
+    double median_scale = 0.0;
+    double max_scale = 0.0;
+};
+
+/// Rescale per-(channel, pol) correctors in-place from base_correctors so surviving elements
+/// after dynamic antenna masking preserve total array norm. Uses |ta * c_base|^2 whenever
+/// gain_weight_mode == matched or has_sefd is true (fixing mid-scan RMS jumps under inverse+SEFD).
+void renormalize_correctors_for_mask(
+    std::vector<std::complex<float>>& correctors,
+    const std::vector<std::complex<float>>& base_correctors,
+    const std::vector<float>& norm_taper, const std::vector<std::uint8_t>& active_mask,
+    int num_freq, int num_pols, bool planar_pol, GainWeightMode gain_weight_mode, bool has_sefd,
+    bool coherent_gain_norm);
+
+/// Scale per-(channel, pol) correctors so expected cold-sky output variance
+/// sum_e (ta_e * |c_{f,e}|)^2 * sigma2_{f,e} equals 2 * target_rms^2 (i.e. sigma_Re = sigma_Im =
+/// target_rms), clamping each scale factor to [min_scale, max_scale].
+ConstantRmsStats normalize_correctors_constant_rms(
+    std::vector<std::complex<float>>& correctors, const std::vector<double>& sigma2_elem,
+    const std::vector<float>& norm_taper, const std::vector<std::uint8_t>& active_mask,
+    int num_freq, int num_pols, bool planar_pol, double target_rms, double min_scale = 0.25,
+    double max_scale = 4.0);
+
 /// Weight update rule: the first frame whose window holds at least min_frames frames, then
 /// frames with t % update_every == 0 (and at least min_frames frames in the window).
 inline bool should_update(int64_t t, bool has_weights, int update_every, std::size_t n_window,

@@ -874,6 +874,131 @@ int main() {
         std::cout << "   out-of-range elem_to_ant: no crash, element 0 skipped, others scaled [PASS]\n";
     }
 
+#define CHECK_TRUE(cond, msg)                                                                     \
+    do {                                                                                          \
+        if (!(cond)) {                                                                            \
+            std::cerr << "CHECK_TRUE failed at " << __FILE__ << ":" << __LINE__ << ": " << (msg)  \
+                      << "\n";                                                                    \
+            return 1;                                                                             \
+        }                                                                                         \
+    } while (0)
+
+    // -------------------------------------------------------------------------
+    // 12. Mid-scan antenna mask renormalization under inverse + SEFD (sum |w|^2)
+    // -------------------------------------------------------------------------
+    {
+        std::cout << "12. Testing mid-scan high-weight (1/SEFD) drop & revive normalization...\n";
+        const int num_freq = 2;
+        const int num_ant = 4;
+        const std::vector<int> elem_to_ant = {0, 1, 2, 3};
+        // Ant 0 has very low SEFD (1/SEFD = 4x higher weight than ants 1..3).
+        std::vector<std::complex<double>> g(num_freq * num_ant, std::complex<double>(1.5, 0.0));
+        std::vector<double> sefd(num_freq * num_ant, 4.0);
+        sefd[0 * num_ant + 0] = 1.0;
+        sefd[1 * num_ant + 0] = 1.0;
+
+        int dropped = 0;
+        auto base = charts_mvdr::calibration_correctors(
+            g, num_freq, num_ant, elem_to_ant, &dropped, "inverse", 0.0f);
+        charts_mvdr::apply_inverse_sefd_weights(base, sefd, num_freq, num_ant, elem_to_ant, 1, false);
+
+        const std::vector<float> taper(num_ant, 0.5f); // uniform 1/sqrt(4)
+        auto weighted_norm2 = [&](const std::vector<std::complex<float>>& c,
+                                  const std::vector<std::uint8_t>& m, int f) {
+            double s = 0.0;
+            for (int r = 0; r < num_ant; ++r) {
+                if (m[r] == 0) continue;
+                const auto v = c[static_cast<std::size_t>(f) * num_ant + r];
+                s += static_cast<double>(taper[r]) * taper[r]
+                     * (static_cast<double>(v.real()) * v.real()
+                        + static_cast<double>(v.imag()) * v.imag());
+            }
+            return s;
+        };
+
+        const std::vector<std::uint8_t> mask_all = {1, 1, 1, 1};
+        const std::vector<std::uint8_t> mask_drop = {0, 1, 1, 1}; // drop high-weight ant 0
+        auto c_all = base;
+        charts_mvdr::renormalize_correctors_for_mask(
+            c_all, base, taper, mask_all, num_freq, 1, false,
+            charts_mvdr::GainWeightMode::inverse, /*has_sefd=*/true, false);
+        auto c_drop = base;
+        charts_mvdr::renormalize_correctors_for_mask(
+            c_drop, base, taper, mask_drop, num_freq, 1, false,
+            charts_mvdr::GainWeightMode::inverse, /*has_sefd=*/true, false);
+        auto c_revive = base;
+        charts_mvdr::renormalize_correctors_for_mask(
+            c_revive, base, taper, mask_all, num_freq, 1, false,
+            charts_mvdr::GainWeightMode::inverse, /*has_sefd=*/true, false);
+
+        for (int f = 0; f < num_freq; ++f) {
+            const double n_all = weighted_norm2(c_all, mask_all, f);
+            const double n_drop = weighted_norm2(c_drop, mask_drop, f);
+            const double n_rev = weighted_norm2(c_revive, mask_all, f);
+            CHECK_TRUE(std::abs(n_drop - n_all) / n_all < 1e-5,
+                       "weighted norm shifted when high-weight ant dropped");
+            CHECK_TRUE(std::abs(n_rev - n_all) / n_all < 1e-5,
+                       "weighted norm shifted after ant revived");
+        }
+        std::cout << "   mid-scan drop & revive preserves exact sum |w|^2 [PASS]\n";
+    }
+
+    // -------------------------------------------------------------------------
+    // 13. Constant-RMS per-channel normalization + scale clamp guardrails
+    // -------------------------------------------------------------------------
+    {
+        std::cout << "13. Testing constant-RMS per-channel normalization & clamp guardrails...\n";
+        const int num_freq = 4;
+        const int n_elem = 4;
+        const double out_scale = 0.6;
+        const double target_lsb = 2.05;
+        const double target_rms = target_lsb * out_scale;
+        const std::vector<float> taper(n_elem, 0.5f);
+        const std::vector<std::uint8_t> mask_all(n_elem, 1U);
+
+        // ch0: 4 ants, sigma2=2.8 (normal)
+        // ch1: 2 ants active, sigma2=1.4 (fewer ants + lower power)
+        // ch2: 4 ants, sigma2=0.01 (pathological quiet -> must clamp high at 4.0)
+        // ch3: 4 ants, sigma2=400.0 (pathological loud -> must clamp low at 0.25)
+        std::vector<std::complex<float>> corr(num_freq * n_elem, std::complex<float>(1.0f, 0.0f));
+        std::vector<double> sig2(num_freq * n_elem, 0.0);
+        for (int r = 0; r < n_elem; ++r) {
+            sig2[0 * n_elem + r] = 2.8;
+            sig2[2 * n_elem + r] = 0.01;
+            sig2[3 * n_elem + r] = 400.0;
+        }
+        corr[1 * n_elem + 2] = {0.0f, 0.0f};
+        corr[1 * n_elem + 3] = {0.0f, 0.0f};
+        sig2[1 * n_elem + 0] = 1.4;
+        sig2[1 * n_elem + 1] = 1.4;
+
+        const auto stats = charts_mvdr::normalize_correctors_constant_rms(
+            corr, sig2, taper, mask_all, num_freq, 1, false, target_rms, 0.25, 4.0);
+        CHECK_TRUE(stats.channels_scaled == 4, "expected 4 channels scaled");
+        CHECK_TRUE(stats.channels_clamped_high == 1, "expected ch2 clamped high");
+        CHECK_TRUE(stats.channels_clamped_low == 1, "expected ch3 clamped low");
+
+        auto rms_lsb_of = [&](int f) {
+            double p = 0.0;
+            for (int r = 0; r < n_elem; ++r) {
+                const auto v = corr[static_cast<std::size_t>(f) * n_elem + r];
+                p += static_cast<double>(taper[r]) * taper[r]
+                     * (static_cast<double>(v.real()) * v.real()
+                        + static_cast<double>(v.imag()) * v.imag())
+                     * sig2[static_cast<std::size_t>(f) * n_elem + r];
+            }
+            return std::sqrt(0.5 * p) / out_scale;
+        };
+        CHECK_TRUE(std::abs(rms_lsb_of(0) - target_lsb) < 1e-4, "ch0 did not hit target RMS");
+        CHECK_TRUE(std::abs(rms_lsb_of(1) - target_lsb) < 1e-4, "ch1 did not hit target RMS");
+        CHECK_TRUE(std::abs(std::abs(corr[2 * n_elem + 0]) - 4.0f) < 1e-5f,
+                   "ch2 scale not clamped at 4.0");
+        CHECK_TRUE(std::abs(std::abs(corr[3 * n_elem + 0]) - 0.25f) < 1e-5f,
+                   "ch3 scale not clamped at 0.25");
+        std::cout << "   constant-RMS exact on clean channels + clamped outliers [PASS]\n";
+    }
+#undef CHECK_TRUE
+
     std::filesystem::remove(path4);
     std::filesystem::remove(path64);
 
