@@ -1,5 +1,14 @@
 project(kotekan_boost_tests)
 
+# Exercise CHARTS association and the unchanged zeroSamples stage without NICs.
+add_executable(test_charts_packet_loss
+    ${KOTEKAN_SOURCE_DIR}/test_charts/tests/test_packet_loss.cpp
+    ${KOTEKAN_SOURCE_DIR}/lib/dpdk/zeroSamples.cpp)
+target_include_directories(test_charts_packet_loss PRIVATE
+    ${KOTEKAN_SOURCE_DIR}/lib/cuda ${KOTEKAN_SOURCE_DIR}/lib/dpdk)
+target_link_libraries(test_charts_packet_loss PRIVATE libexternal kotekan_libs kotekan_utils
+    kotekan_core -Wl,--whole-archive kotekan_metadata -Wl,--no-whole-archive)
+
 add_executable(test_chartsTriggeredBasebandReadout test_chartsTriggeredBasebandReadout.cpp)
 target_link_libraries(test_chartsTriggeredBasebandReadout
     PRIVATE libexternal kotekan_stages kotekan_libs kotekan_utils kotekan_core
@@ -159,10 +168,23 @@ target_include_directories(test_bufferSend PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/sta
 
 # test_pirateNetworkSend - tests for the pirateNetworkSend stage
 add_executable(test_pirateNetworkSend test_pirateNetworkSend.cpp)
+# Whole archive: CHORDTelescope (test_no_gps_time) registers itself statically and is otherwise
+# dropped by the linker.
 target_link_libraries(test_pirateNetworkSend PRIVATE libexternal kotekan_stages kotekan_libs
-                                                     kotekan_utils kotekan_core)
+                      -Wl,--whole-archive kotekan_utils -Wl,--no-whole-archive kotekan_core)
 target_include_directories(test_pirateNetworkSend PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages)
 target_compile_definitions(test_pirateNetworkSend
+                           PRIVATE TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata")
+
+# test_sengineNetworkSend - tests for the sengineNetworkSend stage
+add_executable(test_sengineNetworkSend test_sengineNetworkSend.cpp)
+# Whole archives: CHORDTelescope (telescope fixture) and chartsMetadata register themselves
+# statically and are otherwise dropped by the linker.
+target_link_libraries(test_sengineNetworkSend PRIVATE libexternal kotekan_stages kotekan_libs
+                      -Wl,--whole-archive kotekan_utils kotekan_metadata -Wl,--no-whole-archive
+                      kotekan_core)
+target_include_directories(test_sengineNetworkSend PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages)
+target_compile_definitions(test_sengineNetworkSend
                            PRIVATE TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata")
 
 # test_prometheus_metrics needs fmt and prometheusMetrics
