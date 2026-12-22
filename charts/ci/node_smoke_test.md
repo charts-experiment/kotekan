@@ -20,6 +20,8 @@ statically; it never opens a NIC or a GPU. This test is the one that runs them.
   handler drops about 20% of the packets) and code for the node's GPU, e.g.
   `-DCMAKE_CUDA_ARCHITECTURES=native` (with PTX only, the driver JIT-compiles the kernels at
   start-up and the beamformer stalls for minutes). The script warns about both.
+- `lib/core/chartsConstants.hpp` in the source tree of the binary must match charts-constants.
+  The script stops if it doesn't, and only warns if the `-p` python has no charts-constants.
 - Run it from a test clone, not from the production checkout. kotekan is started from the
   root of the source tree the binary was built from, which the configs' `kernel_path` is
   relative to.

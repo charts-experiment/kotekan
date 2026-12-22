@@ -121,6 +121,20 @@ if [[ -n $("${git_repo[@]}" status --porcelain --untracked-files=no) ]]; then
 fi
 outdir=${outdir:-/data/smoke_test/$(date +%Y%m%d_%H%M%S)_$commit}
 
+# The constants compiled into the binary must match charts-constants.
+constants_diff=$("$python" "$repo/charts/scripts/gen_charts_constants.py" --check \
+    --header "$source_dir/lib/core/chartsConstants.hpp")
+case $? in
+    0) ;;
+    1)
+        echo "error: $source_dir/lib/core/chartsConstants.hpp differs from charts-constants:" >&2
+        echo "$constants_diff" >&2
+        echo "run charts/scripts/gen_charts_constants.py there and rebuild" >&2
+        exit 2
+        ;;
+    *) echo "warning: chartsConstants.hpp was not checked against charts-constants" >&2 ;;
+esac
+
 other_kotekan() {
     pgrep -x kotekan > /dev/null || curl -s -m 2 -o /dev/null "$rest/status"
 }

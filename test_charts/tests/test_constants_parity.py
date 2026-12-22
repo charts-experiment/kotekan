@@ -73,52 +73,43 @@ class TestKotekanConstants(unittest.TestCase):
         self.assertEqual(c.CPT_SAMPLE_RATE, 4915.2)
         self.assertEqual(c.CPT_SPECTRA_PER_PACKET, 4)
 
+    def _cpp_val(self, content: str, name: str) -> float:
+        """Value of a numeric constant of the C++ header."""
+        m = re.search(
+            rf"inline\s+constexpr\s+[\w:]+\s+{name}\s*=\s*([+-]?[0-9][0-9'._eE+-]*)[fF]?\s*;",
+            content,
+        )
+        self.assertIsNotNone(m, f"C++ constant {name} not found in {HEADER_PATH}")
+        return float(m.group(1).replace("'", ""))
+
     def test_cpp_header_parity(self):
         """Verify C++ constants header exists and contains exact matching values."""
         self.assertTrue(HEADER_PATH.exists(), f"Header {HEADER_PATH} must exist")
         content = HEADER_PATH.read_text(encoding="utf-8")
 
-        self.assertIn(
-            "inline constexpr double speed_of_light_m_per_s = 299'792'458.0;", content
-        )
-        self.assertIn("inline constexpr double k_dm = 4148.741601;", content)
-        self.assertIn(
-            "inline constexpr float charts_channel_width_hz = 300'000.0F;", content
-        )
-        self.assertIn(
-            "inline constexpr std::size_t charts_full_band_channels = 672;", content
-        )
+        for name, value in {
+            "speed_of_light_m_per_s": 299_792_458.0,
+            "k_dm": 4148.741601,
+            "charts_channel_width_hz": 300_000.0,
+            "charts_full_band_channels": 672,
+            "charts_caren_lat_deg": -33.4211146,
+            "charts_caren_lon_deg": -70.8634710,
+            "charts_caren_alt_m": 458.0,
+            # Antenna array reference
+            "charts_antenna_ref_lat_deg": -33.4212167,
+            "charts_antenna_ref_lon_deg": -70.8637972,
+            "charts_antenna_ref_alt_m": 458.0,
+            # Calán site
+            "charts_calan_lat_deg": -33.39628,
+            "charts_calan_lon_deg": -70.536695,
+            "charts_calan_alt_m": 860.0,
+        }.items():
+            with self.subTest(name=name):
+                self.assertEqual(self._cpp_val(content, name), value)
         self.assertRegex(
             content,
             r"inline constexpr std::size_t charts_local_channels\s*=\s*charts_full_band_channels\s*/\s*charts_shard_count;",
         )
-        self.assertIn(
-            "inline constexpr double charts_caren_lat_deg = -33.4211146;", content
-        )
-        self.assertIn(
-            "inline constexpr double charts_caren_lon_deg = -70.8634710;", content
-        )
-        self.assertIn("inline constexpr double charts_caren_alt_m = 458.0;", content)
-
-        # Antenna array reference
-        self.assertIn(
-            "inline constexpr double charts_antenna_ref_lat_deg = -33.4212167;", content
-        )
-        self.assertIn(
-            "inline constexpr double charts_antenna_ref_lon_deg = -70.8637972;", content
-        )
-        self.assertIn(
-            "inline constexpr double charts_antenna_ref_alt_m = 458.0;", content
-        )
-
-        # Calán site
-        self.assertIn(
-            "inline constexpr double charts_calan_lat_deg = -33.39628;", content
-        )
-        self.assertIn(
-            "inline constexpr double charts_calan_lon_deg = -70.536695;", content
-        )
-        self.assertIn("inline constexpr double charts_calan_alt_m = 860.0;", content)
 
     def test_charts_constants_cross_repo_drift(self):
         """Verify parity against central charts_constants package when available."""
@@ -178,12 +169,7 @@ class TestKotekanConstants(unittest.TestCase):
         content = HEADER_PATH.read_text(encoding="utf-8")
 
         def _extract_cpp_val(name: str) -> float:
-            m = re.search(
-                rf"inline\s+constexpr\s+[\w:]+\s+{name}\s*=\s*([+-]?[0-9][0-9'._eE+-]*)[fF]?\s*;",
-                content,
-            )
-            self.assertIsNotNone(m, f"C++ constant {name} not found in {HEADER_PATH}")
-            return float(m.group(1).replace("'", ""))
+            return self._cpp_val(content, name)
 
         self.assertEqual(_extract_cpp_val("speed_of_light_m_per_s"), float(charts_constants.C_LIGHT))
         self.assertEqual(_extract_cpp_val("charts_full_band_channels"), int(charts_constants.CHARTS_N_FREQ))
