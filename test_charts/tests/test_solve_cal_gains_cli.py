@@ -115,8 +115,21 @@ def test_main_forwards_sefd_weights_file_and_gain_weight_mode(tmp_path: Path) ->
     assert len(srv.payloads) == 1
     body = srv.payloads[0]
     assert body["gains_file"] == str(out_path.resolve())
-    assert body["sefd_weights_file"] == str(sefd_path)
+    assert body["sefd_weights_file"] == str(sefd_path.resolve())
     assert body["gain_weight_mode"] == "inverse"
+
+
+def test_reload_sefd_path_is_absolute_or_off(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    with _RecordingServer() as srv:
+        scg.reload_kotekan_gains(srv.url, "gains.npy", sefd_weights_file="sefd.npy")
+        scg.reload_kotekan_gains(srv.url, "gains.npy", sefd_weights_file="")
+        scg.reload_kotekan_gains(srv.url, "gains.npy")
+
+    absolute, off, keep = srv.payloads
+    assert absolute["sefd_weights_file"] == str((tmp_path / "sefd.npy").resolve())
+    assert off["sefd_weights_file"] == ""
+    assert "sefd_weights_file" not in keep
 
 
 def test_main_omits_optional_reload_fields_when_unset(tmp_path: Path) -> None:
