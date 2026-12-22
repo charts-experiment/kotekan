@@ -211,14 +211,15 @@ def quantize_int4x2(
     Returns
     -------
     (packed, quantized):
-        ``packed`` is uint8 with Byte = (Re & 0x0F) | ((Im & 0x0F) << 4);
+        ``packed`` is uint8 in the raw CHARTS F-engine convention (SIGN_CONVENTION.md):
+        Byte = ((Re & 0x0F) << 4) | (Im & 0x0F) (real = high nibble, imag = low nibble);
         ``quantized`` is the complex-valued quantized voltage (for SNR analysis).
     """
     x = np.asarray(channels)
     re_q = np.clip(np.round(scale * x.real), -7, 7).astype(np.int8)
     im_q = np.clip(np.round(scale * x.imag), -7, 7).astype(np.int8)
 
-    packed = (re_q & 0x0F).astype(np.uint8) | ((im_q & 0x0F).astype(np.uint8) << 4)
+    packed = ((re_q & 0x0F).astype(np.uint8) << 4) | (im_q & 0x0F).astype(np.uint8)
     quantized = re_q.astype(np.float64) + 1j * im_q.astype(np.float64)
     return packed, quantized
 

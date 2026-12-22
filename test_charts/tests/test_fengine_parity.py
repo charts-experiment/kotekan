@@ -129,11 +129,12 @@ class TestFEngineParity(unittest.TestCase):
         self.assertEqual(quantized[3], 7.0 - 7.0j)
         self.assertEqual(quantized[4], -7.0 + 7.0j)
 
-        # Packed uint8 check: byte = (re & 0x0F) | ((im & 0x0F) << 4)
+        # Packed uint8 check in raw CHARTS F-engine convention (SIGN_CONVENTION.md):
+        # byte = ((re & 0x0F) << 4) | (im & 0x0F) (real = high nibble, imag = low nibble).
         for i in range(len(vals)):
             byte_val = int(packed[i])
-            re_nibble = byte_val & 0x0F
-            im_nibble = (byte_val >> 4) & 0x0F
+            im_nibble = byte_val & 0x0F
+            re_nibble = (byte_val >> 4) & 0x0F
             # Convert 4-bit unsigned to signed
             re_signed = re_nibble if re_nibble < 8 else re_nibble - 16
             im_signed = im_nibble if im_nibble < 8 else im_nibble - 16
