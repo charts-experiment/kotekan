@@ -100,6 +100,7 @@ struct RfiPersistentState {
 struct RfiMitigationConfig {
     bool enabled = true;
     bool blank_voltages_enabled = true;
+    bool publish_rfi_mask_when_unblanked = false; ///< Publish d_out_mask even when Pass 3 is off
     RfiExcisionMode excision_mode = RfiExcisionMode::ZERO_BLANK;
 
     std::size_t time_chunk_size = 256; ///< Samples per SK time chunk (256 samples = 853 us)

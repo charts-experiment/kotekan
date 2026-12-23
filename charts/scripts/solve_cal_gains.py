@@ -359,19 +359,24 @@ def save_gains_atomic(path: Path | str, gains: np.ndarray) -> Path:
 def reload_kotekan_gains(
     url: str,
     gains_path: Path | str,
-    sefd_weights_file: str = "",
+    sefd_weights_file: Path | str | None = None,
     gain_weight_mode: str | None = None,
     timeout_s: float = 3.0,
 ) -> Dict[str, Any]:
     """Trigger kotekan POST /direct_tracker/reload_gains and return JSON reply.
+
+    sefd_weights_file: None keeps the file that the tracker has now, "" turns SEFD weighting
+    off. Paths are sent as absolute paths, because kotekan runs in another directory.
 
     gain_weight_mode ("inverse", "phase_only", or "matched") is forwarded in the POST
     payload so a caller pushing a sefd_weights_file can switch the live tracker to
     "inverse" in the same /reload_gains call (existing YAMLs default to "phase_only").
     """
     payload: Dict[str, Any] = {"gains_file": str(Path(gains_path).resolve())}
-    if sefd_weights_file:
-        payload["sefd_weights_file"] = str(sefd_weights_file)
+    if sefd_weights_file is not None:
+        payload["sefd_weights_file"] = (
+            str(Path(sefd_weights_file).resolve()) if sefd_weights_file else ""
+        )
     if gain_weight_mode is not None:
         payload["gain_weight_mode"] = gain_weight_mode
     req = urllib.request.Request(
@@ -416,7 +421,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--n-iter", type=int, default=25, help="WALS iterations")
     parser.add_argument("--out", required=True, help="Output (672, 64) complex64 .npy path")
     parser.add_argument("--reload-url", default="", help="Optional kotekan POST reload_gains URL")
-    parser.add_argument("--sefd-weights-file", default="", help="Optional SEFD weights .npy to POST with reload_gains")
+    parser.add_argument("--sefd-weights-file", default=None, help="SEFD weights .npy to POST with reload_gains ('' turns SEFD weighting off; default: the tracker keeps its file)")
     parser.add_argument("--gain-weight-mode", default=None, choices=["inverse", "phase_only", "matched"], help="gain_weight_mode to POST with reload_gains")
     args = parser.parse_args(argv)
 
