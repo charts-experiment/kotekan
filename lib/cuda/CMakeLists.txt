@@ -77,6 +77,13 @@ add_library(
     cudaVisibilityCalibrator.cpp
     cudaDirectBeamTracker.cu
     cudaDirectBeamTrackerCommand.cpp
+    cudaChartsUpchannelizer.cu
+    cudaChartsBeamformer.cu
+    cudaChartsInt4Quantizer.cu
+    cudaChartsBeamformerCommand.cpp
+    cudaChartsMinichunkOutput.cpp
+    cudaChartsReferenceUpchannelizer.cu
+    cudaChartsReferenceUpchannelizerCommand.cpp
     cudaAntennaMask.cu
     cudaAntennaMaskCommand.cpp
     cudaBiSLC.cu

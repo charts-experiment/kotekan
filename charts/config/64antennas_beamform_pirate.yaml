@@ -1,0 +1,324 @@
+##########################################################################################
+# CHARTS 64-antenna live beamformer -> pirate (FRB search), the main production product:
+# DPDK -> rfsocHandlerShuffle -> zeroSamples ->
+# cudaChartsMinichunkOutput + cudaChartsBeamformerCommand (fine U=32, int4 pirate ring) ->
+# pirateNetworkSend, one TCP connection per shard to the same pirate receiver.
+# Both shards (coarse 0..335 on NIC port 0, 336..671 on port 1), T_raw = 15360 (51.2 ms).
+#
+# Not runnable as is: the fields marked FILL depend on the run (weights, receiver address,
+# time anchors) and are written by charts/scripts/pirate_live.py, which builds the probe and
+# live configs from this file:
+#   1. probe: ~5 s run, writes shard-0 exposure records (seq, time0_fpga), sends nothing;
+#   2. live:  frame0_nano and pirate's unix_ns_at_seq_0 from the probe; runs until Ctrl-C.
+# Repeat the probe after an RFSoC restart.
+#
+# Per shard: one minichunk of 256 FRB samples (256 x 320 spectra = 273 ms) every ~5.3 frames,
+# 132 * num_beams * 10752 B (363 MB at 256 beams): ~10.65 Gb/s per shard at 256 beams.
+# Fine channels are in ascending RF order inside each coarse channel (fixed 2026-12-18).
+##########################################################################################
+type: config
+log_level: info
+# DPDK lcores 3-5 excluded (lcore_cpu_map, main_lcore_cpu below)
+cpu_affinity: [0, 1, 2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+               22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+
+num_elements: 64
+element_order: charts_logical
+n_channels_per_packet: 168
+local_subbands_per_packet: 2
+num_local_freq: 336
+num_beams: 256 # B: 128 or 256 (all beams go to pirate); the weight files must have the same B
+
+spectra_per_second: 300000.0
+samples_per_data_set: 15360          # T_raw: 51.2 ms per frame
+frame_arrival_period: samples_per_data_set / spectra_per_second
+bytes_per_dataset: n_channels_per_packet * local_subbands_per_packet * samples_per_data_set
+
+buffer_depth: 10                     # host rings (>= gpu_buffer_depth)
+gpu_buffer_depth: 3
+capture_n_frames: 0                  # handler runs until Kotekan exits
+
+exposure_frame_bytes: 48 * num_local_freq
+pirate_frame_bytes: 132 * num_beams * 10752   # one minichunk: fp16 (scale, offset) + int4
+pirate_buffer_frames: 8              # 8 minichunks = 2.2 s per shard before pirate_send drops
+
+output_dir: &output_dir FILL         # pirate_live.py: run directory (exposure, descriptors)
+
+telescope:
+  name: ICETelescope
+  log_level: warn
+  sampling_rate: 2457.6
+  fft_length: 8192
+# gps_time: {frame0_nano: FILL}     # pirate_live.py live: from the probe
+
+run_metadata:
+  kotekan_stage: runMetadataWriter
+  base_dir: *output_dir
+  num_antennas: num_elements
+  signal_antennas: FILL              # pirate_live.py --signal-antennas (charts_logical)
+
+main_pool:
+  kotekan_metadata_pool: chartsMetadata
+  num_metadata_objects: 256
+
+##########################################################################################
+# Buffers
+##########################################################################################
+network_capture_buf_0:
+  kotekan_buffer: standard
+  num_frames: buffer_depth
+  frame_size: bytes_per_dataset * num_elements
+  numa_node: 0
+  metadata_pool: main_pool
+  zero_new_frames: true
+
+mask_buffer_zeros_0:
+  kotekan_buffer: standard
+  num_frames: buffer_depth
+  frame_size: samples_per_data_set
+  numa_node: 0
+  metadata_pool: main_pool
+
+network_capture_buf_1:
+  kotekan_buffer: standard
+  num_frames: buffer_depth
+  frame_size: bytes_per_dataset * num_elements
+  numa_node: 0
+  metadata_pool: main_pool
+  zero_new_frames: true
+
+mask_buffer_zeros_1:
+  kotekan_buffer: standard
+  num_frames: buffer_depth
+  frame_size: samples_per_data_set
+  numa_node: 0
+  metadata_pool: main_pool
+
+exposure_buf_0:
+  kotekan_buffer: standard
+  num_frames: buffer_depth
+  frame_size: exposure_frame_bytes
+  numa_node: 0
+  metadata_pool: main_pool
+
+exposure_buf_1:
+  kotekan_buffer: standard
+  num_frames: buffer_depth
+  frame_size: exposure_frame_bytes
+  numa_node: 0
+  metadata_pool: main_pool
+
+pirate_buf_0:
+  kotekan_buffer: standard
+  num_frames: pirate_buffer_frames
+  frame_size: pirate_frame_bytes
+  numa_node: 0
+  metadata_pool: main_pool
+
+pirate_buf_1:
+  kotekan_buffer: standard
+  num_frames: pirate_buffer_frames
+  frame_size: pirate_frame_bytes
+  numa_node: 0
+  metadata_pool: main_pool
+
+##########################################################################################
+# Ingest
+##########################################################################################
+dpdk:
+  kotekan_stage: dpdkCore
+  lcore_cpu_map: [3, 5]              # lcore 3 -> port 0, lcore 5 -> port 1
+  main_lcore_cpu: 4
+  lcore_port_map:
+    - [0]
+    - [1]
+  max_rx_pkt_len: 9000
+  num_mbufs: 9600
+  mbuf_data_size: 9216
+
+  handlers:
+    - dpdk_handler: rfsocHandlerShuffle
+      out_buffer: network_capture_buf_0
+      alignment: samples_per_data_set
+      mask_buf: mask_buffer_zeros_0
+      first_subband: 0
+      coarse_freq_start: 0
+      num_local_freq: 336
+
+    - dpdk_handler: rfsocHandlerShuffle
+      out_buffer: network_capture_buf_1
+      alignment: samples_per_data_set
+      mask_buf: mask_buffer_zeros_1
+      first_subband: 2
+      coarse_freq_start: 336
+      num_local_freq: 336
+
+zero_samples:
+  kotekan_stage: zeroSamples
+  out_buf: network_capture_buf_0
+  lost_samples_buf: mask_buffer_zeros_0
+  zero_value: 0                      # signed int4 zero (the default 0x88 is (-8,-8))
+  sample_size: num_local_freq * num_elements
+
+zero_samples_1:
+  kotekan_stage: zeroSamples
+  out_buf: network_capture_buf_1
+  lost_samples_buf: mask_buffer_zeros_1
+  zero_value: 0
+  sample_size: num_local_freq * num_elements
+
+##########################################################################################
+# GPU beamformer, one cudaProcess per shard on the same GPU (distinct gpu_mem names), at
+# /gpu/gpu_<shard> like the correlator (charts/CONTRIBUTING.md), so the monitoring host scrapes
+# REST /gpu_profile/gpu/gpu_<N>. Streams: H2D 0, CHARTS command 2, all D2H copies 1.
+# cudaChartsMinichunkOutput (all beams by default) runs before the beamformer: it copies the
+# minichunk the previous frame completed out of the GPU ring.
+# The pirate senders read the top-level num_beams.
+# int4_center clipped_mean: pirate has no detrender, and the median centre leaves a +15 sigma
+# pedestal summed over 21504 channels.
+##########################################################################################
+gpu:
+  profiling: true   # REST /gpu_profile/gpu/gpu_<N>, scraped into Prometheus (kotekan_gpu_profile_*)
+  gpu_0:
+    kotekan_stage: cudaProcess
+    gpu_id: 0
+    buffer_depth: gpu_buffer_depth
+    in_buffers:
+      raw: network_capture_buf_0
+      missing: mask_buffer_zeros_0
+    out_buffers:
+      exposure: exposure_buf_0
+      pirate: pirate_buf_0
+    commands:
+      - name: cudaInputData
+        in_buf: raw
+        gpu_mem: charts.voltage.shard0
+        cuda_stream: 0
+      - name: cudaInputData
+        in_buf: missing
+        gpu_mem: charts.missing.shard0
+        cuda_stream: 0
+      - name: cudaSyncInput
+      - name: cudaChartsMinichunkOutput
+        in_buf: raw
+        out_buf: pirate
+        gpu_mem_pirate_ring: charts.pirate_ring.shard0
+        cuda_stream: 1
+      - name: cudaChartsBeamformerCommand
+        output_format: none
+        in_buf: raw
+        shard_id: 0
+        gpu_mem_voltage: charts.voltage.shard0
+        in_buf_missing: missing
+        mask_shard_id: 0
+        gpu_mem_missing: charts.missing.shard0
+        out_buf_exposure: exposure
+        gpu_mem_exposure: charts.exposure.shard0
+        int4_center: clipped_mean
+        pirate_ring_minichunks: 2
+        gpu_mem_pirate_ring: charts.pirate_ring.shard0
+        weights_file: FILL           # pirate_live.py: <weights-dir>/weights_fine_shard0.npy
+        weights_descriptor: FILL     # pirate_live.py: <weights-dir>/weights_fine_shard0.json
+        product_descriptor_file: FILL  # pirate_live.py: <output_dir>/product.shard0.json
+        cuda_stream: 2
+      - name: cudaSyncOutput
+      - name: cudaOutputData
+        in_buf: raw
+        gpu_mem: charts.exposure.shard0
+        out_buf: exposure
+        cuda_stream: 1
+
+  gpu_1:
+    kotekan_stage: cudaProcess
+    gpu_id: 0
+    buffer_depth: gpu_buffer_depth
+    in_buffers:
+      raw: network_capture_buf_1
+      missing: mask_buffer_zeros_1
+    out_buffers:
+      exposure: exposure_buf_1
+      pirate: pirate_buf_1
+    commands:
+      - name: cudaInputData
+        in_buf: raw
+        gpu_mem: charts.voltage.shard1
+        cuda_stream: 0
+      - name: cudaInputData
+        in_buf: missing
+        gpu_mem: charts.missing.shard1
+        cuda_stream: 0
+      - name: cudaSyncInput
+      - name: cudaChartsMinichunkOutput
+        in_buf: raw
+        out_buf: pirate
+        gpu_mem_pirate_ring: charts.pirate_ring.shard1
+        cuda_stream: 1
+      - name: cudaChartsBeamformerCommand
+        output_format: none
+        in_buf: raw
+        shard_id: 1
+        gpu_mem_voltage: charts.voltage.shard1
+        in_buf_missing: missing
+        mask_shard_id: 1
+        gpu_mem_missing: charts.missing.shard1
+        out_buf_exposure: exposure
+        gpu_mem_exposure: charts.exposure.shard1
+        int4_center: clipped_mean
+        pirate_ring_minichunks: 2
+        gpu_mem_pirate_ring: charts.pirate_ring.shard1
+        weights_file: FILL           # pirate_live.py: <weights-dir>/weights_fine_shard1.npy
+        weights_descriptor: FILL     # pirate_live.py: <weights-dir>/weights_fine_shard1.json
+        product_descriptor_file: FILL  # pirate_live.py: <output_dir>/product.shard1.json
+        cuda_stream: 2
+      - name: cudaSyncOutput
+      - name: cudaOutputData
+        in_buf: raw
+        gpu_mem: charts.exposure.shard1
+        out_buf: exposure
+        cuda_stream: 1
+
+##########################################################################################
+# Outputs
+##########################################################################################
+# Shard-0 exposure records (raw chartsMetadata + valid spectra per window, ~0.3 kB/frame):
+# timing provenance for the probe and for the run. Shard 1's would only add files.
+write_exposure_0:
+  kotekan_stage: rawFileWrite
+  log_level: warn                    # one INFO line per file otherwise
+  in_buf: exposure_buf_0
+  base_dir: *output_dir
+  file_name: exposure.shard0
+  file_ext: bin
+  prefix_hostname: false
+  num_frames_per_file: 1
+
+drop_exposure_1:
+  kotekan_stage: dropAllFrames
+  in_buf: exposure_buf_1
+
+# pirate senders: both shards to the same receiver, disjoint channel ranges. Frames are dropped
+# (not blocked) while the receiver is down or > 60 % of pirate_buffer_frames behind, so a stalled
+# receiver never stops the beamformer for more than send_timeout.
+pirate_send_0:
+  kotekan_stage: pirateNetworkSend
+  in_buf: pirate_buf_0
+  server_ip: FILL                    # pirate_live.py --server-ip (pirate node, 100 GbE link)
+  server_port: FILL                  # pirate_live.py --port
+  local_ip: FILL                     # pirate_live.py --local-ip (selects the 100 GbE link)
+  freq_channel_range: [0, 10752]
+  ack: false
+  drop_frames: true
+  send_timeout: 5
+  xengine_metadata: FILL             # pirate_live.py: beams, site and unix_ns_at_seq_0
+
+pirate_send_1:
+  kotekan_stage: pirateNetworkSend
+  in_buf: pirate_buf_1
+  server_ip: FILL
+  server_port: FILL
+  local_ip: FILL
+  freq_channel_range: [10752, 21504]
+  ack: false
+  drop_frames: true
+  send_timeout: 5
+  xengine_metadata: FILL

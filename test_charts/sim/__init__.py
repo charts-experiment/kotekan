@@ -28,6 +28,8 @@ from .generator import (
     schedule_random_events,
 )
 from .inspector import (
+    compute_reference_beamformer_intensity,
+    inspect_beamformer_dump,
     inspect_correlator_matrix,
     inspect_tracker_dump,
     load_astron_correlator_dump,
@@ -39,6 +41,7 @@ from .noise_model import (
 from .pipeline import (
     create_accumulate_yaml,
     create_beam_tracker_yaml,
+    create_beamformer_yaml,
     create_correlator_yaml,
     execute_kotekan,
     parse_beam_targets,
@@ -87,6 +90,19 @@ except ImportError:
     plot_casm_correlation_matrix = None
     plot_correlator_waterfalls = None
     plot_tracker_waterfall = None
+
+from .writer import (
+    BasebandWriter,
+    HDF5Writer,
+    RawBinWriter,
+    WindowMetadata,
+    create_writer,
+    fiducial_5d_to_kotekan,
+    kotekan_to_fiducial_5d,
+    pack_int4x2,
+    read_raw_bin_frame,
+    unpack_int4x2,
+)
 
 __all__ = [
     "C_LIGHT",
