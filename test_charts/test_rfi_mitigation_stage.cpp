@@ -1040,6 +1040,54 @@ int main() {
     std::printf("  Result: [PASSED] 1.029 MHz standing-wave pre-whitening verified!\n\n");
     std::fflush(stdout);
 
+    // >>> TEST 8: EMA Init Latch With Partial RFI (<50% flagged initializes; >50% stays 0) <<<
+    std::printf(">>> TEST 8: EMA Init Latch With Partial RFI <<<\n");
+    cudaMemset(d_ema_power, 0, n_freq * sizeof(float));
+    cudaMemset(d_ema_mad, 0, n_freq * sizeof(float));
+    {
+        std::vector<float> h_pwr(total_cells, 3.0f);
+        std::vector<float> h_sk(total_cells, 1.0f);
+        std::vector<float> h_sat(total_cells, 0.0f);
+        const std::size_t f_partial = 50; // 20/60 chunks flagged (33% < 50%) -> must init from clean ~3.0
+        const std::size_t f_heavy = 60;   // 40/60 chunks flagged (67% > 50%) -> must stay 0.0
+        for (std::size_t c = 0; c < 20; ++c) {
+            h_pwr[c * n_freq + f_partial] = 40.0f;
+            h_sat[c * n_freq + f_partial] = 0.5f;
+        }
+        for (std::size_t c = 0; c < 40; ++c) {
+            h_pwr[c * n_freq + f_heavy] = 40.0f;
+            h_sat[c * n_freq + f_heavy] = 0.5f;
+        }
+        cudaMemcpy(d_chunk_power, h_pwr.data(), total_cells * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_chunk_sk, h_sk.data(), total_cells * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_chunk_sat_frac, h_sat.data(), total_cells * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemset(d_static_notch, 0, n_freq * sizeof(std::uint8_t));
+
+        RfiMitigationConfig cfg_ema = cfg;
+        cfg_ema.enable_persistent_ema = true;
+        cfg_ema.enable_freq_mad_check = false;
+        cfg_ema.enable_sk_check = false;
+        cfg_ema.enable_time_burst_check = false;
+        cfg_ema.enable_saturation_check = true;
+        cfg_ema.saturation_fraction_threshold = 0.1f;
+        cfg_ema.enable_morphology_sir = false;
+        cfg_ema.enable_freq_shoulder_check = false;
+        launch_evaluate_rfi_flags(d_chunk_power, d_chunk_sk, d_chunk_sat_frac, d_static_notch,
+                                  d_channel_gains, d_chunk_rfi_mask, d_channel_stats, n_chunks,
+                                  n_freq, num_active, chunk_size, cfg_ema, nullptr, nullptr,
+                                  d_ema_power, d_ema_mad);
+        cudaDeviceSynchronize();
+        std::vector<float> h_ema_out(n_freq, 0.0f);
+        cudaMemcpy(h_ema_out.data(), d_ema_power, n_freq * sizeof(float), cudaMemcpyDeviceToHost);
+        std::printf("  EMA init: clean ch=%.2f, 33%%-flagged ch=%.2f (expect ~3.0), 67%%-flagged ch=%.2f (expect 0.0)\n",
+                    h_ema_out[100], h_ema_out[f_partial], h_ema_out[f_heavy]);
+        if (std::abs(h_ema_out[f_partial] - 3.0f) > 0.2f || h_ema_out[f_heavy] != 0.0f) {
+            std::printf("  Result: [FAILED] EMA init latch threshold/clean-median wrong!\n");
+            return 1;
+        }
+        std::printf("  Result: [PASSED] EMA initializes from clean subset when >=50%% unflagged!\n\n");
+    }
+
     cudaFree(d_ema_power);
     cudaFree(d_ema_mad);
 

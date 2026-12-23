@@ -101,6 +101,8 @@ cudaRfiMitigationCommand::cudaRfiMitigationCommand(Config& config, const std::st
     init_cfg.enabled = config.get_default<bool>(unique_name, "enabled", true);
     init_cfg.blank_voltages_enabled =
         config.get_default<bool>(unique_name, "blank_voltages_enabled", true);
+    init_cfg.publish_rfi_mask_when_unblanked =
+        config.get_default<bool>(unique_name, "publish_rfi_mask_when_unblanked", false);
     init_cfg.excision_mode = parse_rfi_excision_mode(
         config.get_default<std::string>(unique_name, "excision_mode", "zero_blank"));
     init_cfg.time_chunk_size = static_cast<std::size_t>(
@@ -1228,7 +1230,8 @@ cudaEvent_t cudaRfiMitigationCommand::execute(cudaPipelineState& /*pipestate*/,
         void* d_out_mask = device.get_gpu_memory_array(_gpu_mem_rfi_mask, gpu_frame_id,
                                                        _gpu_buffer_depth, mask_bytes);
         if (d_out_mask) {
-            if (cfg.enabled && !_current_active_raw.empty() && cfg.blank_voltages_enabled) {
+            if (cfg.enabled && !_current_active_raw.empty()
+                && (cfg.blank_voltages_enabled || cfg.publish_rfi_mask_when_unblanked)) {
                 CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(d_out_mask, _d_chunk_rfi_mask, mask_bytes,
                                                         cudaMemcpyDeviceToDevice, stream));
             } else {

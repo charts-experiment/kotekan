@@ -300,6 +300,150 @@ void run_sign_case(bool sparse_array, bool enable_tensor_core) {
     CHECK_CUDA(cudaFree(d_cal));
 }
 
+void run_rfi_mask_zero_write_case(bool enable_tensor_core) {
+    const std::size_t n_ant = 64;
+    const std::size_t n_freq = 4;
+    const std::size_t chunk_sz = 256;
+    const std::size_t n_chunks = 2;
+    const std::size_t n_time = chunk_sz * n_chunks;
+    const std::size_t n_beams = enable_tensor_core ? 8 : 2;
+
+    std::vector<kotekan::int4x2_t> h_packed(n_time * n_freq * n_ant);
+    for (auto& b : h_packed) {
+        b.val = 0x34u; // non-zero voltage (+3, +4)
+    }
+    std::vector<float2> h_weights(n_beams * n_freq * n_ant, make_float2(0.125f, 0.0f));
+    std::vector<std::uint8_t> h_mask(n_chunks * n_freq, 0);
+    h_mask[1 * n_freq + 0] = 1; // mask chunk 1, freq 0
+    h_mask[0 * n_freq + 2] = 1; // mask chunk 0, freq 2
+
+    kotekan::int4x2_t* d_packed = nullptr;
+    float2* d_weights = nullptr;
+    std::uint8_t* d_mask = nullptr;
+    std::uint8_t* d_out_int4 = nullptr;
+    float2* d_out_c64 = nullptr;
+    float* d_power = nullptr;
+    cudaStream_t stream = nullptr;
+    CHECK_CUDA(cudaStreamCreate(&stream));
+    CHECK_CUDA(cudaMalloc(&d_packed, h_packed.size() * sizeof(kotekan::int4x2_t)));
+    CHECK_CUDA(cudaMalloc(&d_weights, h_weights.size() * sizeof(float2)));
+    CHECK_CUDA(cudaMalloc(&d_mask, h_mask.size()));
+    CHECK_CUDA(cudaMalloc(&d_out_int4, n_time * n_freq * n_beams));
+    CHECK_CUDA(cudaMalloc(&d_out_c64, n_time * n_freq * n_beams * sizeof(float2)));
+    CHECK_CUDA(cudaMalloc(&d_power, n_beams * n_freq * sizeof(float)));
+
+    CHECK_CUDA(cudaMemcpy(d_packed, h_packed.data(), h_packed.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_weights, h_weights.data(), h_weights.size() * sizeof(float2),
+                          cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_mask, h_mask.data(), h_mask.size(), cudaMemcpyHostToDevice));
+
+    // Pre-dirty output buffers with non-zero bytes to prove masked chunks are explicitly zeroed.
+    CHECK_CUDA(cudaMemset(d_out_int4, 0x5A, n_time * n_freq * n_beams));
+    CHECK_CUDA(cudaMemset(d_out_c64, 0x5A, n_time * n_freq * n_beams * sizeof(float2)));
+    CHECK_CUDA(cudaMemset(d_power, 0x5A, n_beams * n_freq * sizeof(float)));
+
+    kotekan::launch_direct_beamformer_formatted(
+        d_packed, d_weights, nullptr, d_out_int4, n_time, n_freq, n_ant, n_beams, n_beams,
+        chunk_sz, 4, 4, stream, 1, kotekan::DirectPolLayout::INTERLEAVED,
+        kotekan::DirectInputFormat::INT4X2, enable_tensor_core,
+        kotekan::DirectOutputFormat::INT4X2, 1.0f, d_mask);
+    kotekan::launch_direct_beamformer_formatted(
+        d_packed, d_weights, nullptr, d_out_c64, n_time, n_freq, n_ant, n_beams, n_beams,
+        chunk_sz, 4, 4, stream, 1, kotekan::DirectPolLayout::INTERLEAVED,
+        kotekan::DirectInputFormat::INT4X2, enable_tensor_core,
+        kotekan::DirectOutputFormat::COMPLEX64, 1.0f, d_mask);
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+
+    std::vector<std::uint8_t> h_int4(n_time * n_freq * n_beams);
+    std::vector<float2> h_c64(n_time * n_freq * n_beams);
+    CHECK_CUDA(cudaMemcpy(h_int4.data(), d_out_int4, h_int4.size(), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_c64.data(), d_out_c64, h_c64.size() * sizeof(float2),
+                          cudaMemcpyDeviceToHost));
+
+#define CHECK_TRUE(cond, msg)                                                                     \
+    do {                                                                                          \
+        if (!(cond)) {                                                                            \
+            std::cerr << "CHECK_TRUE failed at " << __FILE__ << ":" << __LINE__ << ": " << (msg)  \
+                      << "\n";                                                                    \
+            std::exit(EXIT_FAILURE);                                                              \
+        }                                                                                         \
+    } while (0)
+
+    std::size_t masked_checked = 0;
+    std::size_t unmasked_nonzero = 0;
+    for (std::size_t t = 0; t < n_time; ++t) {
+        const std::size_t c = t / chunk_sz;
+        for (std::size_t f = 0; f < n_freq; ++f) {
+            const bool masked = h_mask[c * n_freq + f] != 0;
+            for (std::size_t b = 0; b < n_beams; ++b) {
+                const std::size_t idx = (t * n_freq + f) * n_beams + b;
+                if (masked) {
+                    CHECK_TRUE(h_int4[idx] == 0u, "masked int4x2 voltage not zero");
+                    CHECK_TRUE(h_c64[idx].x == 0.0f && h_c64[idx].y == 0.0f,
+                               "masked complex64 voltage not zero");
+                    ++masked_checked;
+                } else {
+                    if (h_int4[idx] != 0u && (h_c64[idx].x != 0.0f || h_c64[idx].y != 0.0f)) {
+                        ++unmasked_nonzero;
+                    }
+                }
+            }
+        }
+    }
+    CHECK_TRUE(masked_checked == 2 * chunk_sz * n_beams, "unexpected masked element count");
+    CHECK_TRUE(unmasked_nonzero == (n_chunks * n_freq - 2) * chunk_sz * n_beams,
+               "unmasked elements unexpectedly zero");
+
+    // Also verify 2D-FFT beamformer zeroes masked voltage chunks and fully masked freq power.
+    const std::size_t fft_beams = 64;
+    float2* d_fft_v = nullptr;
+    float* d_fft_p = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_fft_v, n_time * n_freq * fft_beams * sizeof(float2)));
+    CHECK_CUDA(cudaMalloc(&d_fft_p, fft_beams * n_freq * sizeof(float)));
+    CHECK_CUDA(cudaMemset(d_fft_v, 0x5A, n_time * n_freq * fft_beams * sizeof(float2)));
+    CHECK_CUDA(cudaMemset(d_fft_p, 0x5A, fft_beams * n_freq * sizeof(float)));
+    std::vector<std::uint8_t> h_mask_fft = h_mask;
+    h_mask_fft[0 * n_freq + 1] = 1;
+    h_mask_fft[1 * n_freq + 1] = 1; // fully mask freq 1
+    CHECK_CUDA(cudaMemcpy(d_mask, h_mask_fft.data(), h_mask_fft.size(), cudaMemcpyHostToDevice));
+    kotekan::launch_factorized_2d_fft_beamformer(
+        d_packed, d_fft_v, d_fft_p, nullptr, nullptr, d_mask, n_time, n_freq, 8, fft_beams,
+        chunk_sz, false, stream, kotekan::DirectInputFormat::INT4X2);
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    std::vector<float2> h_fft_v(n_time * n_freq * fft_beams);
+    std::vector<float> h_fft_p(fft_beams * n_freq);
+    CHECK_CUDA(cudaMemcpy(h_fft_v.data(), d_fft_v, h_fft_v.size() * sizeof(float2),
+                          cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_fft_p.data(), d_fft_p, h_fft_p.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost));
+    for (std::size_t t = 0; t < n_time; ++t) {
+        const std::size_t c = t / chunk_sz;
+        for (std::size_t f = 0; f < n_freq; ++f) {
+            if (h_mask_fft[c * n_freq + f] != 0) {
+                for (std::size_t b = 0; b < fft_beams; ++b) {
+                    const float2 v = h_fft_v[(t * n_freq + f) * fft_beams + b];
+                    CHECK_TRUE(v.x == 0.0f && v.y == 0.0f, "2D-FFT masked voltage not zero");
+                }
+            }
+        }
+    }
+    for (std::size_t b = 0; b < fft_beams; ++b) {
+        CHECK_TRUE(h_fft_p[b * n_freq + 1] == 0.0f, "2D-FFT fully masked freq power not zero");
+    }
+#undef CHECK_TRUE
+
+    CHECK_CUDA(cudaFree(d_fft_v));
+    CHECK_CUDA(cudaFree(d_fft_p));
+    CHECK_CUDA(cudaFree(d_packed));
+    CHECK_CUDA(cudaFree(d_weights));
+    CHECK_CUDA(cudaFree(d_mask));
+    CHECK_CUDA(cudaFree(d_out_int4));
+    CHECK_CUDA(cudaFree(d_out_c64));
+    CHECK_CUDA(cudaFree(d_power));
+    CHECK_CUDA(cudaStreamDestroy(stream));
+    std::cout << "  [rfi_mask_zero_write wmma=" << enable_tensor_core << "] PASS\n";
+}
+
 } // namespace
 
 int main() {
@@ -308,6 +452,8 @@ int main() {
     run_sign_case(false, true);
     run_sign_case(true, false);
     run_sign_case(true, true);
+    run_rfi_mask_zero_write_case(false);
+    run_rfi_mask_zero_write_case(true);
     std::cout << "Direct Beam Tracker sign convention tests PASSED.\n";
     return 0;
 }
