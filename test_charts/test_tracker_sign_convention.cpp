@@ -19,6 +19,7 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#undef NDEBUG // the checks below are assert(): keep them in Release builds
 #include <cassert>
 #include <cmath>
 #include <complex>
