@@ -160,6 +160,13 @@ __device__ __forceinline__ float2 complex_mul(float2 a, float2 b) {
     return make_float2(fmaf(-a.y, b.y, a.x * b.x), fmaf(a.x, b.y, a.y * b.x));
 }
 
+__device__ __forceinline__ float wrap_phase_2pi(double phase_rad) {
+    constexpr double TWO_PI_D = 2.0 * 3.14159265358979323846;
+    constexpr double INV_TWO_PI_D = 1.0 / TWO_PI_D;
+    const double cycles = rint(phase_rad * INV_TWO_PI_D);
+    return static_cast<float>(phase_rad - cycles * TWO_PI_D);
+}
+
 [[maybe_unused]] __device__ __forceinline__ float2 complex_pow_int(float2 z, std::size_t exp) {
     float2 res = make_float2(1.0f, 0.0f);
     float2 base = z;
@@ -305,7 +312,7 @@ __global__ void generate_steering_weights_tapered_kernel(
     const double delay_m0 = static_cast<double>(pos.x) * dir0.x +
                             static_cast<double>(pos.y) * dir0.y +
                             static_cast<double>(pos.z) * dir0.z;
-    const float phase0 = static_cast<float>(wave_num * delay_m0);
+    const float phase0 = wrap_phase_2pi(wave_num * delay_m0);
     float s0, c0;
     __sincosf(phase0, &s0, &c0);
 
@@ -387,7 +394,7 @@ __global__ void apply_klt_spatial_filter_weights_kernel(
             const double delay_m0 = static_cast<double>(pos.x) * dir0.x +
                                     static_cast<double>(pos.y) * dir0.y +
                                     static_cast<double>(pos.z) * dir0.z;
-            const float phase0 = static_cast<float>(wave_num * delay_m0);
+            const float phase0 = wrap_phase_2pi(wave_num * delay_m0);
             float s0, c0;
             __sincosf(phase0, &s0, &c0);
             s_v[row] = make_float2(c0 * amp, -s0 * amp);
@@ -814,16 +821,18 @@ __global__ void precompute_sky_grid_tapered_kernel(
     const float2 lm = __ldg(&grid_lms[grid_pt]);
     const float l = lm.x;
     const float m = lm.y;
-    const float trans_sq = l * l + m * m;
-    const float n = (trans_sq <= 1.0f) ? sqrtf(1.0f - trans_sq) : 0.0f;
+    const double ld = static_cast<double>(l);
+    const double md = static_cast<double>(m);
+    const double trans_sq = ld * ld + md * md;
+    const double n = (trans_sq <= 1.0) ? sqrt(1.0 - trans_sq) : 0.0;
 
     const float3 pos = antenna_positions[elem];
     const double wave_num = __ldg(&wavenumbers[freq]);
 
-    const double delay_m = static_cast<double>(pos.x) * l +
-                           static_cast<double>(pos.y) * m +
+    const double delay_m = static_cast<double>(pos.x) * ld +
+                           static_cast<double>(pos.y) * md +
                            static_cast<double>(pos.z) * n;
-    const float phase = static_cast<float>(wave_num * delay_m);
+    const float phase = wrap_phase_2pi(wave_num * delay_m);
     float s, c;
     __sincosf(phase, &s, &c);
 
@@ -879,7 +888,7 @@ __global__ void generate_steering_weights_legacy_kernel(
     const double delay_m0 = static_cast<double>(pos.x) * dir0.x +
                             static_cast<double>(pos.y) * dir0.y +
                             static_cast<double>(pos.z) * dir0.z;
-    const float phase0 = static_cast<float>(wave_num * delay_m0);
+    const float phase0 = wrap_phase_2pi(wave_num * delay_m0);
     float s0, c0;
     __sincosf(phase0, &s0, &c0);
 
@@ -947,7 +956,7 @@ direct_beamformer_blackwell_kernel(
     constexpr unsigned int ELEM_PER_LANE = static_cast<unsigned int>(N_ELEM / 32);
     constexpr unsigned int full_mask = 0xFFFFFFFFu;
 
-    __shared__ float2 smem_voltages[COOPERATIVE_SMEM ? (TIME_UNROLL * N_ELEM) : 1];
+    __shared__ std::uint8_t smem_voltages[COOPERATIVE_SMEM ? (TIME_UNROLL * N_ELEM) : 1];
 
     const unsigned int lane = threadIdx.x;
     const unsigned int warp_in_block = threadIdx.y;
@@ -1026,9 +1035,7 @@ direct_beamformer_blackwell_kernel(
 
     float w_r[B_TILE][ELEM_PER_LANE];
     float w_i[B_TILE][ELEM_PER_LANE];
-    float dw_r[B_TILE][ELEM_PER_LANE];
-    float dw_i[B_TILE][ELEM_PER_LANE];
-    float w_amp[B_TILE][ELEM_PER_LANE];
+    float dphi[B_TILE][ELEM_PER_LANE];
 
     #pragma unroll
     for (int b = 0; b < B_TILE; ++b) {
@@ -1040,42 +1047,33 @@ direct_beamformer_blackwell_kernel(
         for (unsigned int a = 0; a < ELEM_PER_LANE; ++a) {
             if (b < active_in_tile) {
                 const float2 w = __ldg(&weights[w_offset + a]);
-                const float amp = hypotf(w.x, w.y);
-                w_amp[b][a] = amp;
                 if constexpr (INTERPOLATE) {
+                    const float amp = hypotf(w.x, w.y);
                     const float2 dw = __ldg(&step_weights[w_offset + a]);
                     if (amp > 1.0e-12f) {
-                        const float phi0 = atan2f(w.y, w.x);
-                        const float dphi = atan2f(dw.y, dw.x);
-                        const double phi_exact_d = static_cast<double>(phi0) +
-                                                  static_cast<double>(t_start) * static_cast<double>(dphi);
-                        const double cycles = round(phi_exact_d * (1.0 / (2.0 * 3.14159265358979323846)));
-                        const float phi_red = static_cast<float>(phi_exact_d - cycles * (2.0 * 3.14159265358979323846));
+                        const double phi0 = static_cast<double>(atan2f(w.y, w.x));
+                        const double dp = static_cast<double>(atan2f(dw.y, dw.x));
+                        const float phi_red =
+                            wrap_phase_2pi(phi0 + static_cast<double>(t_start) * dp);
                         float s0, c0;
                         __sincosf(phi_red, &s0, &c0);
                         w_r[b][a] = c0 * amp;
                         w_i[b][a] = s0 * amp;
-                        float sd, cd;
-                        __sincosf(dphi, &sd, &cd);
-                        dw_r[b][a] = cd;
-                        dw_i[b][a] = sd;
+                        dphi[b][a] = static_cast<float>(dp);
                     } else {
                         w_r[b][a] = 0.0f;
                         w_i[b][a] = 0.0f;
-                        dw_r[b][a] = 1.0f;
-                        dw_i[b][a] = 0.0f;
+                        dphi[b][a] = 0.0f;
                     }
                 } else {
                     w_r[b][a] = w.x;
                     w_i[b][a] = w.y;
                 }
             } else {
-                w_amp[b][a] = 0.0f;
                 w_r[b][a] = 0.0f;
                 w_i[b][a] = 0.0f;
                 if constexpr (INTERPOLATE) {
-                    dw_r[b][a] = 1.0f;
-                    dw_i[b][a] = 0.0f;
+                    dphi[b][a] = 0.0f;
                 }
             }
         }
@@ -1106,52 +1104,51 @@ direct_beamformer_blackwell_kernel(
                 const std::uint32_t raw4 = __ldg(
                     reinterpret_cast<const std::uint32_t*>(packed_ptr + k_idx * t_stride)
                     + w_in_k);
-                const int base_smem = k_idx * N_ELEM + w_in_k * 4;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    smem_voltages[base_smem + j] =
-                        unpack_int4_byte_fmt<INPUT_FMT>((raw4 >> (j * 8)) & 0xFFu);
-                }
+                reinterpret_cast<std::uint32_t*>(smem_voltages)[w] = raw4;
             }
             __syncthreads();
         }
 
         if (active_in_tile > 0U) {
+            const float dt_base = INTERPOLATE ? static_cast<float>(t - t_start) : 0.0f;
             #pragma unroll
             for (int k = 0; k < TIME_UNROLL; ++k) {
                 float2 p_vec[ELEM_PER_LANE];
                 if constexpr (COOPERATIVE_SMEM) {
+                    const std::uint8_t* s_row = smem_voltages + k * N_ELEM + elem_base;
                     #pragma unroll
                     for (unsigned int a = 0; a < ELEM_PER_LANE; ++a) {
-                        p_vec[a] = smem_voltages[k * N_ELEM + elem_base + a];
+                        p_vec[a] = unpack_int4_byte_fmt<INPUT_FMT>(s_row[a]);
                     }
                 } else {
                     load_and_unpack_contiguous<ELEM_PER_LANE, INPUT_FMT>(packed_ptr + k * t_stride, lane, p_vec);
                 }
 
+                const float dtk = INTERPOLATE ? (dt_base + static_cast<float>(k)) : 0.0f;
                 #pragma unroll
                 for (unsigned int a = 0; a < ELEM_PER_LANE; ++a) {
                     const float2 p = p_vec[a];
                     constexpr bool IS_INTERLEAVED_DUAL = (N_POL == 2 && POL_LAYOUT == 0);
                     constexpr bool IS_PLANAR_DUAL = (N_POL == 2 && POL_LAYOUT == 1);
                     const int pol = IS_INTERLEAVED_DUAL
-                                        ? static_cast<int>(a & 1U)
+                                        ? static_cast<int>((elem_base + a) & 1U)
                                         : (IS_PLANAR_DUAL ? static_cast<int>(lane >> 4U) : 0);
 
                     #pragma unroll
                     for (int b = 0; b < B_TILE; ++b) {
-                        const float wr = w_r[b][a];
-                        const float wi = w_i[b][a];
+                        float wr = w_r[b][a];
+                        float wi = w_i[b][a];
+                        if constexpr (INTERPOLATE) {
+                            float sd, cd;
+                            __sincosf(dtk * dphi[b][a], &sd, &cd);
+                            const float r_rot = fmaf(-wi, sd, wr * cd);
+                            const float i_rot = fmaf(wr, sd, wi * cd);
+                            wr = r_rot;
+                            wi = i_rot;
+                        }
 
                         s_r[b][k][pol] = fmaf(wr, p.x, fmaf(-wi, p.y, s_r[b][k][pol]));
                         s_i[b][k][pol] = fmaf(wr, p.y, fmaf(wi, p.x, s_i[b][k][pol]));
-
-                        if constexpr (INTERPOLATE) {
-                            const float dwr = dw_r[b][a];
-                            const float dwi = dw_i[b][a];
-                            w_r[b][a] = fmaf(-wi, dwi, wr * dwr);
-                            w_i[b][a] = fmaf(wr, dwi, wi * dwr);
-                        }
                     }
                 }
             }
@@ -1189,25 +1186,6 @@ direct_beamformer_blackwell_kernel(
                 }
             }
 
-            if constexpr (INTERPOLATE) {
-                if (((t - t_start) & 31U) == 0U) {
-                    #pragma unroll
-                    for (int b = 0; b < B_TILE; ++b) {
-                        #pragma unroll
-                        for (unsigned int a = 0; a < ELEM_PER_LANE; ++a) {
-                            const float amp = w_amp[b][a];
-                            if (amp > 1.0e-12f) {
-                                const float norm_sq = fmaf(w_r[b][a], w_r[b][a], w_i[b][a] * w_i[b][a]);
-                                if (norm_sq > 0.0f) {
-                                    const float renorm = amp * rsqrtf(norm_sq);
-                                    w_r[b][a] *= renorm;
-                                    w_i[b][a] *= renorm;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
 
         if constexpr (COOPERATIVE_SMEM) {
@@ -1225,6 +1203,7 @@ direct_beamformer_blackwell_kernel(
 
             float2 p_vec[ELEM_PER_LANE];
             load_and_unpack_contiguous<ELEM_PER_LANE, INPUT_FMT>(packed_ptr, lane, p_vec);
+            const float dt = INTERPOLATE ? static_cast<float>(t - t_start) : 0.0f;
 
             #pragma unroll
             for (unsigned int a = 0; a < ELEM_PER_LANE; ++a) {
@@ -1232,23 +1211,24 @@ direct_beamformer_blackwell_kernel(
                 constexpr bool IS_INTERLEAVED_DUAL = (N_POL == 2 && POL_LAYOUT == 0);
                 constexpr bool IS_PLANAR_DUAL = (N_POL == 2 && POL_LAYOUT == 1);
                 const int pol = IS_INTERLEAVED_DUAL
-                                    ? static_cast<int>(a & 1U)
+                                    ? static_cast<int>((elem_base + a) & 1U)
                                     : (IS_PLANAR_DUAL ? static_cast<int>(lane >> 4U) : 0);
 
                 #pragma unroll
                 for (int b = 0; b < B_TILE; ++b) {
-                    const float wr = w_r[b][a];
-                    const float wi = w_i[b][a];
+                    float wr = w_r[b][a];
+                    float wi = w_i[b][a];
+                    if constexpr (INTERPOLATE) {
+                        float sd, cd;
+                        __sincosf(dt * dphi[b][a], &sd, &cd);
+                        const float r_rot = fmaf(-wi, sd, wr * cd);
+                        const float i_rot = fmaf(wr, sd, wi * cd);
+                        wr = r_rot;
+                        wi = i_rot;
+                    }
 
                     s_r[b][pol] = fmaf(wr, p.x, fmaf(-wi, p.y, s_r[b][pol]));
                     s_i[b][pol] = fmaf(wr, p.y, fmaf(wi, p.x, s_i[b][pol]));
-
-                    if constexpr (INTERPOLATE) {
-                        const float dwr = dw_r[b][a];
-                        const float dwi = dw_i[b][a];
-                        w_r[b][a] = fmaf(-wi, dwi, wr * dwr);
-                        w_i[b][a] = fmaf(wr, dwi, wi * dwr);
-                    }
                 }
             }
 
@@ -1349,9 +1329,7 @@ direct_beamformer_power_only_kernel(
 
     float w_r[B_TILE][ELEM_PER_LANE];
     float w_i[B_TILE][ELEM_PER_LANE];
-    float dw_r[B_TILE][ELEM_PER_LANE];
-    float dw_i[B_TILE][ELEM_PER_LANE];
-    float w_amp[B_TILE][ELEM_PER_LANE];
+    float dphi[B_TILE][ELEM_PER_LANE];
 
     #pragma unroll
     for (int b = 0; b < B_TILE; ++b) {
@@ -1363,42 +1341,33 @@ direct_beamformer_power_only_kernel(
         for (unsigned int a = 0; a < ELEM_PER_LANE; ++a) {
             if (b < active_in_tile) {
                 const float2 w = __ldg(&weights[w_offset + a]);
-                const float amp = hypotf(w.x, w.y);
-                w_amp[b][a] = amp;
                 if constexpr (INTERPOLATE) {
+                    const float amp = hypotf(w.x, w.y);
                     const float2 dw = __ldg(&step_weights[w_offset + a]);
                     if (amp > 1.0e-12f) {
-                        const float phi0 = atan2f(w.y, w.x);
-                        const float dphi = atan2f(dw.y, dw.x);
-                        const double phi_exact_d = static_cast<double>(phi0) +
-                                                  static_cast<double>(t_start) * static_cast<double>(dphi);
-                        const double cycles = round(phi_exact_d * (1.0 / (2.0 * 3.14159265358979323846)));
-                        const float phi_red = static_cast<float>(phi_exact_d - cycles * (2.0 * 3.14159265358979323846));
+                        const double phi0 = static_cast<double>(atan2f(w.y, w.x));
+                        const double dp = static_cast<double>(atan2f(dw.y, dw.x));
+                        const float phi_red =
+                            wrap_phase_2pi(phi0 + static_cast<double>(t_start) * dp);
                         float s0, c0;
                         __sincosf(phi_red, &s0, &c0);
                         w_r[b][a] = c0 * amp;
                         w_i[b][a] = s0 * amp;
-                        float sd, cd;
-                        __sincosf(dphi, &sd, &cd);
-                        dw_r[b][a] = cd;
-                        dw_i[b][a] = sd;
+                        dphi[b][a] = static_cast<float>(dp);
                     } else {
                         w_r[b][a] = 0.0f;
                         w_i[b][a] = 0.0f;
-                        dw_r[b][a] = 1.0f;
-                        dw_i[b][a] = 0.0f;
+                        dphi[b][a] = 0.0f;
                     }
                 } else {
                     w_r[b][a] = w.x;
                     w_i[b][a] = w.y;
                 }
             } else {
-                w_amp[b][a] = 0.0f;
                 w_r[b][a] = 0.0f;
                 w_i[b][a] = 0.0f;
                 if constexpr (INTERPOLATE) {
-                    dw_r[b][a] = 1.0f;
-                    dw_i[b][a] = 0.0f;
+                    dphi[b][a] = 0.0f;
                 }
             }
         }
@@ -1413,11 +1382,13 @@ direct_beamformer_power_only_kernel(
         float s_r[B_TILE][TIME_UNROLL][N_POL] = {0.0f};
         float s_i[B_TILE][TIME_UNROLL][N_POL] = {0.0f};
 
+        const float dt_base = INTERPOLATE ? static_cast<float>(t - t_start) : 0.0f;
         #pragma unroll
         for (int k = 0; k < TIME_UNROLL; ++k) {
             float2 p_vec[ELEM_PER_LANE];
             load_and_unpack_contiguous<ELEM_PER_LANE, INPUT_FMT>(
                 packed_ptr + k * t_stride, lane, p_vec);
+            const float dtk = INTERPOLATE ? (dt_base + static_cast<float>(k)) : 0.0f;
 
             #pragma unroll
             for (unsigned int a = 0; a < ELEM_PER_LANE; ++a) {
@@ -1425,22 +1396,23 @@ direct_beamformer_power_only_kernel(
                 constexpr bool IS_INTERLEAVED_DUAL = (N_POL == 2 && POL_LAYOUT == 0);
                 constexpr bool IS_PLANAR_DUAL = (N_POL == 2 && POL_LAYOUT == 1);
                 const int pol = IS_INTERLEAVED_DUAL
-                                    ? static_cast<int>(a & 1U)
+                                    ? static_cast<int>((elem_base + a) & 1U)
                                     : (IS_PLANAR_DUAL ? static_cast<int>(lane >> 4U) : 0);
 
                 #pragma unroll
                 for (int b = 0; b < B_TILE; ++b) {
-                    const float wr = w_r[b][a];
-                    const float wi = w_i[b][a];
+                    float wr = w_r[b][a];
+                    float wi = w_i[b][a];
+                    if constexpr (INTERPOLATE) {
+                        float sd, cd;
+                        __sincosf(dtk * dphi[b][a], &sd, &cd);
+                        const float r_rot = fmaf(-wi, sd, wr * cd);
+                        const float i_rot = fmaf(wr, sd, wi * cd);
+                        wr = r_rot;
+                        wi = i_rot;
+                    }
                     s_r[b][k][pol] = fmaf(wr, p.x, fmaf(-wi, p.y, s_r[b][k][pol]));
                     s_i[b][k][pol] = fmaf(wr, p.y, fmaf(wi, p.x, s_i[b][k][pol]));
-
-                    if constexpr (INTERPOLATE) {
-                        const float dwr = dw_r[b][a];
-                        const float dwi = dw_i[b][a];
-                        w_r[b][a] = fmaf(-wi, dwi, wr * dwr);
-                        w_i[b][a] = fmaf(wr, dwi, wi * dwr);
-                    }
                 }
             }
         }
@@ -1476,26 +1448,6 @@ direct_beamformer_power_only_kernel(
             }
         }
 
-        if constexpr (INTERPOLATE) {
-            if (((t - t_start) & 31U) == 0U) {
-                #pragma unroll
-                for (int b = 0; b < B_TILE; ++b) {
-                    #pragma unroll
-                    for (unsigned int a = 0; a < ELEM_PER_LANE; ++a) {
-                        const float amp = w_amp[b][a];
-                        if (amp > 1.0e-12f) {
-                            const float norm_sq = fmaf(w_r[b][a], w_r[b][a], w_i[b][a] * w_i[b][a]);
-                            if (norm_sq > 0.0f) {
-                                const float renorm = amp * rsqrtf(norm_sq);
-                                w_r[b][a] *= renorm;
-                                w_i[b][a] *= renorm;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         packed_ptr += TIME_UNROLL * t_stride;
     }
 
@@ -1505,6 +1457,7 @@ direct_beamformer_power_only_kernel(
 
         float2 p_vec[ELEM_PER_LANE];
         load_and_unpack_contiguous<ELEM_PER_LANE, INPUT_FMT>(packed_ptr, lane, p_vec);
+        const float dt = INTERPOLATE ? static_cast<float>(t - t_start) : 0.0f;
 
         #pragma unroll
         for (unsigned int a = 0; a < ELEM_PER_LANE; ++a) {
@@ -1512,22 +1465,23 @@ direct_beamformer_power_only_kernel(
             constexpr bool IS_INTERLEAVED_DUAL = (N_POL == 2 && POL_LAYOUT == 0);
             constexpr bool IS_PLANAR_DUAL = (N_POL == 2 && POL_LAYOUT == 1);
             const int pol = IS_INTERLEAVED_DUAL
-                                ? static_cast<int>(a & 1U)
+                                ? static_cast<int>((elem_base + a) & 1U)
                                 : (IS_PLANAR_DUAL ? static_cast<int>(lane >> 4U) : 0);
 
             #pragma unroll
             for (int b = 0; b < B_TILE; ++b) {
-                const float wr = w_r[b][a];
-                const float wi = w_i[b][a];
+                float wr = w_r[b][a];
+                float wi = w_i[b][a];
+                if constexpr (INTERPOLATE) {
+                    float sd, cd;
+                    __sincosf(dt * dphi[b][a], &sd, &cd);
+                    const float r_rot = fmaf(-wi, sd, wr * cd);
+                    const float i_rot = fmaf(wr, sd, wi * cd);
+                    wr = r_rot;
+                    wi = i_rot;
+                }
                 s_r[b][pol] = fmaf(wr, p.x, fmaf(-wi, p.y, s_r[b][pol]));
                 s_i[b][pol] = fmaf(wr, p.y, fmaf(wi, p.x, s_i[b][pol]));
-
-                if constexpr (INTERPOLATE) {
-                    const float dwr = dw_r[b][a];
-                    const float dwi = dw_i[b][a];
-                    w_r[b][a] = fmaf(-wi, dwi, wr * dwr);
-                    w_i[b][a] = fmaf(wr, dwi, wi * dwr);
-                }
             }
         }
 
@@ -1665,15 +1619,6 @@ direct_beamformer_wmma_kernel(
     using namespace nvcuda;
     const int t_off = w_t * 16;
     const int b_off = w_b * 16;
-
-    // Keep weight fragments pinned in registers across the entire T_CHUNK loop.
-    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_wr[K_TILES];
-    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_wi[K_TILES];
-    #pragma unroll
-    for (int kt = 0; kt < K_TILES; ++kt) {
-        wmma::load_matrix_sync(b_wr[kt], &smem_w.wr[b_off][kt * 16], LD_K);
-        wmma::load_matrix_sync(b_wi[kt], &smem_w.wi[b_off][kt * 16], LD_K);
-    }
 #endif
 
     const std::size_t t_stride = n_freq * N_ELEM;
@@ -1683,11 +1628,17 @@ direct_beamformer_wmma_kernel(
 
     const bool use_mask = (d_rfi_mask != nullptr && rfi_chunk_size > 0 && n_rfi_chunks > 0);
     for (std::size_t t0 = t_chunk_start; t0 < t_chunk_end; t0 += T_TILE) {
+        bool masked_c0 = false;
+        bool masked_c1 = false;
+        std::size_t c0_end = t0 + T_TILE;
         if (use_mask) {
             const std::size_t c0 = t0 / rfi_chunk_size;
             const std::size_t t_tile_end = (t0 + T_TILE < n_time) ? (t0 + T_TILE) : n_time;
             const std::size_t c1 = (t_tile_end > t0) ? ((t_tile_end - 1) / rfi_chunk_size) : c0;
-            if (c0 == c1 && c0 < n_rfi_chunks && d_rfi_mask[c0 * n_freq + f] != 0) {
+            masked_c0 = (c0 < n_rfi_chunks) && (d_rfi_mask[c0 * n_freq + f] != 0);
+            masked_c1 = (c1 < n_rfi_chunks) && (d_rfi_mask[c1 * n_freq + f] != 0);
+            c0_end = (c0 + 1) * rfi_chunk_size;
+            if (c0 == c1 && masked_c0) {
                 #pragma unroll
                 for (int iter = 0; iter < 8; ++iter) {
                     const int flat = tid + iter * BLOCK_THREADS;
@@ -1704,27 +1655,31 @@ direct_beamformer_wmma_kernel(
                 continue;
             }
         }
-        // 2. Coalesced 32-bit unpack of [32 x 64] int4 voltages (512 uint32_t words total)
-        constexpr int TOTAL_IN_WORDS = (T_TILE * N_ELEM) / 4;
+        // 2. Coalesced 128-bit (uint4) unpack of [32 x 64] int4 voltages (128 words total)
+        constexpr int TOTAL_IN_VEC16 = (T_TILE * N_ELEM) / 16;
         #pragma unroll
-        for (int w = tid; w < TOTAL_IN_WORDS; w += BLOCK_THREADS) {
-            const int lt = w >> 4;
-            const int wa = w & 15;
-            const int a0 = wa * 4;
+        for (int w = tid; w < TOTAL_IN_VEC16; w += BLOCK_THREADS) {
+            const int lt = w >> 2;
+            const int wa = w & 3;
+            const int a0 = wa * 16;
             const std::size_t tg = t0 + static_cast<std::size_t>(lt);
             if (tg < n_time) {
-                const std::uint32_t raw4 = __ldg(
-                    reinterpret_cast<const std::uint32_t*>(packed + tg * t_stride + f * N_ELEM)
-                    + wa);
+                const uint4 raw16 = __ldg(
+                    reinterpret_cast<const uint4*>(packed + tg * t_stride + f * N_ELEM) + wa);
+                const std::uint32_t words[4] = {raw16.x, raw16.y, raw16.z, raw16.w};
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float2 pv = unpack_int4_byte_fmt<INPUT_FMT>((raw4 >> (j * 8)) & 0xFFu);
-                    smem_io.in.er[lt][a0 + j] = __float2half(pv.x);
-                    smem_io.in.ei[lt][a0 + j] = __float2half(pv.y);
+                for (int k = 0; k < 4; ++k) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 pv =
+                            unpack_int4_byte_fmt<INPUT_FMT>((words[k] >> (j * 8)) & 0xFFu);
+                        smem_io.in.er[lt][a0 + k * 4 + j] = __float2half(pv.x);
+                        smem_io.in.ei[lt][a0 + k * 4 + j] = __float2half(pv.y);
+                    }
                 }
             } else {
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < 16; ++j) {
                     smem_io.in.er[lt][a0 + j] = __float2half(0.0f);
                     smem_io.in.ei[lt][a0 + j] = __float2half(0.0f);
                 }
@@ -1742,19 +1697,21 @@ direct_beamformer_wmma_kernel(
         for (int kt = 0; kt < K_TILES; ++kt) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_er;
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_ei;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_wr;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_wi;
             wmma::load_matrix_sync(a_er, &smem_io.in.er[t_off][kt * 16], LD_K);
             wmma::load_matrix_sync(a_ei, &smem_io.in.ei[t_off][kt * 16], LD_K);
+            wmma::load_matrix_sync(b_wr, &smem_w.wr[b_off][kt * 16], LD_K);
+            wmma::load_matrix_sync(b_wi, &smem_w.wi[b_off][kt * 16], LD_K);
 
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_wi_neg = b_wi[kt];
+            wmma::mma_sync(acc_r, a_er, b_wr, acc_r);
+            wmma::mma_sync(acc_i, a_er, b_wi, acc_i);
+            wmma::mma_sync(acc_i, a_ei, b_wr, acc_i);
             #pragma unroll
-            for (int j = 0; j < b_wi_neg.num_elements; ++j) {
-                b_wi_neg.x[j] = __hneg(b_wi_neg.x[j]);
+            for (int j = 0; j < b_wi.num_elements; ++j) {
+                b_wi.x[j] = __hneg(b_wi.x[j]);
             }
-
-            wmma::mma_sync(acc_r, a_er, b_wr[kt], acc_r);
-            wmma::mma_sync(acc_r, a_ei, b_wi_neg, acc_r);
-            wmma::mma_sync(acc_i, a_er, b_wi[kt], acc_i);
-            wmma::mma_sync(acc_i, a_ei, b_wr[kt], acc_i);
+            wmma::mma_sync(acc_r, a_ei, b_wi, acc_r);
         }
 
         __syncthreads();
@@ -1773,8 +1730,7 @@ direct_beamformer_wmma_kernel(
             const std::size_t bg = b0 + static_cast<std::size_t>(lb);
             if (tg < n_time && bg < active_beams) {
                 const std::size_t dst_idx = (tg * out_row_stride) + f * max_beams_stride + bg;
-                const bool masked = use_mask && (tg / rfi_chunk_size < n_rfi_chunks)
-                                    && (d_rfi_mask[(tg / rfi_chunk_size) * n_freq + f] != 0);
+                const bool masked = use_mask && ((tg < c0_end) ? masked_c0 : masked_c1);
                 store_formed_voltage(voltages_out, dst_idx,
                                      masked ? 0.0f : smem_io.out.r[lt][lb],
                                      masked ? 0.0f : smem_io.out.i[lt][lb],
@@ -1786,25 +1742,24 @@ direct_beamformer_wmma_kernel(
             const int lt = tid;
             const std::size_t tg = t0 + static_cast<std::size_t>(lt);
             if (tg < n_time) {
+                const bool masked = use_mask && ((tg < c0_end) ? masked_c0 : masked_c1);
                 for (int lb = 0; lb < B_TILE; ++lb) {
                     const std::size_t bg = b0 + static_cast<std::size_t>(lb);
                     if (bg < active_beams) {
                         float sr = 0.0f, si = 0.0f;
-                        for (int a = 0; a < N_ELEM; ++a) {
-                            const float ex = __half2float(smem_io.in.er[lt][a]);
-                            const float ey = __half2float(smem_io.in.ei[lt][a]);
-                            const float wx = __half2float(smem_w.wr[lb][a]);
-                            const float wy = __half2float(smem_w.wi[lb][a]);
-                            sr = fmaf(wx, ex, fmaf(-wy, ey, sr));
-                            si = fmaf(wx, ey, fmaf(wy, ex, si));
+                        if (!masked) {
+                            for (int a = 0; a < N_ELEM; ++a) {
+                                const float ex = __half2float(smem_io.in.er[lt][a]);
+                                const float ey = __half2float(smem_io.in.ei[lt][a]);
+                                const float wx = __half2float(smem_w.wr[lb][a]);
+                                const float wy = __half2float(smem_w.wi[lb][a]);
+                                sr = fmaf(wx, ex, fmaf(-wy, ey, sr));
+                                si = fmaf(wx, ey, fmaf(wy, ex, si));
+                            }
                         }
                         const std::size_t dst_idx = (tg * out_row_stride) + f * max_beams_stride + bg;
-                        const bool masked = use_mask && (tg / rfi_chunk_size < n_rfi_chunks)
-                                            && (d_rfi_mask[(tg / rfi_chunk_size) * n_freq + f] != 0);
-                        store_formed_voltage(voltages_out, dst_idx,
-                                             masked ? 0.0f : sr,
-                                             masked ? 0.0f : si,
-                                             output_format, output_inv_scale);
+                        store_formed_voltage(voltages_out, dst_idx, sr, si, output_format,
+                                             output_inv_scale);
                     }
                 }
             }
@@ -1820,7 +1775,11 @@ direct_beamformer_wmma_kernel(
 
 template <int N_FFT, bool INVERSE>
 __device__ __forceinline__ void fft_1d_radix2_in_reg(float2 x[N_FFT]) {
-    constexpr float TWO_PI_F = 6.2831853071795864769f;
+    constexpr float S = INVERSE ? 1.0f : -1.0f;
+    constexpr float C4 = 0.7071067811865475244f;   // cos(pi/4)
+    constexpr float C8_1 = 0.9238795325112867561f; // cos(pi/8)
+    constexpr float S8_1 = 0.3826834323650897717f; // sin(pi/8)
+
     // Bit-reversal permutation
     if constexpr (N_FFT == 8) {
         constexpr int perm[8] = {0, 4, 2, 6, 1, 5, 3, 7};
@@ -1838,24 +1797,63 @@ __device__ __forceinline__ void fft_1d_radix2_in_reg(float2 x[N_FFT]) {
         for (int i = 0; i < 16; ++i) x[i] = tmp[i];
     }
 
+    auto bfly = [](float2& u, float2& v, float c, float s) {
+        const float vr = fmaf(c, v.x, -s * v.y);
+        const float vi = fmaf(c, v.y, s * v.x);
+        const float ux = u.x;
+        const float uy = u.y;
+        u = make_float2(ux + vr, uy + vi);
+        v = make_float2(ux - vr, uy - vi);
+    };
+    auto bfly_j = [](float2& u, float2& v) {
+        const float vr = -S * v.y;
+        const float vi = S * v.x;
+        const float ux = u.x;
+        const float uy = u.y;
+        u = make_float2(ux + vr, uy + vi);
+        v = make_float2(ux - vr, uy - vi);
+    };
+
+    // Stage len=2: twiddle = (1, 0)
     #pragma unroll
-    for (int len = 2; len <= N_FFT; len <<= 1) {
-        const int half_len = len >> 1;
-        const float sign = INVERSE ? 1.0f : -1.0f;
-        const float base_ang = sign * TWO_PI_F / static_cast<float>(len);
-        for (int i = 0; i < N_FFT; i += len) {
-            #pragma unroll
-            for (int j = 0; j < half_len; ++j) {
-                float s = 0.0f, c = 1.0f;
-                __sincosf(base_ang * static_cast<float>(j), &s, &c);
-                const float2 u = x[i + j];
-                const float2 v = x[i + j + half_len];
-                const float vr = fmaf(c, v.x, -s * v.y);
-                const float vi = fmaf(c, v.y, s * v.x);
-                x[i + j] = make_float2(u.x + vr, u.y + vi);
-                x[i + j + half_len] = make_float2(u.x - vr, u.y - vi);
-            }
-        }
+    for (int i = 0; i < N_FFT; i += 2) {
+        const float2 u = x[i];
+        const float2 v = x[i + 1];
+        x[i] = make_float2(u.x + v.x, u.y + v.y);
+        x[i + 1] = make_float2(u.x - v.x, u.y - v.y);
+    }
+    // Stage len=4: j=0 -> (1, 0), j=1 -> (0, S)
+    #pragma unroll
+    for (int i = 0; i < N_FFT; i += 4) {
+        const float2 u0 = x[i];
+        const float2 v0 = x[i + 2];
+        x[i] = make_float2(u0.x + v0.x, u0.y + v0.y);
+        x[i + 2] = make_float2(u0.x - v0.x, u0.y - v0.y);
+        bfly_j(x[i + 1], x[i + 3]);
+    }
+    // Stage len=8
+    #pragma unroll
+    for (int i = 0; i < N_FFT; i += 8) {
+        const float2 u0 = x[i];
+        const float2 v0 = x[i + 4];
+        x[i] = make_float2(u0.x + v0.x, u0.y + v0.y);
+        x[i + 4] = make_float2(u0.x - v0.x, u0.y - v0.y);
+        bfly(x[i + 1], x[i + 5], C4, S * C4);
+        bfly_j(x[i + 2], x[i + 6]);
+        bfly(x[i + 3], x[i + 7], -C4, S * C4);
+    }
+    if constexpr (N_FFT == 16) {
+        const float2 u0 = x[0];
+        const float2 v0 = x[8];
+        x[0] = make_float2(u0.x + v0.x, u0.y + v0.y);
+        x[8] = make_float2(u0.x - v0.x, u0.y - v0.y);
+        bfly(x[1], x[9], C8_1, S * S8_1);
+        bfly(x[2], x[10], C4, S * C4);
+        bfly(x[3], x[11], S8_1, S * C8_1);
+        bfly_j(x[4], x[12]);
+        bfly(x[5], x[13], -S8_1, S * C8_1);
+        bfly(x[6], x[14], -C4, S * C4);
+        bfly(x[7], x[15], -C8_1, S * S8_1);
     }
 }
 
@@ -2458,7 +2456,12 @@ void launch_generate_steering_weights_tapered(
         beam_calibration_mask);
 
     // Optional Fused Weight-Space BiSLC (zero-cost cross-beam sidelobe nulling)
-    if (enable_weight_bislc && num_beams > 1 && num_beams <= 32) {
+    if (enable_weight_bislc && num_beams > 32) {
+        WARN_NON_OO("launch_generate_steering_weights_tapered: enable_weight_bislc=true requested "
+                    "with {:d} beams, but fused weight-space BiSLC supports at most 32 beams; "
+                    "skipping BiSLC.",
+                    num_beams);
+    } else if (enable_weight_bislc && num_beams > 1) {
         const unsigned int f_grid = static_cast<unsigned int>(n_freq);
         if (num_beams <= 8) {
             fuse_weight_space_bislc_kernel<8><<<f_grid, 256, 0, stream>>>(
@@ -2711,6 +2714,109 @@ __global__ void reduce_beam_power_kernel(
     }
 }
 
+template <DirectOutputFormat OUT_FMT = DirectOutputFormat::COMPLEX64>
+__global__ void reduce_beam_power_coalesced_kernel(
+    const void* __restrict__ voltages_in,
+    float* __restrict__ power,
+    std::size_t n_time,
+    std::size_t n_freq,
+    std::size_t active_beams,
+    std::size_t max_beams_stride,
+    std::size_t n_pol,
+    const std::uint8_t* __restrict__ d_rfi_mask,
+    std::size_t chunk_size,
+    std::size_t n_chunks,
+    float output_scale) {
+    const std::size_t bf = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total_bf = n_freq * max_beams_stride;
+    if (bf >= total_bf) return;
+    const std::size_t b = bf % max_beams_stride;
+    const std::size_t f = bf / max_beams_stride;
+    if (b >= active_beams) return;
+
+    const bool use_mask = (d_rfi_mask != nullptr && n_chunks > 0 && chunk_size > 0);
+    std::size_t valid_total = 0;
+    if (use_mask) {
+        for (std::size_t c = 0; c < n_chunks; ++c) {
+            if (__ldg(&d_rfi_mask[c * n_freq + f]) == 0) {
+                const std::size_t cs = c * chunk_size;
+                const std::size_t ce = (cs + chunk_size < n_time) ? (cs + chunk_size) : n_time;
+                valid_total += (ce > cs) ? (ce - cs) : 0;
+            }
+        }
+    } else {
+        valid_total = n_time;
+    }
+    if (valid_total == 0) return;
+
+    const std::size_t row_elems = total_bf * n_pol;
+    float sum = 0.0f;
+    auto acc_row = [&](std::size_t t_idx) {
+        const std::size_t base = t_idx * row_elems + bf * n_pol;
+        if constexpr (OUT_FMT == DirectOutputFormat::FP16) {
+            const __half2* vp = reinterpret_cast<const __half2*>(voltages_in) + base;
+            for (std::size_t p = 0; p < n_pol; ++p) {
+                const float2 v = __half22float2(vp[p]);
+                sum = fmaf(v.x, v.x, fmaf(v.y, v.y, sum));
+            }
+        } else if constexpr (OUT_FMT == DirectOutputFormat::INT8X2) {
+            const char2* vp = reinterpret_cast<const char2*>(voltages_in) + base;
+            for (std::size_t p = 0; p < n_pol; ++p) {
+                const float rx = static_cast<float>(vp[p].x);
+                const float ix = static_cast<float>(vp[p].y);
+                sum = fmaf(rx, rx, fmaf(ix, ix, sum));
+            }
+        } else if constexpr (OUT_FMT == DirectOutputFormat::INT4X2) {
+            const std::uint8_t* vp = reinterpret_cast<const std::uint8_t*>(voltages_in) + base;
+            for (std::size_t p = 0; p < n_pol; ++p) {
+                const std::uint8_t byte = vp[p];
+                int rq = static_cast<int>(byte & 0x0Fu);
+                int iq = static_cast<int>((byte >> 4) & 0x0Fu);
+                if (rq >= 8) rq -= 16;
+                if (iq >= 8) iq -= 16;
+                const float rx = static_cast<float>(rq);
+                const float ix = static_cast<float>(iq);
+                sum = fmaf(rx, rx, fmaf(ix, ix, sum));
+            }
+        } else {
+            const float2* vp = reinterpret_cast<const float2*>(voltages_in) + base;
+            for (std::size_t p = 0; p < n_pol; ++p) {
+                const float2 v = vp[p];
+                sum = fmaf(v.x, v.x, fmaf(v.y, v.y, sum));
+            }
+        }
+    };
+
+    if (!use_mask) {
+        const std::size_t t_per_blk = (n_time + gridDim.y - 1) / gridDim.y;
+        const std::size_t t_begin = static_cast<std::size_t>(blockIdx.y) * t_per_blk;
+        const std::size_t t_end = (t_begin + t_per_blk < n_time) ? (t_begin + t_per_blk) : n_time;
+        for (std::size_t t = t_begin; t < t_end; ++t) {
+            acc_row(t);
+        }
+    } else {
+        const std::size_t c_per_blk = (n_chunks + gridDim.y - 1) / gridDim.y;
+        const std::size_t c_begin = static_cast<std::size_t>(blockIdx.y) * c_per_blk;
+        const std::size_t c_end = (c_begin + c_per_blk < n_chunks) ? (c_begin + c_per_blk) : n_chunks;
+        for (std::size_t c = c_begin; c < c_end; ++c) {
+            if (__ldg(&d_rfi_mask[c * n_freq + f]) != 0) continue;
+            const std::size_t cs = c * chunk_size;
+            const std::size_t ce = (cs + chunk_size < n_time) ? (cs + chunk_size) : n_time;
+            for (std::size_t t = cs; t < ce; ++t) {
+                acc_row(t);
+            }
+        }
+    }
+
+    if (sum > 0.0f) {
+        const float scale2 =
+            (OUT_FMT == DirectOutputFormat::INT4X2 || OUT_FMT == DirectOutputFormat::INT8X2)
+                ? (output_scale * output_scale)
+                : 1.0f;
+        atomicAdd(&power[b * n_freq + f], sum * (scale2 / static_cast<float>(valid_total)));
+    }
+}
+
 namespace {
 
 template <DirectOutputFormat OUT_FMT>
@@ -2728,9 +2834,25 @@ void launch_reduce_beam_power_impl(
     float output_scale = 1.0f) {
 
     if (max_beams_stride == 0 || n_freq == 0 || d_voltages_in == nullptr || d_power == nullptr) return;
+    const std::size_t n_chunks = (chunk_size > 0) ? ((n_time + chunk_size - 1) / chunk_size) : 0;
+    const std::size_t total_bf = n_freq * max_beams_stride;
+    if (total_bf > 512 && n_time >= 256) {
+        CHECK_CUDA_ERROR_NON_OO(
+            cudaMemsetAsync(d_power, 0, max_beams_stride * n_freq * sizeof(float), stream));
+        if (active_beams == 0) return;
+        constexpr unsigned int BLOCK_X = 128;
+        const unsigned int grid_x =
+            static_cast<unsigned int>((total_bf + BLOCK_X - 1) / BLOCK_X);
+        const std::size_t max_y = (n_chunks > 0) ? n_chunks : ((n_time + 255) / 256);
+        const unsigned int grid_y = static_cast<unsigned int>(std::max<std::size_t>(1, std::min<std::size_t>(max_y, 15)));
+        reduce_beam_power_coalesced_kernel<OUT_FMT><<<dim3(grid_x, grid_y), BLOCK_X, 0, stream>>>(
+            d_voltages_in, d_power, n_time, n_freq, active_beams, max_beams_stride, n_pol,
+            d_rfi_mask, chunk_size, n_chunks, output_scale);
+        CHECK_CUDA_ERROR_NON_OO(cudaGetLastError());
+        return;
+    }
     const dim3 grid(static_cast<unsigned int>(max_beams_stride), static_cast<unsigned int>(n_freq));
     constexpr int BLOCK_THREADS = 256;
-    const std::size_t n_chunks = (chunk_size > 0) ? ((n_time + chunk_size - 1) / chunk_size) : 0;
     reduce_beam_power_kernel<BLOCK_THREADS, OUT_FMT><<<grid, BLOCK_THREADS, 0, stream>>>(
         d_voltages_in, d_power, n_time, n_freq, active_beams, max_beams_stride, n_pol,
         d_rfi_mask, chunk_size, n_chunks, output_scale);
