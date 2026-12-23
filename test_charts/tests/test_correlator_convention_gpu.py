@@ -5,9 +5,10 @@ Run with /usr/bin/python3 -m test_charts.tests.test_correlator_convention_gpu
 
 Constant-in-time, element- and channel-dependent bytes go through the unchanged
 rawFileRead -> cudaShuffleAstron -> cudaCorrelatorAstron -> rawFileWrite chain.
-The frame is read with the official charts-utils reader (charts_logical order,
-V_ab = x'_a·conj(x'_b)) and compared with the closed form
-V_ab = T·x'_a·conj(x'_b), x' = high nibble + i·low nibble, element r = 63 − a.
+The frame is read with the official charts-utils reader (charts_logical order), which
+returns R = conj(S) (charts/SIGN_CONVENTION.md). The conjugate is undone and the correlator
+output S is compared with the closed form
+S_ab = T·x'_a·conj(x'_b), x' = high nibble + i·low nibble, element r = 63 − a.
 Negative controls prove the comparison separates the plausible wrong conventions.
 This is a synthetic verification of the TCC output order, not an on-sky result.
 """
@@ -178,9 +179,10 @@ class CorrelatorConventionGpu(unittest.TestCase):
 
         def run(name, with_minus_8):
             out, hi, lo = run_correlator(root / name, with_minus_8)
-            vis = io.load_gpu_visibilities(
+            # The reader returns R = conj(S); these tests check the stored S.
+            vis = np.conj(io.load_gpu_visibilities(
                 str(out), N_FREQ, num_antennas=N_ELEM, frame_format="prefixed"
-            ).astype(np.complex128)
+            ).astype(np.complex128))
             return vis, hi, lo
 
         cls.vis, cls.hi, cls.lo = run("range_pm7", False)
