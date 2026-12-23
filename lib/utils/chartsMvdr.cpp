@@ -657,17 +657,16 @@ void apply_inverse_sefd_weights(std::vector<std::complex<float>>& correctors,
     }
 }
 
-void renormalize_correctors_for_mask(
-    std::vector<std::complex<float>>& correctors,
-    const std::vector<std::complex<float>>& base_correctors,
-    const std::vector<float>& norm_taper, const std::vector<std::uint8_t>& active_mask,
-    int num_freq, int num_pols, bool planar_pol, GainWeightMode gain_weight_mode, bool has_sefd,
-    bool coherent_gain_norm) {
+void renormalize_correctors_for_mask(std::vector<std::complex<float>>& correctors,
+                                     const std::vector<float>& norm_taper,
+                                     const std::vector<std::uint8_t>& active_mask, int num_freq,
+                                     int num_pols, bool planar_pol, GainWeightMode gain_weight_mode,
+                                     bool coherent_gain_norm) {
     const std::size_t n_elem = norm_taper.size();
     const std::size_t n_freq = static_cast<std::size_t>(std::max(0, num_freq));
     const std::size_t np = static_cast<std::size_t>(std::max(1, num_pols));
     if (n_elem == 0 || n_freq == 0 || active_mask.size() < n_elem
-        || correctors.size() < n_freq * n_elem || base_correctors.size() < n_freq * n_elem) {
+        || correctors.size() < n_freq * n_elem) {
         return;
     }
 
@@ -677,35 +676,30 @@ void renormalize_correctors_for_mask(
         return planar_pol ? (r / std::max<std::size_t>(1, n_elem / np)) : (r % np);
     };
 
-    const bool scale_by_weight_norm = (gain_weight_mode == GainWeightMode::matched) || has_sefd;
-
     double sum_t_all[2] = {0.0, 0.0};
-    if (!scale_by_weight_norm) {
+    for (std::size_t r = 0; r < n_elem; ++r) {
+        if (active_mask[r] == 0)
+            continue;
+        const float ta = norm_taper[r];
+        if (ta <= 0.0f)
+            continue;
+        const std::size_t pol = elem_pol(r) & 1U;
+        sum_t_all[pol] += coherent_gain_norm
+                              ? static_cast<double>(ta)
+                              : static_cast<double>(ta) * static_cast<double>(ta);
+    }
+
+    const bool scale_by_weight_norm = (gain_weight_mode == GainWeightMode::matched);
+
+    for (std::size_t f = 0; f < n_freq; ++f) {
+        double sum_surv[2] = {0.0, 0.0};
         for (std::size_t r = 0; r < n_elem; ++r) {
             if (active_mask[r] == 0)
                 continue;
             const float ta = norm_taper[r];
             if (ta <= 0.0f)
                 continue;
-            const std::size_t pol = elem_pol(r) & 1U;
-            sum_t_all[pol] += coherent_gain_norm
-                                  ? static_cast<double>(ta)
-                                  : static_cast<double>(ta) * static_cast<double>(ta);
-        }
-    }
-
-    for (std::size_t f = 0; f < n_freq; ++f) {
-        double sum_ref[2] = {sum_t_all[0], sum_t_all[1]};
-        double sum_surv[2] = {0.0, 0.0};
-        if (scale_by_weight_norm) {
-            sum_ref[0] = 0.0;
-            sum_ref[1] = 0.0;
-        }
-        for (std::size_t r = 0; r < n_elem; ++r) {
-            const float ta = norm_taper[r];
-            if (ta <= 0.0f)
-                continue;
-            const std::complex<float> c = base_correctors[f * n_elem + r];
+            const std::complex<float> c = correctors[f * n_elem + r];
             const double c_mag2 =
                 static_cast<double>(c.real()) * c.real() + static_cast<double>(c.imag()) * c.imag();
             if (!std::isfinite(c_mag2) || c_mag2 <= 0.0)
@@ -713,11 +707,8 @@ void renormalize_correctors_for_mask(
             const std::size_t pol = elem_pol(r) & 1U;
             if (scale_by_weight_norm) {
                 const double w = static_cast<double>(ta) * std::sqrt(c_mag2);
-                const double contrib = coherent_gain_norm ? w : (w * w);
-                sum_ref[pol] += contrib;
-                if (active_mask[r] != 0)
-                    sum_surv[pol] += contrib;
-            } else if (active_mask[r] != 0) {
+                sum_surv[pol] += coherent_gain_norm ? w : (w * w);
+            } else {
                 sum_surv[pol] += coherent_gain_norm
                                      ? static_cast<double>(ta)
                                      : static_cast<double>(ta) * static_cast<double>(ta);
@@ -726,12 +717,12 @@ void renormalize_correctors_for_mask(
 
         float ch_scale[2] = {1.0f, 1.0f};
         for (std::size_t pol = 0; pol < np && pol < 2U; ++pol) {
-            if (sum_ref[pol] <= 0.0 || sum_surv[pol] <= 0.0) {
+            if (sum_t_all[pol] <= 0.0 || sum_surv[pol] <= 0.0) {
                 ch_scale[pol] = 0.0f;
             } else if (coherent_gain_norm) {
-                ch_scale[pol] = static_cast<float>(sum_ref[pol] / sum_surv[pol]);
+                ch_scale[pol] = static_cast<float>(sum_t_all[pol] / sum_surv[pol]);
             } else {
-                ch_scale[pol] = static_cast<float>(std::sqrt(sum_ref[pol] / sum_surv[pol]));
+                ch_scale[pol] = static_cast<float>(std::sqrt(sum_t_all[pol] / sum_surv[pol]));
             }
         }
 

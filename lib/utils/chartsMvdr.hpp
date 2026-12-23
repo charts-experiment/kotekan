@@ -133,15 +133,16 @@ struct ConstantRmsStats {
     double max_scale = 0.0;
 };
 
-/// Rescale per-(channel, pol) correctors in-place from base_correctors so surviving elements
-/// after dynamic antenna masking preserve total array norm. Uses |ta * c_base|^2 whenever
-/// gain_weight_mode == matched or has_sefd is true (fixing mid-scan RMS jumps under inverse+SEFD).
-void renormalize_correctors_for_mask(
-    std::vector<std::complex<float>>& correctors,
-    const std::vector<std::complex<float>>& base_correctors,
-    const std::vector<float>& norm_taper, const std::vector<std::uint8_t>& active_mask,
-    int num_freq, int num_pols, bool planar_pol, GainWeightMode gain_weight_mode, bool has_sefd,
-    bool coherent_gain_norm);
+/// Rescale per-(channel, pol) correctors in-place so channels with missing gains/SEFD preserve
+/// the active-element norm (matching kotekan_charts_next). For matched mode, divides by the
+/// surviving weight norm (ta * |c|) so the beam level stays flat across gain amplitudes.
+/// When SEFD is active, zero masked elements in the pre-SEFD correctors and call
+/// apply_inverse_sefd_weights() before calling this function.
+void renormalize_correctors_for_mask(std::vector<std::complex<float>>& correctors,
+                                     const std::vector<float>& norm_taper,
+                                     const std::vector<std::uint8_t>& active_mask, int num_freq,
+                                     int num_pols, bool planar_pol, GainWeightMode gain_weight_mode,
+                                     bool coherent_gain_norm);
 
 /// Scale per-(channel, pol) correctors so expected cold-sky output variance
 /// sum_e (ta_e * |c_{f,e}|)^2 * sigma2_{f,e} equals 2 * target_rms^2 (i.e. sigma_Re = sigma_Im =

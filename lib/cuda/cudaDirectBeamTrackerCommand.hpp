@@ -210,9 +210,11 @@ private:
     int32_t _gains_first_channel = 0;
     int32_t _loaded_gains_first_channel = -1;
     std::vector<int> _gains_antennas;
-    std::vector<float2> _h_base_correctors;
+    std::vector<float2> _h_base_correctors; // pre-SEFD calibration correctors
     std::vector<float2> _h_calibration_gains;
-    std::vector<double> _h_elem_sigma2; // SEFD * |g|^2 per (freq, elem) when SEFD file loaded
+    std::vector<double> _h_sefd;            // SEFD weights [freq][ant] when SEFD file loaded
+    std::vector<int> _h_elem_to_ant;        // raw element -> physical antenna map
+    std::vector<double> _h_elem_sigma2;     // SEFD * |g|^2 per (freq, elem) when SEFD file loaded
     std::vector<float2> _h_klt_correctors; // plain 1/g correctors for the KLT beamformer path
     bool _conjugate_gains = false;
     charts_mvdr::GainWeightMode _gain_weight_mode = charts_mvdr::GainWeightMode::inverse;

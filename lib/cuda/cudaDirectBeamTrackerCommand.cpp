@@ -1410,13 +1410,11 @@ void cudaDirectBeamTrackerCommand::apply_per_channel_weight_normalization(
     const std::size_t n_freq = static_cast<std::size_t>(_num_local_freq);
     const std::size_t np = std::max<std::size_t>(1, static_cast<std::size_t>(_num_pols));
     const bool planar_pol = (_pol_layout == DirectPolLayout::PLANAR);
-    const bool has_sefd = !_h_elem_sigma2.empty();
+    const bool has_sefd = !_h_sefd.empty();
 
     std::vector<std::complex<float>> corr_work(_h_base_correctors.size());
-    std::vector<std::complex<float>> base_work(_h_base_correctors.size());
     for (std::size_t i = 0; i < _h_base_correctors.size(); ++i) {
-        base_work[i] = std::complex<float>(_h_base_correctors[i].x, _h_base_correctors[i].y);
-        corr_work[i] = base_work[i];
+        corr_work[i] = std::complex<float>(_h_base_correctors[i].x, _h_base_correctors[i].y);
     }
 
     const std::size_t elem_limit = std::min(n_elem, MAX_DIRECT_ANTENNAS);
@@ -1427,16 +1425,29 @@ void cudaDirectBeamTrackerCommand::apply_per_channel_weight_normalization(
         active_mask[r] = (cfg.antenna_mask[r] != 0 && cfg.calibration_valid_mask[r] != 0) ? 1U : 0U;
     }
 
-    // Rescale per (channel, pol) when normalize_weights is active so per-channel gain drops
-    // (e.g. min_gain_amp masking), matched weighting, or mid-scan SEFD antenna drops preserve
-    // the full surviving-element norm.
+    // Apply inverse-SEFD weights after zeroing masked elements so a masked antenna with a tiny
+    // SEFD cannot dominate max_inv_s and pull surviving weights down.
+    if (has_sefd) {
+        for (std::size_t f = 0; f < n_freq; ++f) {
+            for (std::size_t r = 0; r < n_elem; ++r) {
+                if (active_mask[r] == 0U) {
+                    corr_work[f * n_elem + r] = std::complex<float>(0.0f, 0.0f);
+                }
+            }
+        }
+        charts_mvdr::apply_inverse_sefd_weights(corr_work, _h_sefd, static_cast<int>(n_freq),
+                                                _num_antennas, _h_elem_to_ant, static_cast<int>(np),
+                                                planar_pol);
+    }
+
+    // Rescale per (channel, pol) when normalize_weights is active so per-channel gain/SEFD drops
+    // or matched weighting preserve the active-element norm.
     if (cfg.normalize_weights) {
         charts_mvdr::renormalize_correctors_for_mask(
-            corr_work, base_work, taper, active_mask, static_cast<int>(n_freq),
-            static_cast<int>(np), planar_pol, _gain_weight_mode, has_sefd,
-            cfg.coherent_gain_normalization);
+            corr_work, taper, active_mask, static_cast<int>(n_freq), static_cast<int>(np),
+            planar_pol, _gain_weight_mode, cfg.coherent_gain_normalization);
 
-        if (_output_format == DirectOutputFormat::INT4X2 && has_sefd
+        if (_output_format == DirectOutputFormat::INT4X2 && has_sefd && !_h_elem_sigma2.empty()
             && _constant_rms_target_lsb > 0.0f) {
             const double target_rms =
                 static_cast<double>(_constant_rms_target_lsb) * static_cast<double>(_output_scale);
@@ -1504,13 +1515,18 @@ void cudaDirectBeamTrackerCommand::upload_calibration_gains(const DirectBeamTrac
     const auto gains = charts_mvdr::load_gains_npy(_gains_file, _gains_first_channel,
                                                    _num_local_freq, _num_antennas,
                                                    _gains_antennas, _conjugate_gains);
-    std::vector<int> elem_to_ant(static_cast<std::size_t>(_num_elements));
+    _h_elem_to_ant.resize(static_cast<std::size_t>(_num_elements));
     for (int r = 0; r < _num_elements; ++r)
-        elem_to_ant[r] = static_cast<int>(cfg.raw_elem_to_physical_ant(r));
+        _h_elem_to_ant[r] = static_cast<int>(cfg.raw_elem_to_physical_ant(r));
     int dropped = 0;
     auto corr = charts_mvdr::calibration_correctors(
-        gains, _num_local_freq, _num_antennas, elem_to_ant, &dropped, _gain_weight_mode,
+        gains, _num_local_freq, _num_antennas, _h_elem_to_ant, &dropped, _gain_weight_mode,
         _min_gain_amp);
+    _h_base_correctors.resize(corr.size());
+    for (std::size_t i = 0; i < corr.size(); ++i)
+        _h_base_correctors[i] = make_float2(corr[i].real(), corr[i].imag());
+
+    _h_sefd.clear();
     _h_elem_sigma2.clear();
     if (!_sefd_weights_file.empty()) {
         if (_gain_weight_mode != charts_mvdr::GainWeightMode::inverse) {
@@ -1521,7 +1537,7 @@ void cudaDirectBeamTrackerCommand::upload_calibration_gains(const DirectBeamTrac
                         _sefd_weights_file,
                         charts_mvdr::gain_weight_mode_to_string(_gain_weight_mode));
         }
-        const auto sefd = charts_mvdr::load_sefd_weights_npy(
+        _h_sefd = charts_mvdr::load_sefd_weights_npy(
             _sefd_weights_file, _gains_first_channel, _num_local_freq, _num_antennas,
             _gains_antennas);
         // charts-utils defines SEFD[f,a] = sigma^2[f,a] / |g_v[f,a]|^2, so recover raw input
@@ -1529,10 +1545,10 @@ void cudaDirectBeamTrackerCommand::upload_calibration_gains(const DirectBeamTrac
         _h_elem_sigma2.assign(static_cast<std::size_t>(_num_local_freq) * _num_elements, 0.0);
         for (int f = 0; f < _num_local_freq; ++f) {
             for (int r = 0; r < _num_elements; ++r) {
-                const int ant = elem_to_ant[static_cast<std::size_t>(r)];
+                const int ant = _h_elem_to_ant[static_cast<std::size_t>(r)];
                 if (ant < 0 || ant >= _num_antennas)
                     continue;
-                const double s = sefd[static_cast<std::size_t>(f) * _num_antennas + ant];
+                const double s = _h_sefd[static_cast<std::size_t>(f) * _num_antennas + ant];
                 const auto gv = gains[static_cast<std::size_t>(f) * _num_antennas + ant];
                 const double g2 = gv.real() * gv.real() + gv.imag() * gv.imag();
                 if (std::isfinite(s) && s > 0.0 && std::isfinite(g2) && g2 > 0.0) {
@@ -1541,19 +1557,16 @@ void cudaDirectBeamTrackerCommand::upload_calibration_gains(const DirectBeamTrac
             }
         }
         charts_mvdr::apply_inverse_sefd_weights(
-            corr, sefd, _num_local_freq, _num_antennas, elem_to_ant, _num_pols,
+            corr, _h_sefd, _num_local_freq, _num_antennas, _h_elem_to_ant, _num_pols,
             _pol_layout == DirectPolLayout::PLANAR);
     }
-    _h_base_correctors.resize(corr.size());
-    for (std::size_t i = 0; i < corr.size(); ++i)
-        _h_base_correctors[i] = make_float2(corr[i].real(), corr[i].imag());
 
     // Plain 1/g correctors for the KLT beamformer path: no phase_only/matched amplitude
     // modification and no inverse-SEFD weighting. KLT builds K in the 1/g-calibrated domain,
     // so applying weighted correctors here would destroy KLT nulls.
     int klt_dropped = 0;
     auto klt_corr = charts_mvdr::calibration_correctors(
-        gains, _num_local_freq, _num_antennas, elem_to_ant, &klt_dropped,
+        gains, _num_local_freq, _num_antennas, _h_elem_to_ant, &klt_dropped,
         charts_mvdr::GainWeightMode::inverse, _min_gain_amp);
     _h_klt_correctors.resize(klt_corr.size());
     for (std::size_t i = 0; i < klt_corr.size(); ++i)
@@ -1571,8 +1584,8 @@ void cudaDirectBeamTrackerCommand::upload_calibration_gains(const DirectBeamTrac
     for (int r = 0; r < _num_elements && r < static_cast<int>(MAX_DIRECT_ANTENNAS); ++r) {
         bool any_nonzero = false;
         for (int f = 0; f < _num_local_freq; ++f) {
-            const float2 c = _h_base_correctors[static_cast<std::size_t>(f) * _num_elements + r];
-            if (c.x * c.x + c.y * c.y > 0.0f) {
+            const auto c = corr[static_cast<std::size_t>(f) * _num_elements + r];
+            if (c.real() * c.real() + c.imag() * c.imag() > 0.0f) {
                 any_nonzero = true;
                 break;
             }
