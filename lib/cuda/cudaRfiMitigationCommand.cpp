@@ -648,6 +648,7 @@ cudaRfiMitigationCommand::~cudaRfiMitigationCommand() {
 }
 
 void cudaRfiMitigationCommand::allocate_device_buffers() {
+    device.set_thread_device();
     const std::size_t n_cells = _num_chunks * static_cast<std::size_t>(_num_local_freq);
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_active_antennas, _num_elements * sizeof(int)));
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&_d_chunk_power, n_cells * sizeof(float)));
@@ -676,6 +677,11 @@ void cudaRfiMitigationCommand::allocate_device_buffers() {
         cudaMalloc(&_d_valid_counts, _num_local_freq * sizeof(std::uint32_t)));
     CHECK_CUDA_ERROR_NON_OO(
         cudaMallocHost(&_h_channel_stats, _num_local_freq * sizeof(RfiChannelStats)));
+    CHECK_CUDA_ERROR_NON_OO(
+        cudaMallocHost(&_h_full_valid_counts, _num_local_freq * sizeof(std::uint32_t)));
+    for (int f = 0; f < _num_local_freq; ++f) {
+        _h_full_valid_counts[f] = static_cast<std::uint32_t>(_samples_per_data_set);
+    }
 
     CHECK_CUDA_ERROR_NON_OO(cudaMemset(_d_chunk_power, 0, n_cells * sizeof(float)));
     CHECK_CUDA_ERROR_NON_OO(cudaMemset(_d_chunk_sk, 0, n_cells * sizeof(float)));
@@ -718,6 +724,7 @@ void cudaRfiMitigationCommand::allocate_device_buffers() {
 }
 
 void cudaRfiMitigationCommand::free_device_buffers() {
+    device.set_thread_device();
     if (_d_active_antennas) {
         cudaFree(_d_active_antennas);
         _d_active_antennas = nullptr;
@@ -805,6 +812,10 @@ void cudaRfiMitigationCommand::free_device_buffers() {
     if (_h_channel_stats) {
         cudaFreeHost(_h_channel_stats);
         _h_channel_stats = nullptr;
+    }
+    if (_h_full_valid_counts) {
+        cudaFreeHost(_h_full_valid_counts);
+        _h_full_valid_counts = nullptr;
     }
 }
 
@@ -946,7 +957,7 @@ void cudaRfiMitigationCommand::update_config(const RfiMitigationConfig& cfg) {
 }
 
 cudaEvent_t cudaRfiMitigationCommand::execute(cudaPipelineState& /*pipestate*/,
-                                              const std::vector<cudaEvent_t>&) {
+                                              const std::vector<cudaEvent_t>& pre_events) {
     pre_execute();
     _last_frame_enabled = false;
 
@@ -959,6 +970,11 @@ cudaEvent_t cudaRfiMitigationCommand::execute(cudaPipelineState& /*pipestate*/,
         device.get_gpu_memory_array(_gpu_mem_voltage, gpu_frame_id, _gpu_buffer_depth, frame_bytes));
     if (!d_voltages) {
         return record_end_event();
+    }
+
+    if (pre_events[cuda_stream_id]) {
+        CHECK_CUDA_ERROR(
+            cudaStreamWaitEvent(device.getStream(cuda_stream_id), pre_events[cuda_stream_id], 0));
     }
 
     record_start_event();
@@ -1071,9 +1087,12 @@ cudaEvent_t cudaRfiMitigationCommand::execute(cudaPipelineState& /*pipestate*/,
     // Sync active antenna mask from cudaAntennaMaskCommand and tracker calibration mask
     const auto mask_cfg = cudaAntennaMaskCommand::get_config();
     const auto tracker_cfg = cudaDirectBeamTrackerCommand::get_shared_config();
-    const std::uint64_t combined_gen = mask_cfg.mask_generation ^ (tracker_cfg.mask_generation << 16);
+    const bool mask_changed = !_mask_synced || _applied_ant_mask_gen != mask_cfg.mask_generation
+                              || _applied_tracker_mask_gen != tracker_cfg.mask_generation
+                              || _applied_tracker_cal_init
+                                     != tracker_cfg.calibration_mask_initialized;
     bool reset_ema_now = (_applied_ema_reset_gen != ema_reset_gen);
-    if (_applied_mask_gen != combined_gen) {
+    if (mask_changed) {
         const auto ant_mask = cudaAntennaMaskCommand::get_current_mask();
         const auto tracker_mask = cudaDirectBeamTrackerCommand::get_shared_antenna_mask();
         std::vector<int> alive;
@@ -1089,14 +1108,17 @@ cudaEvent_t cudaRfiMitigationCommand::execute(cudaPipelineState& /*pipestate*/,
         if (alive.empty()) {
             alive = _configured_active_raw;
         }
-        if (alive.size() != _current_active_raw.size()) {
+        if (alive != _current_active_raw) {
             reset_ema_now = true;
         }
         _current_active_raw = alive;
         CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(_d_active_antennas, _current_active_raw.data(),
                                                 _current_active_raw.size() * sizeof(int),
                                                 cudaMemcpyHostToDevice, stream));
-        _applied_mask_gen = combined_gen;
+        _applied_ant_mask_gen = mask_cfg.mask_generation;
+        _applied_tracker_mask_gen = tracker_cfg.mask_generation;
+        _applied_tracker_cal_init = tracker_cfg.calibration_mask_initialized;
+        _mask_synced = true;
     }
     if (reset_ema_now) {
         if (_d_ema_power) {
@@ -1216,11 +1238,10 @@ cudaEvent_t cudaRfiMitigationCommand::execute(cudaPipelineState& /*pipestate*/,
                                                 _num_local_freq * sizeof(RfiChannelStats),
                                                 cudaMemcpyDeviceToHost, stream));
         _last_frame_enabled = true;
-    } else if (d_ring_vc != nullptr) {
-        std::vector<std::uint32_t> full_vc(static_cast<std::size_t>(_num_local_freq),
-                                           static_cast<std::uint32_t>(_samples_per_data_set));
-        CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(d_ring_vc, full_vc.data(),
-                                                full_vc.size() * sizeof(std::uint32_t),
+    } else if (d_ring_vc != nullptr && _h_full_valid_counts != nullptr) {
+        CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(d_ring_vc, _h_full_valid_counts,
+                                                static_cast<std::size_t>(_num_local_freq)
+                                                    * sizeof(std::uint32_t),
                                                 cudaMemcpyHostToDevice, stream));
     }
 

@@ -727,6 +727,8 @@ void cudaAntennaMaskCommand::allocate_device_buffers() {
     CHECK_CUDA_ERROR_NON_OO(cudaMallocHost(&_h_raw_stats, _num_elements * sizeof(AntennaRawStats)));
     CHECK_CUDA_ERROR_NON_OO(cudaMallocHost(&_h_chan_power, chan_elems * sizeof(float)));
     CHECK_CUDA_ERROR_NON_OO(cudaMallocHost(&_h_chan_coh, chan_elems * sizeof(float)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMallocHost(&_h_bad_antennas, _num_elements * sizeof(int)));
+    CHECK_CUDA_ERROR_NON_OO(cudaMallocHost(&_h_alive_antennas, _num_elements * sizeof(int)));
 }
 
 void cudaAntennaMaskCommand::free_device_buffers() {
@@ -770,6 +772,14 @@ void cudaAntennaMaskCommand::free_device_buffers() {
     if (_h_chan_coh) {
         cudaFreeHost(_h_chan_coh);
         _h_chan_coh = nullptr;
+    }
+    if (_h_bad_antennas) {
+        cudaFreeHost(_h_bad_antennas);
+        _h_bad_antennas = nullptr;
+    }
+    if (_h_alive_antennas) {
+        cudaFreeHost(_h_alive_antennas);
+        _h_alive_antennas = nullptr;
     }
 }
 
@@ -836,7 +846,7 @@ AntennaMaskConfig cudaAntennaMaskCommand::get_config() {
 }
 
 cudaEvent_t cudaAntennaMaskCommand::execute(cudaPipelineState& /*pipestate*/,
-                                            const std::vector<cudaEvent_t>&) {
+                                            const std::vector<cudaEvent_t>& pre_events) {
     pre_execute();
     _last_frame_executed = false;
     _last_frame_inspected = false;
@@ -852,6 +862,11 @@ cudaEvent_t cudaAntennaMaskCommand::execute(cudaPipelineState& /*pipestate*/,
         device.get_gpu_memory_array(_gpu_mem_voltage, gpu_frame_id, _gpu_buffer_depth, input_bytes);
     if (!input_memory) {
         return record_end_event();
+    }
+
+    if (pre_events[cuda_stream_id]) {
+        CHECK_CUDA_ERROR(
+            cudaStreamWaitEvent(device.getStream(cuda_stream_id), pre_events[cuda_stream_id], 0));
     }
 
     record_start_event();
@@ -962,16 +977,24 @@ cudaEvent_t cudaAntennaMaskCommand::execute(cudaPipelineState& /*pipestate*/,
     }
 
     // Apply latest mask before in-place blanking / alive extraction
+    bool upload_mask_indices = false;
     {
         std::lock_guard<std::mutex> lk(_global_mutex);
-        _current_bad_indices.clear();
-        _current_alive_indices.clear();
-        for (int a = 0; a < _num_elements; ++a) {
-            if (_shared_mask[a] == 0) {
-                _current_bad_indices.push_back(a);
-            } else {
-                _current_alive_indices.push_back(a);
+        const bool gen_changed =
+            !_mask_indices_uploaded || (_uploaded_mask_generation != _shared_config.mask_generation);
+        if (gen_changed) {
+            _current_bad_indices.clear();
+            _current_alive_indices.clear();
+            for (int a = 0; a < _num_elements; ++a) {
+                if (_shared_mask[a] == 0) {
+                    _current_bad_indices.push_back(a);
+                } else {
+                    _current_alive_indices.push_back(a);
+                }
             }
+            _uploaded_mask_generation = _shared_config.mask_generation;
+            _mask_indices_uploaded = true;
+            upload_mask_indices = true;
         }
         if (_applied_mask_generation != _shared_config.mask_generation) {
             _applied_mask_generation = _shared_config.mask_generation;
@@ -983,18 +1006,30 @@ cudaEvent_t cudaAntennaMaskCommand::execute(cudaPipelineState& /*pipestate*/,
         }
     }
 
+    if (upload_mask_indices) {
+        if (!_current_bad_indices.empty()) {
+            std::copy(_current_bad_indices.begin(), _current_bad_indices.end(), _h_bad_antennas);
+            CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(_d_bad_antennas, _h_bad_antennas,
+                                                    _current_bad_indices.size() * sizeof(int),
+                                                    cudaMemcpyHostToDevice, stream));
+        }
+        if (!_current_alive_indices.empty()) {
+            std::copy(_current_alive_indices.begin(), _current_alive_indices.end(),
+                      _h_alive_antennas);
+            CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(_d_alive_antennas, _h_alive_antennas,
+                                                    _current_alive_indices.size() * sizeof(int),
+                                                    cudaMemcpyHostToDevice, stream));
+        }
+    }
+
     // 2. Coalesced in-place voltage blanking for bad elements
     if (current_cfg.blank_voltages_enabled && !_current_bad_indices.empty()) {
-        CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(_d_bad_antennas, _current_bad_indices.data(),
-                                                _current_bad_indices.size() * sizeof(int),
-                                                cudaMemcpyHostToDevice, stream));
-
         launch_zero_bad_antennas(d_voltages, _d_bad_antennas,
                                  static_cast<int>(_current_bad_indices.size()), total_spectra,
                                  _num_elements, stream, is_swapped_withoffset);
     }
 
-    // 3. Coalesced warp-per-spectrum alive antenna baseband extraction
+    // 3. Coalesced alive antenna baseband extraction
     if (!_gpu_mem_alive_voltages.empty()) {
         const std::size_t alive_bytes = static_cast<std::size_t>(_max_alive_antennas)
                                         * static_cast<std::size_t>(_num_local_freq)
@@ -1005,11 +1040,6 @@ cudaEvent_t cudaAntennaMaskCommand::execute(cudaPipelineState& /*pipestate*/,
         if (alive_memory) {
             const int num_to_extract = static_cast<int>(std::min(
                 static_cast<std::size_t>(_max_alive_antennas), _current_alive_indices.size()));
-            if (num_to_extract > 0) {
-                CHECK_CUDA_ERROR_NON_OO(
-                    cudaMemcpyAsync(_d_alive_antennas, _current_alive_indices.data(),
-                                    num_to_extract * sizeof(int), cudaMemcpyHostToDevice, stream));
-            }
 
             int4x2_t* d_alive_voltages = reinterpret_cast<int4x2_t*>(alive_memory);
             launch_extract_alive_antennas(d_voltages, d_alive_voltages, _d_alive_antennas,
@@ -1245,6 +1275,11 @@ void cudaAntennaMaskCommand::finalize_frame() {
                 m.status = AntennaHealthStatus::IQ_IMBALANCE;
                 m.consecutive_healthy = 0;
                 new_mask_val = 0;
+            } else if (_shared_config.enable_mad_outlier_check
+                       && z_score >= _shared_config.mad_sigma_threshold) {
+                m.status = AntennaHealthStatus::OUTLIER_POWER;
+                m.consecutive_healthy = 0;
+                new_mask_val = 0;
             } else if (_shared_config.enable_kurtosis_check
                        && (m.kurtosis >= _shared_config.max_kurtosis_threshold
                            || m.kurtosis <= _shared_config.min_kurtosis_threshold)) {
@@ -1252,12 +1287,11 @@ void cudaAntennaMaskCommand::finalize_frame() {
                 if (!rfi_mitigation_active) {
                     m.consecutive_healthy = 0;
                     new_mask_val = 0;
+                } else {
+                    // When downstream RFI mitigation is active, keep already-alive antennas
+                    // online for excision, but do not prematurely revive masked antennas.
+                    new_mask_val = old_mask_val;
                 }
-            } else if (_shared_config.enable_mad_outlier_check
-                       && z_score >= _shared_config.mad_sigma_threshold) {
-                m.status = AntennaHealthStatus::OUTLIER_POWER;
-                m.consecutive_healthy = 0;
-                new_mask_val = 0;
             } else {
                 m.consecutive_healthy++;
                 if (old_mask_val == 0) {

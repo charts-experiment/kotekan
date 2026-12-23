@@ -1,27 +1,32 @@
 #include "cudaVisibilityCalibrator.hpp"
 
+#include <cmath>
 #include <cuda_runtime.h>
 
 namespace {
 
-__device__ __forceinline__ int32_t round_saturate(float x) {
-    // Clamp in float before converting; 2147483520 is the largest float below 2^31.
-    x = fminf(fmaxf(x, -2147483648.0f), 2147483520.0f);
-    return __float2int_rn(x);
+__device__ __forceinline__ int32_t round_saturate(double x) {
+    if (isnan(x)) {
+        return 0;
+    }
+    x = fmin(fmax(x, -2147483648.0), 2147483647.0);
+    return __double2int_rn(x);
 }
 
-__global__ void apply_visibility_calibration_kernel(const int2* __restrict__ vis,
-                                                    int2* __restrict__ out,
+// vis and out may alias when calibrating in place; do not mark them __restrict__.
+__global__ void apply_visibility_calibration_kernel(const int2* vis, int2* out,
                                                     const float2* __restrict__ cal, size_t n) {
-    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n)
         return;
-    int2 v = vis[i];
-    float2 c = cal[i];
-    float vr = (float)v.x;
-    float vi = (float)v.y;
-    out[i] = make_int2(round_saturate(fmaf(vr, c.x, -vi * c.y)),
-                       round_saturate(fmaf(vr, c.y, vi * c.x)));
+    const int2 v = vis[i];
+    const float2 c = cal[i];
+    const double vr = static_cast<double>(v.x);
+    const double vi = static_cast<double>(v.y);
+    const double cr = static_cast<double>(c.x);
+    const double ci = static_cast<double>(c.y);
+    out[i] = make_int2(round_saturate(fma(vr, cr, -vi * ci)),
+                       round_saturate(fma(vr, ci, vi * cr)));
 }
 
 } // namespace

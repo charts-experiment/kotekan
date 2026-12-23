@@ -138,36 +138,41 @@ cudaBiSLCCommand::cudaBiSLCCommand(Config& config, const std::string& unique_nam
             // 3. GET /bislc/status
             auto status_cb = [this](connectionInstance& conn) {
                 nlohmann::json reply;
-                std::lock_guard<std::mutex> lk(_global_mutex);
-                reply["version"] = "cudaBiSLCCommand v2.0 (Blackwell GPU-Inverted Unmixing)";
-                reply["enabled"] = _shared_config.enabled;
-                reply["diagonal_loading"] = _shared_config.diagonal_loading;
-                reply["num_active_beams"] = _shared_config.num_active_beams;
-                reply["max_beams"] = _shared_config.max_beams_stride;
-                reply["num_antennas"] = _shared_config.num_antennas;
-                reply["num_pols"] = _shared_config.num_pols;
-                reply["num_local_freq"] = _num_local_freq;
-                reply["samples_per_data_set"] = _samples_per_data_set;
+                std::size_t B = 0;
+                {
+                    std::lock_guard<std::mutex> lk(_global_mutex);
+                    reply["version"] = "cudaBiSLCCommand v2.0 (Blackwell GPU-Inverted Unmixing)";
+                    reply["enabled"] = _shared_config.enabled;
+                    reply["diagonal_loading"] = _shared_config.diagonal_loading;
+                    reply["num_active_beams"] = _shared_config.num_active_beams;
+                    reply["max_beams"] = _shared_config.max_beams_stride;
+                    reply["num_antennas"] = _shared_config.num_antennas;
+                    reply["num_pols"] = _shared_config.num_pols;
+                    reply["num_local_freq"] = _num_local_freq;
+                    reply["samples_per_data_set"] = _samples_per_data_set;
+                    B = std::min(_shared_config.num_active_beams, _shared_config.max_beams_stride);
+                }
 
                 double avg_sidelobe_mag = 0.0;
                 std::size_t off_diag_count = 0;
-                const std::size_t B =
-                    std::min(_shared_config.num_active_beams, _shared_config.max_beams_stride);
-
                 if (B > 1 && _d_coupling_matrices != nullptr) {
                     const std::size_t copy_elems =
                         static_cast<std::size_t>(_num_local_freq) * B * B;
-                    if (_h_coupling_matrices.size() >= copy_elems) {
-                        cudaMemcpy(_h_coupling_matrices.data(), _d_coupling_matrices,
-                                   copy_elems * sizeof(float2), cudaMemcpyDeviceToHost);
-                        for (int f = 0; f < _num_local_freq; ++f) {
-                            const std::size_t f_off = f * B * B;
-                            for (std::size_t i = 0; i < B; ++i) {
-                                for (std::size_t j = 0; j < B; ++j) {
-                                    if (i != j) {
-                                        const float2 c = _h_coupling_matrices[f_off + i * B + j];
-                                        avg_sidelobe_mag += std::sqrt(c.x * c.x + c.y * c.y);
-                                        off_diag_count++;
+                    if (copy_elems <= _h_coupling_matrices.size()) {
+                        std::vector<float2> local_coupling(copy_elems);
+                        this->device.set_thread_device();
+                        if (cudaMemcpy(local_coupling.data(), _d_coupling_matrices,
+                                       copy_elems * sizeof(float2), cudaMemcpyDeviceToHost)
+                            == cudaSuccess) {
+                            for (int f = 0; f < _num_local_freq; ++f) {
+                                const std::size_t f_off = static_cast<std::size_t>(f) * B * B;
+                                for (std::size_t i = 0; i < B; ++i) {
+                                    for (std::size_t j = 0; j < B; ++j) {
+                                        if (i != j) {
+                                            const float2 c = local_coupling[f_off + i * B + j];
+                                            avg_sidelobe_mag += std::sqrt(c.x * c.x + c.y * c.y);
+                                            off_diag_count++;
+                                        }
                                     }
                                 }
                             }
@@ -193,6 +198,7 @@ cudaBiSLCCommand::cudaBiSLCCommand(Config& config, const std::string& unique_nam
     } else {
         gpu_buffers_used.push_back(std::make_tuple(_gpu_mem_formed_beams, true, false, true));
         gpu_buffers_used.push_back(std::make_tuple(_gpu_mem_cleaned_beams, false, true, true));
+        device.register_gpu_memory_name(_gpu_mem_cleaned_beams);
     }
 
     allocate_device_buffers();
@@ -203,6 +209,7 @@ cudaBiSLCCommand::~cudaBiSLCCommand() {
 }
 
 void cudaBiSLCCommand::allocate_device_buffers() {
+    device.set_thread_device();
     const std::size_t max_b = std::min(static_cast<std::size_t>(_max_beams), MAX_BISLC_BEAMS);
     const std::size_t matrix_elems = static_cast<std::size_t>(_num_local_freq) * max_b * max_b;
     const std::size_t matrix_bytes = matrix_elems * sizeof(float2);
@@ -233,6 +240,7 @@ void cudaBiSLCCommand::allocate_device_buffers() {
 }
 
 void cudaBiSLCCommand::free_device_buffers() {
+    device.set_thread_device();
     if (_d_unmix_matrices) {
         cudaFree(_d_unmix_matrices);
         _d_unmix_matrices = nullptr;
@@ -359,7 +367,7 @@ void cudaBiSLCCommand::update_matrices_if_needed(cudaStream_t stream) {
 }
 
 cudaEvent_t cudaBiSLCCommand::execute(cudaPipelineState& /*pipestate*/,
-                                      const std::vector<cudaEvent_t>&) {
+                                      const std::vector<cudaEvent_t>& pre_events) {
     pre_execute();
 
     const std::size_t buffer_bytes = static_cast<std::size_t>(_num_local_freq)
@@ -384,6 +392,11 @@ cudaEvent_t cudaBiSLCCommand::execute(cudaPipelineState& /*pipestate*/,
         if (meta) {
             device.claim_gpu_memory_array_metadata(_gpu_mem_cleaned_beams, gpu_frame_id, meta);
         }
+    }
+
+    if (pre_events[cuda_stream_id]) {
+        CHECK_CUDA_ERROR(
+            cudaStreamWaitEvent(device.getStream(cuda_stream_id), pre_events[cuda_stream_id], 0));
     }
 
     record_start_event();

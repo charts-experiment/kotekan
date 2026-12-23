@@ -48,7 +48,9 @@ private:
     bool _apply_rfi_mask = true;
     std::size_t _time_chunk_size = 256;
 
-    std::uint64_t _applied_mask_generation = 0;
+    std::uint64_t _applied_ant_mask_gen = 0;
+    std::uint64_t _applied_tracker_mask_gen = 0;
+    bool _applied_tracker_cal_init = false;
     bool _mask_uploaded = false;
     std::vector<std::uint8_t> _h_antenna_mask;
     std::uint8_t* _d_antenna_mask = nullptr;

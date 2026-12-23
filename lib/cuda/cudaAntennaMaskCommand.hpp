@@ -88,6 +88,8 @@ private:
     bool _int4x2_real_high_nibble = true;
 
     std::uint64_t _applied_mask_generation = 0;
+    std::uint64_t _uploaded_mask_generation = 0;
+    bool _mask_indices_uploaded = false;
     std::uint64_t _frame_counter = 0;
 
     // Per-subband telemetry
@@ -114,10 +116,12 @@ private:
     int* _d_bad_antennas = nullptr;
     int* _d_alive_antennas = nullptr;
 
-    // Pinned host memory for single-DMA telemetry transfer
+    // Pinned host memory for single-DMA telemetry and cached mask index transfers
     AntennaRawStats* _h_raw_stats = nullptr;
     float* _h_chan_power = nullptr;
     float* _h_chan_coh = nullptr;
+    int* _h_bad_antennas = nullptr;
+    int* _h_alive_antennas = nullptr;
 
     std::vector<int> _current_bad_indices;
     std::vector<int> _current_alive_indices;

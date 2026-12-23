@@ -46,7 +46,7 @@ NUM_ANT = 64
 NUM_FREQ = 336
 FULL_BAND_FREQ = 2 * NUM_FREQ
 NUM_BLOCKS = num_blocks_for(NUM_ANT)
-INT32_MAX_FLOAT32 = 2147483520.0  # largest float32 below 2**31, the kernel's upper clamp
+INT32_MAX = 2147483647.0
 INT32_MIN = -2147483648.0
 
 
@@ -65,10 +65,10 @@ def _import_charts_utils():
     try:
         from charts_utils.cal.algorithms import apply_gains
         from charts_utils.cal.kotekan_calibration import gains_to_visibility_calibration
-        from charts_utils.core.io import gpu_corr_to_visibilities
+        from charts_utils.core.io import corr_from_astron_storage, gpu_corr_to_visibilities
     except ImportError:
         return None
-    return apply_gains, gains_to_visibility_calibration, gpu_corr_to_visibilities
+    return apply_gains, gains_to_visibility_calibration, corr_from_astron_storage, gpu_corr_to_visibilities
 
 
 def _random_table(rng: np.random.Generator, num_freq: int) -> np.ndarray:
@@ -180,18 +180,30 @@ class TestVisibilityCalibratorEndToEnd(unittest.TestCase):
         plain = self.load("plain")
         for before, after in zip(plain, self.load("saturate")):
             real = after.real[:2]
-            self.assertTrue(np.all(real <= INT32_MAX_FLOAT32) and np.all(real >= INT32_MIN))
+            self.assertTrue(np.all(real <= INT32_MAX) and np.all(real >= INT32_MIN))
             # |v| * 1e9 only exceeds 2**31 from three counts up
             pos = before.real[0] >= 3
             neg = before.real[0] <= -3
             self.assertTrue(pos.any() and neg.any())
-            self.assertTrue(np.all(after.real[0][pos] == INT32_MAX_FLOAT32))
+            self.assertTrue(np.all(after.real[0][pos] == INT32_MAX))
             self.assertTrue(np.all(after.real[0][neg] == INT32_MIN))
             pos1 = before.real[1] >= 3  # channel 1 has factor -1e9
             self.assertTrue(pos1.any())
             self.assertTrue(np.all(after.real[1][pos1] == INT32_MIN))
             # untouched channels stay equal to the uncalibrated output
             np.testing.assert_array_equal(after[2:], before[2:])
+
+    def test_nan_weight_zeros_instead_of_int32_min(self):
+        table = np.ones((NUM_FREQ, NUM_BLOCKS, 2, 2), dtype=np.complex64)
+        table[0] = np.complex64(np.nan + 1j * np.nan)
+        path = self.work / "table_nan.npy"
+        np.save(path, table)
+        self.assertEqual(self.run_replay("nan_safe", {"calibration_file": path}), 0)
+
+        plain = self.load("plain")
+        for before, after in zip(plain, self.load("nan_safe")):
+            np.testing.assert_array_equal(after[0], 0)
+            np.testing.assert_array_equal(after[1:], before[1:])
 
     def test_wrong_table_shape_stops_kotekan(self):
         path = self.work / "table_bad.npy"
@@ -210,7 +222,7 @@ class TestVisibilityCalibratorEndToEnd(unittest.TestCase):
         modules = _import_charts_utils()
         if modules is None:
             self.skipTest("charts-utils is not importable (set CHARTS_UTILS_PATH)")
-        apply_gains, gains_to_table, corr_to_vis = modules
+        apply_gains, gains_to_table, from_storage, corr_to_vis = modules
 
         rng = np.random.default_rng(11)
         gains = (rng.uniform(0.7, 1.5, (FULL_BAND_FREQ, NUM_ANT))
@@ -220,8 +232,10 @@ class TestVisibilityCalibratorEndToEnd(unittest.TestCase):
         self.assertEqual(self.run_replay("gains", {"calibration_file": path, "freq_offset": 0}), 0)
 
         for plain, calibrated in zip(self.load("plain"), self.load("gains")):
-            reference = apply_gains(corr_to_vis(plain)[..., None], gains[:NUM_FREQ])[..., 0]
-            result = corr_to_vis(calibrated)
+            reference = apply_gains(
+                corr_to_vis(from_storage(plain))[..., None], gains[:NUM_FREQ]
+            )[..., 0]
+            result = corr_to_vis(from_storage(calibrated))
             self.assertLess(np.abs(result - reference).max() / np.abs(reference).max(), 1e-4)
 
 

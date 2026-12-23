@@ -155,8 +155,10 @@ void cudaTransientTriggerState::dispatch_candidate_dump(uint32_t trigger_frame,
     }
 
     TransientTriggerConfig current_config = cudaTransientTriggerCommand::get_shared_config();
-    const uint32_t pre = current_config.pre_trigger_frames;
-    const uint32_t post = current_config.post_trigger_frames;
+    // Clamp to the state's allocated pinned buffer capacity so dynamic config edits cannot
+    // overflow h_dump_pinned or exceed ring_buffer_depth.
+    const uint32_t pre = std::min(current_config.pre_trigger_frames, this->pre_trigger_frames);
+    const uint32_t post = std::min(current_config.post_trigger_frames, this->post_trigger_frames);
 
     const uint32_t start_frame = (trigger_frame > pre) ? (trigger_frame - pre) : 0;
     const uint32_t end_frame = trigger_frame + post;
@@ -197,6 +199,8 @@ void cudaTransientTriggerState::dispatch_candidate_dump(uint32_t trigger_frame,
         } reset_guard{this->dump_in_flight};
 
         try {
+            // Bind the dump thread to the owning GPU before synchronizing on dump_stream.
+            this->device.set_thread_device();
             // Wait for GPU -> Host D2H copy to complete on dump stream
             CHECK_CUDA_ERROR_NON_OO(cudaStreamSynchronize(stream_to_sync));
 
@@ -298,6 +302,7 @@ cudaTransientTriggerCommand::cudaTransientTriggerCommand(Config& config,
     gpu_buffers_used.push_back(std::make_tuple(_gpu_mem_cleaned_beams, true, false, false));
     if (_gpu_mem_output != _gpu_mem_cleaned_beams) {
         gpu_buffers_used.push_back(std::make_tuple(_gpu_mem_output, false, true, false));
+        device.register_gpu_memory_name(_gpu_mem_output);
     }
     if (!_gpu_mem_rfi_mask.empty()) {
         gpu_buffers_used.push_back(std::make_tuple(_gpu_mem_rfi_mask, true, false, false));
@@ -509,7 +514,7 @@ cudaTransientTriggerState* cudaTransientTriggerCommand::get_state() {
 }
 
 cudaEvent_t cudaTransientTriggerCommand::execute(cudaPipelineState& /*pipestate*/,
-                                                 const std::vector<cudaEvent_t>&) {
+                                                 const std::vector<cudaEvent_t>& pre_events) {
 
     pre_execute();
     _pending_eval = false;
@@ -533,6 +538,11 @@ cudaEvent_t cudaTransientTriggerCommand::execute(cudaPipelineState& /*pipestate*
         if (meta) {
             device.claim_gpu_memory_array_metadata(_gpu_mem_output, gpu_frame_id, meta);
         }
+    }
+
+    if (pre_events[cuda_stream_id]) {
+        CHECK_CUDA_ERROR(
+            cudaStreamWaitEvent(device.getStream(cuda_stream_id), pre_events[cuda_stream_id], 0));
     }
 
     record_start_event();
@@ -672,7 +682,8 @@ void cudaTransientTriggerCommand::finalize_frame() {
         } else if (current_config.auto_dump_enabled && !state->dump_pending) {
             state->dump_pending = true;
             state->dump_trigger_frame = frame_seq;
-            state->dump_target_frame = frame_seq + current_config.post_trigger_frames;
+            state->dump_target_frame =
+                frame_seq + std::min(current_config.post_trigger_frames, state->post_trigger_frames);
             state->dump_metrics = frame_metrics;
 
             state->cooldown_until_frame = state->dump_target_frame + current_config.cooldown_frames;

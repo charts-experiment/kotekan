@@ -240,6 +240,7 @@ chartsKltSpatialFilter::chartsKltSpatialFilter(Config& config, const std::string
     {
         std::lock_guard<std::mutex> lk(_status_mutex);
         _status.freq_start_hz = _freq_start_hz;
+        _status.delta_freq_hz = _delta_freq_hz;
         _status.num_local_freq = _num_local_freq;
     }
 
@@ -311,8 +312,9 @@ chartsKltSpatialFilter::chartsKltSpatialFilter(Config& config, const std::string
                         if (st.channel_active[f] != 0) {
                             active_list.push_back(
                                 {{"local_channel", static_cast<int>(f)},
-                                 {"freq_mhz", (st.freq_start_hz + static_cast<double>(f) * 300.0e3)
-                                                  * 1.0e-6},
+                                 {"freq_mhz",
+                                  (st.freq_start_hz + static_cast<double>(f) * st.delta_freq_hz)
+                                      * 1.0e-6},
                                  {"nulled_modes", static_cast<int>(st.channel_nulled_modes[f])},
                                  {"eig_ratio", st.channel_eig_ratio[f]}});
                         }

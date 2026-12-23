@@ -78,21 +78,23 @@ struct BiSLCConfig {
  * @param diag_loading  Epsilon added to diagonal (A_reg = A + diag_loading * I)
  * @return true if successfully inverted, false if singular
  */
-inline bool invert_complex_matrix(const float2* A_in, float2* M_out, std::size_t B,
-                                  float diag_loading = 1.0e-4f,
-                                  std::uint64_t beam_calibration_mask = ~0ULL) {
+template <typename ComplexIn>
+inline bool invert_complex_matrix_impl(const ComplexIn* A_in, float2* M_out, std::size_t B,
+                                       float diag_loading = 1.0e-4f,
+                                       std::uint64_t beam_calibration_mask = ~0ULL) {
     if (B == 0)
         return true;
     if (B == 1) {
         const bool cal_0 = (beam_calibration_mask & 1ULL) != 0ULL;
-        const float ar = A_in[0].x + (cal_0 ? diag_loading : 0.0f);
-        const float ai = A_in[0].y;
-        const float den = ar * ar + ai * ai;
-        if (den < 1.0e-12f) {
+        const double ar =
+            static_cast<double>(A_in[0].x) + (cal_0 ? static_cast<double>(diag_loading) : 0.0);
+        const double ai = static_cast<double>(A_in[0].y);
+        const double den = ar * ar + ai * ai;
+        if (den < 1.0e-24) {
             M_out[0] = make_float2(1.0f, 0.0f);
             return false;
         }
-        M_out[0] = make_float2(ar / den, -ai / den);
+        M_out[0] = make_float2(static_cast<float>(ar / den), static_cast<float>(-ai / den));
         return true;
     }
 
@@ -104,9 +106,10 @@ inline bool invert_complex_matrix(const float2* A_in, float2* M_out, std::size_t
     for (std::size_t i = 0; i < B; ++i) {
         const bool cal_i = (i >= 64) || (((beam_calibration_mask >> i) & 1ULL) != 0ULL);
         for (std::size_t j = 0; j < B; ++j) {
-            aug[i][j] = std::complex<double>(A_in[i * B + j].x, A_in[i * B + j].y);
+            aug[i][j] = std::complex<double>(static_cast<double>(A_in[i * B + j].x),
+                                             static_cast<double>(A_in[i * B + j].y));
             if (i == j && cal_i) {
-                aug[i][j] += std::complex<double>(diag_loading, 0.0);
+                aug[i][j] += std::complex<double>(static_cast<double>(diag_loading), 0.0);
             }
             aug[i][B + j] =
                 (i == j) ? std::complex<double>(1.0, 0.0) : std::complex<double>(0.0, 0.0);
@@ -125,7 +128,7 @@ inline bool invert_complex_matrix(const float2* A_in, float2* M_out, std::size_t
             }
         }
 
-        if (max_norm_sq < 1.0e-18) {
+        if (max_norm_sq < 1.0e-24) {
             for (std::size_t i = 0; i < B; ++i) {
                 for (std::size_t j = 0; j < B; ++j) {
                     M_out[i * B + j] = (i == j) ? make_float2(1.0f, 0.0f) : make_float2(0.0f, 0.0f);
@@ -162,6 +165,18 @@ inline bool invert_complex_matrix(const float2* A_in, float2* M_out, std::size_t
         }
     }
     return true;
+}
+
+inline bool invert_complex_matrix(const float2* A_in, float2* M_out, std::size_t B,
+                                  float diag_loading = 1.0e-4f,
+                                  std::uint64_t beam_calibration_mask = ~0ULL) {
+    return invert_complex_matrix_impl(A_in, M_out, B, diag_loading, beam_calibration_mask);
+}
+
+inline bool invert_complex_matrix(const double2* A_in, float2* M_out, std::size_t B,
+                                  float diag_loading = 1.0e-4f,
+                                  std::uint64_t beam_calibration_mask = ~0ULL) {
+    return invert_complex_matrix_impl(A_in, M_out, B, diag_loading, beam_calibration_mask);
 }
 
 /**

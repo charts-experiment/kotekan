@@ -875,8 +875,19 @@ std::vector<double> hermitian_eigenvalues(std::vector<cplx>& A, int n) {
             w[i] = p[i] - Kr * v[i];
         for (int i = 0; i < m; ++i) {
             cplx* row = &A[(k + 1 + i) * n + (k + 1)];
-            for (int j = 0; j < m; ++j)
-                row[j] -= 2.0 * (v[i] * std::conj(w[j]) + w[i] * std::conj(v[j]));
+            const cplx vi = v[i];
+            const cplx wi = w[i];
+            for (int j = 0; j <= i; ++j) {
+                const cplx upd = 2.0 * (vi * std::conj(w[j]) + wi * std::conj(v[j]));
+                row[j] -= upd;
+            }
+        }
+        for (int i = 0; i < m; ++i) {
+            A[(k + 1 + i) * n + (k + 1 + i)] =
+                cplx(A[(k + 1 + i) * n + (k + 1 + i)].real(), 0.0);
+            for (int j = 0; j < i; ++j) {
+                A[(k + 1 + j) * n + (k + 1 + i)] = std::conj(A[(k + 1 + i) * n + (k + 1 + j)]);
+            }
         }
         A[(k + 1) * n + k] = alpha;
         A[k * n + (k + 1)] = std::conj(alpha);
@@ -951,6 +962,7 @@ MvdrEngine::MvdrEngine(const MvdrParams& params) : p_(params) {
     inv_gain_.resize(F);
     steer_.resize(F);
     w_mvdr_.resize(F);
+    pair_lookup_.resize(F);
     for (int f = 0; f < F; ++f) {
         for (int a = 0; a < N; ++a) {
             const cplx g = p_.gains.empty() ? cplx(1.0, 0.0) : p_.gains[f * N + a];
@@ -968,6 +980,27 @@ MvdrEngine::MvdrEngine(const MvdrParams& params) : p_(params) {
                                      / speed_of_light_m_per_s;
                 steer_[f][b * n + i] = std::polar(1.0, -two_pi * p_.freqs_hz[f] * delay);
             }
+
+        pair_lookup_[f].resize(static_cast<std::size_t>(n) * n);
+        for (int i = 0; i < n; ++i) {
+            const int ey = good_[f][i];
+            const int ry = ey / bs;
+            const int py = ey % bs;
+            for (int j = 0; j < n; ++j) {
+                const int ex = good_[f][j];
+                const int rx = ex / bs;
+                const int px = ex % bs;
+                if (ry >= rx) {
+                    const std::size_t blk = static_cast<std::size_t>(ry) * (ry + 1) / 2 + rx;
+                    const std::size_t off = ((blk * bs + py) * bs + px) * 2;
+                    pair_lookup_[f][static_cast<std::size_t>(i) * n + j] = {off, false};
+                } else {
+                    const std::size_t blk = static_cast<std::size_t>(rx) * (rx + 1) / 2 + ry;
+                    const std::size_t off = ((blk * bs + px) * bs + py) * 2;
+                    pair_lookup_[f][static_cast<std::size_t>(i) * n + j] = {off, true};
+                }
+            }
+        }
     }
 }
 
@@ -977,46 +1010,84 @@ void MvdrEngine::unpack_channel(const int32_t* frame, int freq, std::vector<cplx
 }
 
 void MvdrEngine::covariance(const int32_t* frame, int freq, std::vector<cplx>& R) const {
-    std::vector<cplx> full;
-    unpack_channel(frame, freq, full);
-    const int N = p_.num_elements;
-    const auto& idx = good_[freq];
+    const int32_t* base = frame + static_cast<std::size_t>(freq) * floats_per_freq_;
     const auto& ig = inv_gain_[freq];
-    const int n = static_cast<int>(idx.size());
+    const auto& lut = pair_lookup_[freq];
+    const int n = static_cast<int>(good_[freq].size());
     R.resize(static_cast<std::size_t>(n) * n);
-    for (int i = 0; i < n; ++i)
-        for (int j = 0; j < n; ++j)
-            R[i * n + j] = full[idx[i] * N + idx[j]] * ig[i] * std::conj(ig[j]);
+    for (int i = 0; i < n; ++i) {
+        const cplx igi = ig[i];
+        for (int j = 0; j < n; ++j) {
+            const PairLookup& pl = lut[static_cast<std::size_t>(i) * n + j];
+            const double re = static_cast<double>(base[pl.off]);
+            const double im = static_cast<double>(base[pl.off + 1]);
+            const cplx raw = pl.conj ? cplx(re, im) : cplx(re, -im);
+            R[static_cast<std::size_t>(i) * n + j] = raw * igi * std::conj(ig[j]);
+        }
+    }
 }
 
 bool MvdrEngine::update(const std::vector<const int32_t*>& frames) {
     if (frames.empty())
         return false;
     const int F = p_.num_freq;
-    const std::size_t total = floats_per_freq_ * F;
-    // Exact integer sum over the window, scaled to power per sample when unpacked.
-    std::vector<int64_t> sum(total, 0);
-    for (const int32_t* fr : frames)
-        for (std::size_t i = 0; i < total; ++i)
-            sum[i] += fr[i];
     const double scale = 1.0 / (static_cast<double>(frames.size()) * p_.samples_per_frame);
 
     std::vector<std::vector<cplx>> w_new(F);
-    const int N = p_.num_elements;
-    std::vector<cplx> full;
+    std::vector<cplx> Fm;
+    std::vector<cplx> tmp;
+    std::vector<cplx> X;
     int failed = 0, updated = 0;
     for (int f = 0; f < F; ++f) {
-        unpack_astron(sum.data() + static_cast<std::size_t>(f) * floats_per_freq_, N, p_.block_size,
-                      scale, full);
-        const auto& idx = good_[f];
         const auto& ig = inv_gain_[f];
-        const int n = static_cast<int>(idx.size());
+        const auto& lut = pair_lookup_[f];
+        const int n = static_cast<int>(good_[f].size());
         if (n == 0)
             continue;
-        std::vector<cplx> Fm(static_cast<std::size_t>(n) * n);
-        for (int i = 0; i < n; ++i)
-            for (int j = 0; j < n; ++j)
-                Fm[i * n + j] = full[idx[i] * N + idx[j]] * ig[i] * std::conj(ig[j]);
+        const std::size_t f_base = static_cast<std::size_t>(f) * floats_per_freq_;
+
+        // Directly accumulate only the active (i, j) pairs across frames without unpacking
+        // unused elements or allocating a full-array sum buffer.
+        Fm.resize(static_cast<std::size_t>(n) * n);
+        for (int i = 0; i < n; ++i) {
+            const cplx igi = ig[i];
+            for (int j = 0; j <= i; ++j) {
+                const PairLookup& pl = lut[static_cast<std::size_t>(i) * n + j];
+                int64_t sum_re = 0;
+                int64_t sum_im = 0;
+                const std::size_t idx = f_base + pl.off;
+                for (const int32_t* fr : frames) {
+                    sum_re += fr[idx];
+                    sum_im += fr[idx + 1];
+                }
+                const cplx raw =
+                    (pl.conj ? cplx(static_cast<double>(sum_re), static_cast<double>(sum_im))
+                             : cplx(static_cast<double>(sum_re), -static_cast<double>(sum_im)))
+                    * scale;
+                const cplx val = raw * igi * std::conj(ig[j]);
+                Fm[static_cast<std::size_t>(i) * n + j] = val;
+                if (i != j) {
+                    const PairLookup& pl_ji = lut[static_cast<std::size_t>(j) * n + i];
+                    if (pl_ji.off == pl.off && pl_ji.conj != pl.conj) {
+                        Fm[static_cast<std::size_t>(j) * n + i] = std::conj(val);
+                    } else {
+                        int64_t sr2 = 0;
+                        int64_t si2 = 0;
+                        const std::size_t idx2 = f_base + pl_ji.off;
+                        for (const int32_t* fr : frames) {
+                            sr2 += fr[idx2];
+                            si2 += fr[idx2 + 1];
+                        }
+                        const cplx raw2 =
+                            (pl_ji.conj
+                                 ? cplx(static_cast<double>(sr2), static_cast<double>(si2))
+                                 : cplx(static_cast<double>(sr2), -static_cast<double>(si2)))
+                            * scale;
+                        Fm[static_cast<std::size_t>(j) * n + i] = raw2 * ig[j] * std::conj(igi);
+                    }
+                }
+            }
+        }
 
         double delta = 0.0;
         if (p_.loading_ref == LoadingRef::absolute) {
@@ -1024,38 +1095,52 @@ bool MvdrEngine::update(const std::vector<const int32_t*>& frames) {
         } else if (p_.loading_ref == LoadingRef::trace) {
             double tr = 0.0;
             for (int i = 0; i < n; ++i)
-                tr += Fm[i * n + i].real();
+                tr += Fm[static_cast<std::size_t>(i) * n + i].real();
             delta = p_.loading * tr / n;
         } else if (p_.loading != 0.0) {
-            std::vector<cplx> tmp(Fm);
+            tmp = Fm;
             const auto ev = hermitian_eigenvalues(tmp, n);
-            // Rounding can leave the smallest eigenvalue of a singular F slightly negative.
-            delta = p_.loading
-                    * (p_.loading_ref == LoadingRef::min ? std::max(ev.front(), 0.0)
-                                                         : median_sorted(ev));
+            // Rounding can leave eigenvalues of a singular F slightly negative for both min & noise.
+            const double ref_ev =
+                (p_.loading_ref == LoadingRef::min) ? ev.front() : median_sorted(ev);
+            delta = p_.loading * std::max(ref_ev, 0.0);
         }
         for (int i = 0; i < n; ++i)
-            Fm[i * n + i] += delta;
+            Fm[static_cast<std::size_t>(i) * n + i] += delta;
 
-        std::vector<cplx> X(static_cast<std::size_t>(n) * n_beam_);
+        X.resize(static_cast<std::size_t>(n) * n_beam_);
         for (int i = 0; i < n; ++i)
             for (int b = 0; b < n_beam_; ++b)
-                X[i * n_beam_ + b] = steer_[f][b * n + i];
+                X[static_cast<std::size_t>(i) * n_beam_ + b] = steer_[f][b * n + i];
         if (!cholesky_solve(Fm, X, n, n_beam_)) {
             // Keep this channel's previous weights (none before the first success).
             w_new[f] = w_mvdr_[f];
             ++failed;
             continue;
         }
-        ++updated;
         w_new[f].resize(static_cast<std::size_t>(n_beam_) * n);
+        bool beam_bad = false;
         for (int b = 0; b < n_beam_; ++b) {
-            cplx den = 0.0;
+            double den_re = 0.0;
+            for (int i = 0; i < n; ++i) {
+                const cplx prod =
+                    std::conj(steer_[f][b * n + i]) * X[static_cast<std::size_t>(i) * n_beam_ + b];
+                den_re += prod.real();
+            }
+            if (!(den_re > 0.0) || !std::isfinite(den_re)) {
+                beam_bad = true;
+                break;
+            }
+            const double inv_den = 1.0 / den_re;
             for (int i = 0; i < n; ++i)
-                den += std::conj(steer_[f][b * n + i]) * X[i * n_beam_ + b];
-            for (int i = 0; i < n; ++i)
-                w_new[f][b * n + i] = X[i * n_beam_ + b] / den;
+                w_new[f][b * n + i] = X[static_cast<std::size_t>(i) * n_beam_ + b] * inv_den;
         }
+        if (beam_bad) {
+            w_new[f] = w_mvdr_[f];
+            ++failed;
+            continue;
+        }
+        ++updated;
     }
     failed_channels_ = failed;
     if (updated == 0 && failed > 0)
@@ -1068,6 +1153,7 @@ bool MvdrEngine::update(const std::vector<const int32_t*>& frames) {
 void MvdrEngine::beam_power(const int32_t* frame, float* out) const {
     const int F = p_.num_freq;
     const float nan = std::numeric_limits<float>::quiet_NaN();
+    const double inv_ks = 1.0 / p_.samples_per_frame;
     std::vector<cplx> R;
     for (int f = 0; f < F; ++f) {
         const int n = static_cast<int>(good_[f].size());
@@ -1079,16 +1165,21 @@ void MvdrEngine::beam_power(const int32_t* frame, float* out) const {
             continue;
         }
         covariance(frame, f, R);
-        const double inv_ks = 1.0 / p_.samples_per_frame;
+        // Exploit Hermitian symmetry of R for 2x fewer FLOPs:
+        // Re(w^H R w) = sum_i |w_i|^2 Re(R_ii) + 2 sum_{i>j} Re(conj(w_i) R_ij w_j)
         auto quad = [&](const cplx* w, double wscale) {
-            cplx acc = 0.0;
+            double acc = 0.0;
             for (int i = 0; i < n; ++i) {
-                cplx s = 0.0;
-                for (int j = 0; j < n; ++j)
-                    s += R[i * n + j] * w[j];
-                acc += std::conj(w[i]) * s;
+                const cplx wi = w[i];
+                const cplx* row = &R[static_cast<std::size_t>(i) * n];
+                acc += std::norm(wi) * row[i].real();
+                cplx off(0.0, 0.0);
+                for (int j = 0; j < i; ++j) {
+                    off += row[j] * w[j];
+                }
+                acc += 2.0 * (std::conj(wi) * off).real();
             }
-            return acc.real() * wscale * wscale * inv_ks;
+            return acc * wscale * wscale * inv_ks;
         };
         for (int b = 0; b < n_beam_; ++b) {
             dft[b] = static_cast<float>(quad(&steer_[f][b * n], 1.0 / n));

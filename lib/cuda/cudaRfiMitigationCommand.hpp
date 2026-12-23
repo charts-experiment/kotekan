@@ -90,7 +90,10 @@ private:
     std::vector<std::uint8_t> _h_exempt_channels;
     std::vector<std::uint8_t> _h_base_exempt_channels;
     bool _exempt_resolved = false;
-    std::uint64_t _applied_mask_gen = 0;
+    std::uint64_t _applied_ant_mask_gen = 0;
+    std::uint64_t _applied_tracker_mask_gen = 0;
+    bool _applied_tracker_cal_init = false;
+    bool _mask_synced = false;
     std::uint64_t _applied_rfi_cfg_gen = 0;
     std::uint64_t _applied_ema_reset_gen = 1;
     std::uint64_t _applied_solar_exempt_gen = 0;
@@ -129,8 +132,9 @@ private:
     bool _pending_gains_dirty = false;
     std::vector<int> _pending_ema_reset_indices;
 
-    // Pinned host telemetry buffer
+    // Pinned host telemetry and fallback buffers
     RfiChannelStats* _h_channel_stats = nullptr;
+    std::uint32_t* _h_full_valid_counts = nullptr;
     bool _last_frame_enabled = false;
 
     mutable std::mutex _stats_mutex;

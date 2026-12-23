@@ -76,37 +76,21 @@ void tridiagonal_ql_with_vecs(std::vector<double>& d, std::vector<double>& e, st
     }
 }
 
-void unpack_astron_scaled(const int64_t* base, int N, int bs, double scale,
-                          std::vector<cplx>& full) {
-    const int n_rec = N / bs;
-    full.assign(static_cast<std::size_t>(N) * N, cplx(0.0, 0.0));
-    std::vector<uint8_t> stored(static_cast<std::size_t>(N) * N, 0);
-    for (int ry = 0; ry < n_rec; ++ry) {
-        for (int rx = 0; rx <= ry; ++rx) {
-            const std::size_t blk = static_cast<std::size_t>(ry) * (ry + 1) / 2 + rx;
-            for (int py = 0; py < bs; ++py) {
-                for (int px = 0; px < bs; ++px) {
-                    const std::size_t idx = ((blk * bs + py) * bs + px) * 2;
-                    const int ey = ry * bs + py;
-                    const int ex = rx * bs + px;
-                    // cudaShuffleAstron swaps live INT4X2 (low=Re, high=Im) into (high=Re, low=Im) before
-                    // TCCorrelator, so TCCorrelator stores S_ij = conj(R_ij); negate imag to recover R_ij = sum v_i conj(v_j).
-                    full[static_cast<std::size_t>(ey) * N + ex] =
-                        cplx(static_cast<double>(base[idx]), -static_cast<double>(base[idx + 1]))
-                        * scale;
-                    stored[static_cast<std::size_t>(ey) * N + ex] = 1;
-                }
-            }
-        }
+inline cplx astron_entry_scaled(const int64_t* base, int bs, int ey, int ex, double scale) {
+    const int ry = ey / bs;
+    const int py = ey % bs;
+    const int rx = ex / bs;
+    const int px = ex % bs;
+    // cudaShuffleAstron swaps live INT4X2 (low=Re, high=Im) into (high=Re, low=Im) before
+    // TCCorrelator, so TCCorrelator stores S_ij = conj(R_ij); negate imag to recover R_ij = sum v_i conj(v_j).
+    if (ry >= rx) {
+        const std::size_t blk = static_cast<std::size_t>(ry) * (ry + 1) / 2 + rx;
+        const std::size_t idx = ((blk * bs + py) * bs + px) * 2;
+        return cplx(static_cast<double>(base[idx]), -static_cast<double>(base[idx + 1])) * scale;
     }
-    for (int i = 0; i < N; ++i) {
-        for (int j = 0; j < N; ++j) {
-            if (!stored[static_cast<std::size_t>(i) * N + j]) {
-                full[static_cast<std::size_t>(i) * N + j] =
-                    std::conj(full[static_cast<std::size_t>(j) * N + i]);
-            }
-        }
-    }
+    const std::size_t blk = static_cast<std::size_t>(rx) * (rx + 1) / 2 + ry;
+    const std::size_t idx = ((blk * bs + px) * bs + py) * 2;
+    return cplx(static_cast<double>(base[idx]), static_cast<double>(base[idx + 1])) * scale;
 }
 
 double median_of_copy(std::vector<double> vals) {
@@ -223,8 +207,18 @@ bool hermitian_eigendecompose(std::vector<cplx>& A, int n, std::vector<double>& 
         }
         for (int i = 0; i < m; ++i) {
             cplx* row = &A[static_cast<std::size_t>(k + 1 + i) * n + (k + 1)];
-            for (int j = 0; j < m; ++j) {
-                row[j] -= 2.0 * (v[i] * std::conj(w[j]) + w[i] * std::conj(v[j]));
+            const cplx vi = v[i];
+            const cplx wi = w[i];
+            for (int j = 0; j <= i; ++j) {
+                row[j] -= 2.0 * (vi * std::conj(w[j]) + wi * std::conj(v[j]));
+            }
+        }
+        for (int i = 0; i < m; ++i) {
+            A[static_cast<std::size_t>(k + 1 + i) * n + (k + 1 + i)] =
+                cplx(A[static_cast<std::size_t>(k + 1 + i) * n + (k + 1 + i)].real(), 0.0);
+            for (int j = 0; j < i; ++j) {
+                A[static_cast<std::size_t>(k + 1 + j) * n + (k + 1 + i)] =
+                    std::conj(A[static_cast<std::size_t>(k + 1 + i) * n + (k + 1 + j)]);
             }
         }
         A[static_cast<std::size_t>(k + 1) * n + k] = alpha;
@@ -537,9 +531,21 @@ bool KltSpatialFilterEngine::solve_from_accumulated(
     const double min_valid_samples =
         std::max(static_cast<double>(N), p_.min_valid_sample_fraction * nominal_total_samples);
 
-    std::vector<cplx> full;
     std::vector<int> idx;
     std::vector<cplx> inv_g;
+    idx.reserve(static_cast<std::size_t>(N));
+    inv_g.reserve(static_cast<std::size_t>(N));
+    std::vector<cplx> F_cal;
+    std::vector<double> d_inv;
+    std::vector<cplx> C_norm;
+    std::vector<cplx> Q_prot;
+    std::vector<cplx> B;
+    std::vector<cplx> R_perp;
+    std::vector<cplx> T_tmp;
+    std::vector<double> evals;
+    std::vector<cplx> V;
+    std::vector<cplx> U_perp;
+    std::vector<cplx> K_norm;
 
     for (int f = 0; f < F; ++f) {
         const double valid_samples =
@@ -552,10 +558,10 @@ bool KltSpatialFilterEngine::solve_from_accumulated(
         }
 
         const double scale = 1.0 / valid_samples;
-        unpack_astron_scaled(vis_sum.data() + static_cast<std::size_t>(f) * ints_per_freq_, N,
-                             p_.block_size, scale, full);
+        const int64_t* f_vis = vis_sum.data() + static_cast<std::size_t>(f) * ints_per_freq_;
 
         // Select elements that are unmasked, calibrated (if gains supplied), and have live power
+        // using direct diagonal lookups (O(N) instead of unpacking N^2).
         idx.clear();
         inv_g.clear();
         for (int e = 0; e < N; ++e) {
@@ -563,7 +569,7 @@ bool KltSpatialFilterEngine::solve_from_accumulated(
                 && active_ant_mask[static_cast<std::size_t>(e)] == 0) {
                 continue;
             }
-            const double auto_p = full[static_cast<std::size_t>(e) * N + e].real();
+            const double auto_p = astron_entry_scaled(f_vis, p_.block_size, e, e, scale).real();
             if (!std::isfinite(auto_p) || auto_p <= 1.0e-12) {
                 continue;
             }
@@ -586,17 +592,20 @@ bool KltSpatialFilterEngine::solve_from_accumulated(
             continue;
         }
 
-        // Form gain-calibrated covariance F_cal = G^-1 R G^-H in active element subspace
-        std::vector<cplx> F_cal(static_cast<std::size_t>(n) * n, cplx(0.0, 0.0));
+        // Form gain-calibrated covariance F_cal = G^-1 R G^-H directly on active pairs only.
+        F_cal.assign(static_cast<std::size_t>(n) * n, cplx(0.0, 0.0));
         for (int i = 0; i < n; ++i) {
+            const int ei = idx[i];
             for (int j = i; j < n; ++j) {
-                cplx val = full[static_cast<std::size_t>(idx[i]) * N + idx[j]] * inv_g[i]
-                           * std::conj(inv_g[j]);
+                const int ej = idx[j];
+                const cplx val = astron_entry_scaled(f_vis, p_.block_size, ei, ej, scale)
+                                 * inv_g[i] * std::conj(inv_g[j]);
                 if (i == j) {
-                    F_cal[static_cast<std::size_t>(i) * n + i] = cplx(std::max(0.0, val.real()), 0.0);
+                    F_cal[static_cast<std::size_t>(i) * n + i] =
+                        cplx(std::max(0.0, val.real()), 0.0);
                 } else {
-                    const cplx val_ji = full[static_cast<std::size_t>(idx[j]) * N + idx[i]] * inv_g[j]
-                                        * std::conj(inv_g[i]);
+                    const cplx val_ji = astron_entry_scaled(f_vis, p_.block_size, ej, ei, scale)
+                                        * inv_g[j] * std::conj(inv_g[i]);
                     const cplx sym = 0.5 * (val + std::conj(val_ji));
                     F_cal[static_cast<std::size_t>(i) * n + j] = sym;
                     F_cal[static_cast<std::size_t>(j) * n + i] = std::conj(sym);
@@ -605,13 +614,13 @@ bool KltSpatialFilterEngine::solve_from_accumulated(
         }
 
         // Smallwood et al. (2026) §4.1/5.3 diagonal normalization: C_norm = D^-1 F_cal D^-1
-        std::vector<double> d_inv(n, 1.0);
+        d_inv.resize(static_cast<std::size_t>(n));
         for (int i = 0; i < n; ++i) {
             const double diag_ii = F_cal[static_cast<std::size_t>(i) * n + i].real();
             d_inv[i] = 1.0 / std::sqrt(std::max(diag_ii, 1.0e-12));
         }
 
-        std::vector<cplx> C_norm(static_cast<std::size_t>(n) * n);
+        C_norm.resize(static_cast<std::size_t>(n) * n);
         for (int i = 0; i < n; ++i) {
             for (int j = 0; j < n; ++j) {
                 C_norm[static_cast<std::size_t>(i) * n + j] =
@@ -621,8 +630,8 @@ bool KltSpatialFilterEngine::solve_from_accumulated(
 
         // Protected subspace QR decomposition in normalized coordinates
         const int p_src = static_cast<int>(protected_lmn.size());
-        std::vector<cplx> Q_prot;
-        std::vector<cplx> B;
+        Q_prot.clear();
+        B.clear();
         int r = 0;
 
         if (p_src > 0 && p_.mode != SpatialFilterMode::KLT_ONLY) {
@@ -651,12 +660,10 @@ bool KltSpatialFilterEngine::solve_from_accumulated(
         }
 
         // Restricted covariance R_perp = B^H C_norm B (n_comp x n_comp)
-        std::vector<cplx> R_perp;
         if (r == 0) {
             R_perp = C_norm;
         } else {
-            // T_tmp = C_norm * B (n x n_comp)
-            std::vector<cplx> T_tmp(static_cast<std::size_t>(n) * n_comp, cplx(0.0, 0.0));
+            T_tmp.assign(static_cast<std::size_t>(n) * n_comp, cplx(0.0, 0.0));
             for (int i = 0; i < n; ++i) {
                 for (int k = 0; k < n; ++k) {
                     const cplx cik = C_norm[static_cast<std::size_t>(i) * n + k];
@@ -678,8 +685,6 @@ bool KltSpatialFilterEngine::solve_from_accumulated(
             }
         }
 
-        std::vector<double> evals;
-        std::vector<cplx> V;
         if (!hermitian_eigendecompose(R_perp, n_comp, evals, V)) {
             continue;
         }
@@ -708,7 +713,6 @@ bool KltSpatialFilterEngine::solve_from_accumulated(
         const double prot_weight = 1.0 / (lambda_med + eps);
 
         // Map orthogonal-complement eigenvectors back to normalized full space: U_perp = B * V
-        std::vector<cplx> U_perp;
         if (r == 0) {
             U_perp = std::move(V);
         } else {
@@ -727,7 +731,7 @@ bool KltSpatialFilterEngine::solve_from_accumulated(
         // Build HPD background precision matrix K_norm = prot_weight * I_n + sub-threshold whitening.
         // Protected subspace Q_prot is initialized with prot_weight so bright protected sources
         // (Sun, tracked beams) never trigger self-nulling.
-        std::vector<cplx> K_norm(static_cast<std::size_t>(n) * n, cplx(0.0, 0.0));
+        K_norm.assign(static_cast<std::size_t>(n) * n, cplx(0.0, 0.0));
         for (int i = 0; i < n; ++i) {
             K_norm[static_cast<std::size_t>(i) * n + i] = cplx(prot_weight, 0.0);
         }

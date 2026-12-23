@@ -1,5 +1,6 @@
 #include "cudaBeamUpchannelizeCommand.hpp"
 
+#include "cudaUtils.hpp"
 #include "gpuCommand.hpp"
 #include "kotekanLogging.hpp"
 
@@ -75,7 +76,7 @@ cudaBeamUpchannelizeCommand::cudaBeamUpchannelizeCommand(Config& config,
 }
 
 cudaEvent_t cudaBeamUpchannelizeCommand::execute(cudaPipelineState&,
-                                                 const std::vector<cudaEvent_t>&) {
+                                                 const std::vector<cudaEvent_t>& pre_events) {
     pre_execute();
 
     const std::size_t in_bytes = _cfg.n_time * _cfg.n_freq * _cfg.max_beams_stride * _cfg.n_pol
@@ -106,6 +107,11 @@ cudaEvent_t cudaBeamUpchannelizeCommand::execute(cudaPipelineState&,
         if (power_ptr) {
             device.claim_gpu_memory_array_metadata(_gpu_mem_upchan_power, gpu_frame_id, meta);
         }
+    }
+
+    if (pre_events[cuda_stream_id]) {
+        CHECK_CUDA_ERROR(
+            cudaStreamWaitEvent(device.getStream(cuda_stream_id), pre_events[cuda_stream_id], 0));
     }
 
     record_start_event();

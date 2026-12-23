@@ -209,6 +209,11 @@ public:
 private:
     void unpack_channel(const int32_t* frame, int freq, std::vector<cplx>& full) const;
 
+    struct PairLookup {
+        std::size_t off;
+        bool conj;
+    };
+
     MvdrParams p_;
     int n_beam_;
     std::size_t floats_per_freq_;             // num_blocks * bs * bs * 2
@@ -216,6 +221,7 @@ private:
     std::vector<std::vector<cplx>> inv_gain_; // per channel, per usable element
     std::vector<std::vector<cplx>> steer_;    // per channel [beam][good element]
     std::vector<std::vector<cplx>> w_mvdr_;   // per channel [beam][good element]
+    std::vector<std::vector<PairLookup>> pair_lookup_; // per channel [i * n + j]
     bool has_weights_ = false;
     int failed_channels_ = 0;
 };

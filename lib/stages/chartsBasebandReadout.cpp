@@ -244,12 +244,14 @@ bool chartsBasebandReadout::extract_data(const ChartsTriggerRequest& trigger, in
     int64_t out_start = 0;
     int64_t out_remaining = 0;
     bool stop_extract = false;
+    int next_to_unlock = dump_start_frame;
 
     for (int frame_index = dump_start_frame; !stop_thread && frame_index < dump_end_frame;
          frame_index++) {
 
         if (stop_extract) {
             frame_locks[frame_index % _num_frames_buffer].unlock();
+            next_to_unlock = frame_index + 1;
             continue;
         }
 
@@ -257,6 +259,7 @@ bool chartsBasebandReadout::extract_data(const ChartsTriggerRequest& trigger, in
         auto meta = get_charts_metadata(in_buf, in_buf_frame);
         if (!meta) {
             frame_locks[frame_index % _num_frames_buffer].unlock();
+            next_to_unlock = frame_index + 1;
             continue;
         }
 
@@ -325,6 +328,7 @@ bool chartsBasebandReadout::extract_data(const ChartsTriggerRequest& trigger, in
         }
 
         frame_locks[frame_index % _num_frames_buffer].unlock();
+        next_to_unlock = frame_index + 1;
     }
 
     if (out_remaining > 0 && out_frame != nullptr) {
@@ -332,6 +336,6 @@ bool chartsBasebandReadout::extract_data(const ChartsTriggerRequest& trigger, in
         out_buf->mark_frame_full(unique_name, out_frame_id++);
     }
 
-    unlock_range(dump_start_frame, dump_end_frame);
+    unlock_range(next_to_unlock, dump_end_frame);
     return !stop_thread;
 }

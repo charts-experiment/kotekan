@@ -261,3 +261,40 @@ BOOST_AUTO_TEST_CASE(a_failed_channel_does_not_block_the_others) {
     BOOST_CHECK_EQUAL(e.failed_channels(), 2);
     BOOST_CHECK(weights_of(e, 0) == w_good);
 }
+
+BOOST_AUTO_TEST_CASE(loading_ref_noise_clamps_negative_median_on_rank_deficient_F) {
+    // Covariance with negative median eigenvalue must clamp loading delta to >= 0 rather than
+    // adding a negative diagonal load; once positive definite, weights and beam powers are finite
+    // and MVDR power stays <= DFT power.
+    auto p = four_element_params(1);
+    p.loading_ref = charts_mvdr::LoadingRef::noise;
+    p.loading = 10.0;
+    charts_mvdr::MvdrEngine e(p);
+
+    std::vector<cplx> R_indef(16, 0.0);
+    R_indef[0] = 100.0;
+    R_indef[5] = 0.0;
+    R_indef[10] = -2.0;
+    R_indef[15] = -2.0;
+    const auto frame_indef = astron_frame({R_indef}, 4);
+    BOOST_CHECK(!e.update({frame_indef.data()}));
+    BOOST_CHECK_EQUAL(e.failed_channels(), 1);
+
+    const std::vector<cplx> v = {cplx(10.0, 0.0), cplx(7.0, 7.0), cplx(-3.0, 9.0), cplx(5.0, -8.0)};
+    std::vector<cplx> R(16, 0.0);
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            R[i * 4 + j] = v[i] * std::conj(v[j]) + (i == j ? 2.0 : 0.0);
+    const auto frame_pd = astron_frame({R}, 4);
+    BOOST_REQUIRE(e.update({frame_pd.data()}));
+    BOOST_CHECK_EQUAL(e.failed_channels(), 0);
+    std::vector<float> pwr(2 * 1 * e.num_beams(), 0.0f);
+    e.beam_power(frame_pd.data(), pwr.data());
+    for (int b = 0; b < e.num_beams(); ++b) {
+        const float dft_b = pwr[b];
+        const float mvdr_b = pwr[e.num_beams() + b];
+        BOOST_CHECK(std::isfinite(dft_b) && dft_b > 0.0f);
+        BOOST_CHECK(std::isfinite(mvdr_b) && mvdr_b > 0.0f);
+        BOOST_CHECK(mvdr_b <= dft_b + 1e-4f);
+    }
+}

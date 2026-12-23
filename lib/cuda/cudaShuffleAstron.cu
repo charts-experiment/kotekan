@@ -44,6 +44,18 @@ cudaShuffleAstron::cudaShuffleAstron(Config& config, const std::string& unique_n
     _time_chunk_size = static_cast<std::size_t>(
         std::max<int32_t>(16, config.get_default<int32_t>(unique_name, "time_chunk_size", 256)));
 
+    if (_num_elements <= 0 || (_num_elements % 32) != 0) {
+        throw std::runtime_error(
+            "cudaShuffleAstron: num_elements must be a positive multiple of 32");
+    }
+    if (_samples_per_data_set <= 0 || (_samples_per_data_set % 32) != 0) {
+        throw std::runtime_error(
+            "cudaShuffleAstron: samples_per_data_set must be a positive multiple of 32");
+    }
+    if (_num_local_freq <= 0) {
+        throw std::runtime_error("cudaShuffleAstron: num_local_freq must be > 0");
+    }
+
     if (_apply_antenna_mask && _num_elements > 0) {
         CHECK_CUDA_ERROR_NON_OO(
             cudaMalloc(&_d_antenna_mask, static_cast<std::size_t>(_num_elements)));
@@ -72,92 +84,184 @@ cudaShuffleAstron::~cudaShuffleAstron() {
 
 namespace {
 
-template <bool USE_ANT_MASK, bool USE_RFI_MASK, bool CHUNK_DIV_32, bool OFFSET_ENCODED>
-__global__ void __launch_bounds__(64, 8)
-shuffle_astron_masked_kernel(const std::uint32_t* __restrict__ input,
-                             std::uint32_t* __restrict__ output,
-                             const std::uint8_t* __restrict__ d_antenna_mask,
-                             const std::uint8_t* __restrict__ d_rfi_mask, int ne, int nt, int nf,
-                             int chunk_size) {
-    // input[nt][nf][ne]
-    // output[nf][nt/32][ne][32]
-    // block(8, 8): threadIdx.x in 0..7 -> 4 elements/thread (32 elems/block),
-    //              threadIdx.y in 0..7 -> 4 time samples/thread (32 times/block)
-    const int E = blockIdx.x * 32 + threadIdx.x * 4;
-    const int T = blockIdx.y * 32 + threadIdx.y * 4;
-    const int F = blockIdx.z;
+// Coalesced shared-memory transpose for input[nt][nf][ne] -> output[nf][nt/32][ne][32].
+// TILE_E == 64 processes 2 adjacent frequencies x 64 elements x 32 time samples per block
+// (128B full cache-line reads when ne == 64, 128-bit uint4 coalesced stores, 0 bank conflicts).
+// TILE_E == 32 handles general multiples of 32 (e.g. ne == 32, 96).
+template <int TILE_E, bool USE_ANT_MASK, bool USE_RFI_MASK, bool CHUNK_DIV_32, bool OFFSET_ENCODED>
+__global__ void __launch_bounds__(TILE_E == 64 ? 128 : 64, 8)
+shuffle_astron_wide_kernel(const std::uint32_t* __restrict__ input,
+                           std::uint32_t* __restrict__ output,
+                           const std::uint8_t* __restrict__ d_antenna_mask,
+                           const std::uint8_t* __restrict__ d_rfi_mask, int ne, int nt, int nf,
+                           int chunk_size) {
+    static_assert(TILE_E == 64 || TILE_E == 32, "TILE_E must be 32 or 64");
+    constexpr int TILE_F = (TILE_E == 64) ? 2 : 1;
+    constexpr int EW_COUNT = TILE_E / 4; // uint32_t words per frequency (16 or 8)
+    constexpr int SMEM_COLS = TILE_F * EW_COUNT + 1; // 33 or 9 -> zero bank conflicts
 
+    __shared__ std::uint32_t smem[32][SMEM_COLS];
+
+    const int F0 = static_cast<int>(blockIdx.x) * TILE_F;
+    const int t_blk = static_cast<int>(blockIdx.y);
+    const int E_base = static_cast<int>(blockIdx.z) * TILE_E;
+    const int T_base = t_blk * 32;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int ne_words = ne >> 2;
+    const int nt_blocks = nt >> 5;
+    uint4* out_u4 = reinterpret_cast<uint4*>(output);
+
+    bool f_flagged[TILE_F];
     if constexpr (USE_RFI_MASK && CHUNK_DIV_32) {
-        const int c = (blockIdx.y * 32) / chunk_size;
-        if (__ldg(&d_rfi_mask[static_cast<std::size_t>(c) * nf + F]) != 0U) {
+        const int c = T_base / chunk_size;
+        bool all_flagged = true;
+        #pragma unroll
+        for (int fl = 0; fl < TILE_F; ++fl) {
+            const int F = F0 + fl;
+            if (F < nf) {
+                f_flagged[fl] = (__ldg(&d_rfi_mask[static_cast<std::size_t>(c) * nf + F]) != 0U);
+                all_flagged = all_flagged && f_flagged[fl];
+            } else {
+                f_flagged[fl] = true;
+            }
+        }
+        if (all_flagged) {
+            const int e_loc = tid >> 1;
+            const int half = tid & 1;
+            const uint4 zero4 = make_uint4(0U, 0U, 0U, 0U);
             #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const std::size_t out_idx =
-                    (((static_cast<std::size_t>(F) * (nt / 32) + blockIdx.y) * ne + (E + e))
-                     * 8U)
-                    + threadIdx.y;
-                output[out_idx] = 0U;
+            for (int fl = 0; fl < TILE_F; ++fl) {
+                const int F = F0 + fl;
+                if (F < nf) {
+                    const std::size_t out_idx =
+                        ((static_cast<std::size_t>(F) * nt_blocks + t_blk) * ne + (E_base + e_loc))
+                            * 2U
+                        + half;
+                    out_u4[out_idx] = zero4;
+                }
             }
             return;
         }
     }
 
-    std::uint32_t d[4];
-    const int ne_words = ne >> 2;
-    const int e_word = E >> 2;
+    // Cooperative load into smem[32][TILE_F * EW_COUNT + 1].
+    if constexpr (TILE_E == 64) {
+        // 128 threads = 4 warps; each warp loads 1 time sample across 2 freqs x 16 u32 words.
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int fl = lane >> 4;
+        const int ew = lane & 15;
+        const int F = F0 + fl;
+        const bool f_valid = (F < nf);
+        bool skip_f = !f_valid;
+        if constexpr (USE_RFI_MASK && CHUNK_DIV_32) {
+            skip_f = skip_f || f_flagged[fl];
+        }
+        const std::size_t base_word =
+            static_cast<std::size_t>(F) * ne_words + static_cast<std::size_t>(E_base >> 2) + ew;
+        const std::size_t time_stride = static_cast<std::size_t>(nf) * ne_words;
+
+        #pragma unroll
+        for (int iter = 0; iter < 8; ++iter) {
+            const int t = iter * 4 + warp;
+            std::uint32_t v = 0U;
+            if (!skip_f) {
+                bool rfi_hit = false;
+                if constexpr (USE_RFI_MASK && !CHUNK_DIV_32) {
+                    const int c = (T_base + t) / chunk_size;
+                    rfi_hit = (__ldg(&d_rfi_mask[static_cast<std::size_t>(c) * nf + F]) != 0U);
+                }
+                if (!rfi_hit) {
+                    v = __ldg(&input[static_cast<std::size_t>(T_base + t) * time_stride
+                                     + base_word]);
+                    if constexpr (OFFSET_ENCODED) {
+                        v ^= 0x88888888u;
+                    }
+                    v = ((v & 0xf0f0f0f0u) >> 4) | ((v & 0x0f0f0f0fu) << 4);
+                }
+            }
+            smem[t][lane] = v;
+        }
+    } else {
+        // 64 threads: 8 time rows per iteration x 8 u32 words (32 elements), 4 iterations.
+        const int t_sub = tid >> 3;
+        const int ew = tid & 7;
+        const int F = F0;
+        const std::size_t base_word =
+            static_cast<std::size_t>(F) * ne_words + static_cast<std::size_t>(E_base >> 2) + ew;
+        const std::size_t time_stride = static_cast<std::size_t>(nf) * ne_words;
+
+        #pragma unroll
+        for (int iter = 0; iter < 4; ++iter) {
+            const int t = iter * 8 + t_sub;
+            std::uint32_t v = 0U;
+            bool rfi_hit = false;
+            if constexpr (USE_RFI_MASK && !CHUNK_DIV_32) {
+                const int c = (T_base + t) / chunk_size;
+                rfi_hit = (__ldg(&d_rfi_mask[static_cast<std::size_t>(c) * nf + F]) != 0U);
+            }
+            if (!rfi_hit) {
+                v = __ldg(&input[static_cast<std::size_t>(T_base + t) * time_stride + base_word]);
+                if constexpr (OFFSET_ENCODED) {
+                    v ^= 0x88888888u;
+                }
+                v = ((v & 0xf0f0f0f0u) >> 4) | ((v & 0x0f0f0f0fu) << 4);
+            }
+            smem[t][ew] = v;
+        }
+    }
+
+    __syncthreads();
+
+    // Transpose 4x4 bytes via __byte_perm and write coalesced 128-bit uint4 stores.
+    const int e_loc = tid >> 1;
+    const int half = tid & 1;
+    const int ew = e_loc >> 2;
+    const unsigned int bl = static_cast<unsigned int>(e_loc & 3);
+    const unsigned int sel01 = bl | ((bl + 4U) << 4);
+    const int t0 = half * 16;
+
+    std::uint32_t ant_mask = 0xFFFFFFFFu;
+    if constexpr (USE_ANT_MASK) {
+        ant_mask = (__ldg(&d_antenna_mask[E_base + e_loc]) != 0U) ? 0xFFFFFFFFu : 0U;
+    }
+
     #pragma unroll
-    for (int t = 0; t < 4; ++t) {
-        if constexpr (USE_RFI_MASK && !CHUNK_DIV_32) {
-            const int c = (T + t) / chunk_size;
-            if (__ldg(&d_rfi_mask[static_cast<std::size_t>(c) * nf + F]) != 0U) {
-                d[t] = 0U;
+    for (int fl = 0; fl < TILE_F; ++fl) {
+        const int F = F0 + fl;
+        if (F >= nf) {
+            continue;
+        }
+        const std::size_t out_idx =
+            ((static_cast<std::size_t>(F) * nt_blocks + t_blk) * ne + (E_base + e_loc)) * 2U
+            + half;
+        if constexpr (USE_ANT_MASK) {
+            if (ant_mask == 0U) {
+                out_u4[out_idx] = make_uint4(0U, 0U, 0U, 0U);
                 continue;
             }
         }
-        const std::size_t in_idx =
-            (static_cast<std::size_t>(T + t) * nf + F) * ne_words + e_word;
-        std::uint32_t val = __ldg(&input[in_idx]);
-        if constexpr (OFFSET_ENCODED) {
-            // Convert offset-8 nibbles to two's complement signed 4-bit expected by TCCorrelator
-            val ^= 0x88888888u;
+        if constexpr (USE_RFI_MASK && CHUNK_DIV_32) {
+            if (f_flagged[fl]) {
+                out_u4[out_idx] = make_uint4(0U, 0U, 0U, 0U);
+                continue;
+            }
         }
-        d[t] = val;
-    }
 
-    std::uint32_t dd[4];
-    dd[0] = ((d[0] & 0x000000ffu) >> 0) | ((d[1] & 0x000000ffu) << 8)
-            | ((d[2] & 0x000000ffu) << 16) | ((d[3] & 0x000000ffu) << 24);
-    dd[1] = ((d[0] & 0x0000ff00u) >> 8) | ((d[1] & 0x0000ff00u) << 0)
-            | ((d[2] & 0x0000ff00u) << 8) | ((d[3] & 0x0000ff00u) << 16);
-    dd[2] = ((d[0] & 0x00ff0000u) >> 16) | ((d[1] & 0x00ff0000u) >> 8)
-            | ((d[2] & 0x00ff0000u) >> 0) | ((d[3] & 0x00ff0000u) << 8);
-    dd[3] = ((d[0] & 0xff000000u) >> 24) | ((d[1] & 0xff000000u) >> 16)
-            | ((d[2] & 0xff000000u) >> 8) | ((d[3] & 0xff000000u) << 0);
-
-    if constexpr (USE_ANT_MASK) {
-        const std::uint32_t m0 = (d_antenna_mask[E + 0] != 0U) ? 0xFFFFFFFFu : 0U;
-        const std::uint32_t m1 = (d_antenna_mask[E + 1] != 0U) ? 0xFFFFFFFFu : 0U;
-        const std::uint32_t m2 = (d_antenna_mask[E + 2] != 0U) ? 0xFFFFFFFFu : 0U;
-        const std::uint32_t m3 = (d_antenna_mask[E + 3] != 0U) ? 0xFFFFFFFFu : 0U;
-        const std::uint32_t masks[4] = {m0, m1, m2, m3};
+        const int col = fl * EW_COUNT + ew;
+        std::uint32_t out_w[4];
         #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const std::uint32_t swapped =
-                ((dd[e] & 0xf0f0f0f0u) >> 4) | ((dd[e] & 0x0f0f0f0fu) << 4);
-            const std::size_t out_idx =
-                (((static_cast<std::size_t>(F) * (nt / 32) + blockIdx.y) * ne + (E + e)) * 8U)
-                + threadIdx.y;
-            output[out_idx] = swapped & masks[e];
+        for (int g = 0; g < 4; ++g) {
+            const int tb = t0 + g * 4;
+            const std::uint32_t w0 = smem[tb + 0][col];
+            const std::uint32_t w1 = smem[tb + 1][col];
+            const std::uint32_t w2 = smem[tb + 2][col];
+            const std::uint32_t w3 = smem[tb + 3][col];
+            const std::uint32_t p01 = __byte_perm(w0, w1, sel01);
+            const std::uint32_t p23 = __byte_perm(w2, w3, sel01);
+            out_w[g] = __byte_perm(p01, p23, 0x5410u);
         }
-    } else {
-        #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            dd[e] = ((dd[e] & 0xf0f0f0f0u) >> 4) | ((dd[e] & 0x0f0f0f0fu) << 4);
-            const std::size_t out_idx =
-                (((static_cast<std::size_t>(F) * (nt / 32) + blockIdx.y) * ne + (E + e)) * 8U)
-                + threadIdx.y;
-            output[out_idx] = dd[e];
-        }
+        out_u4[out_idx] = make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
     }
 }
 
@@ -224,9 +328,12 @@ cudaEvent_t cudaShuffleAstron::execute(cudaPipelineState& pipestate,
     if (_apply_antenna_mask && _d_antenna_mask != nullptr) {
         const auto mask_cfg = kotekan::cudaAntennaMaskCommand::get_config();
         const auto tracker_cfg = kotekan::cudaDirectBeamTrackerCommand::get_shared_config();
-        const std::uint64_t combined_gen =
-            mask_cfg.mask_generation ^ (tracker_cfg.mask_generation << 16);
-        if (!_mask_uploaded || _applied_mask_generation != combined_gen) {
+        const bool mask_changed = !_mask_uploaded
+                                  || _applied_ant_mask_gen != mask_cfg.mask_generation
+                                  || _applied_tracker_mask_gen != tracker_cfg.mask_generation
+                                  || _applied_tracker_cal_init
+                                         != tracker_cfg.calibration_mask_initialized;
+        if (mask_changed) {
             const auto ant_mask = kotekan::cudaAntennaMaskCommand::get_current_mask();
             const auto tracker_mask =
                 kotekan::cudaDirectBeamTrackerCommand::get_shared_antenna_mask();
@@ -242,7 +349,9 @@ cudaEvent_t cudaShuffleAstron::execute(cudaPipelineState& pipestate,
             CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(_d_antenna_mask, _h_antenna_mask.data(),
                                                     _h_antenna_mask.size(), cudaMemcpyHostToDevice,
                                                     stream));
-            _applied_mask_generation = combined_gen;
+            _applied_ant_mask_gen = mask_cfg.mask_generation;
+            _applied_tracker_mask_gen = tracker_cfg.mask_generation;
+            _applied_tracker_cal_init = tracker_cfg.calibration_mask_initialized;
             _mask_uploaded = true;
         }
     }
@@ -260,20 +369,33 @@ cudaEvent_t cudaShuffleAstron::execute(cudaPipelineState& pipestate,
         }
     }
 
-    const dim3 blk(8, 8, 1);
-    const dim3 grd(_num_elements / 32, _samples_per_data_set / 32, _num_local_freq);
+    const bool use_tile64 = ((_num_elements % 64) == 0);
+    const dim3 blk(use_tile64 ? 128U : 64U, 1U, 1U);
+    const dim3 grd(use_tile64 ? static_cast<unsigned int>((_num_local_freq + 1) / 2)
+                              : static_cast<unsigned int>(_num_local_freq),
+                   static_cast<unsigned int>(_samples_per_data_set / 32),
+                   static_cast<unsigned int>(_num_elements / (use_tile64 ? 64 : 32)));
     const int chunk_sz_i = static_cast<int>(_time_chunk_size);
     const bool use_ant = (_apply_antenna_mask && _d_antenna_mask != nullptr);
     const bool use_rfi = (d_rfi_mask_ptr != nullptr);
     const bool div32 = ((_time_chunk_size % 32) == 0);
 
     auto launch_shuffle = [&](auto ant_tag, auto rfi_tag, auto div32_tag, auto off_tag) {
-        shuffle_astron_masked_kernel<decltype(ant_tag)::value, decltype(rfi_tag)::value,
-                                     decltype(div32_tag)::value, decltype(off_tag)::value>
-            <<<grd, blk, 0, stream>>>(reinterpret_cast<const std::uint32_t*>(input_memory),
-                                      reinterpret_cast<std::uint32_t*>(output_memory),
-                                      _d_antenna_mask, d_rfi_mask_ptr, _num_elements,
-                                      _samples_per_data_set, _num_local_freq, chunk_sz_i);
+        if (use_tile64) {
+            shuffle_astron_wide_kernel<64, decltype(ant_tag)::value, decltype(rfi_tag)::value,
+                                       decltype(div32_tag)::value, decltype(off_tag)::value>
+                <<<grd, blk, 0, stream>>>(reinterpret_cast<const std::uint32_t*>(input_memory),
+                                          reinterpret_cast<std::uint32_t*>(output_memory),
+                                          _d_antenna_mask, d_rfi_mask_ptr, _num_elements,
+                                          _samples_per_data_set, _num_local_freq, chunk_sz_i);
+        } else {
+            shuffle_astron_wide_kernel<32, decltype(ant_tag)::value, decltype(rfi_tag)::value,
+                                       decltype(div32_tag)::value, decltype(off_tag)::value>
+                <<<grd, blk, 0, stream>>>(reinterpret_cast<const std::uint32_t*>(input_memory),
+                                          reinterpret_cast<std::uint32_t*>(output_memory),
+                                          _d_antenna_mask, d_rfi_mask_ptr, _num_elements,
+                                          _samples_per_data_set, _num_local_freq, chunk_sz_i);
+        }
     };
 
     auto dispatch_off = [&](auto ant_tag, auto rfi_tag, auto div32_tag) {
