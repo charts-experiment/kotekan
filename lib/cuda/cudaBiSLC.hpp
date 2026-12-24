@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -90,7 +91,9 @@ inline bool invert_complex_matrix_impl(const ComplexIn* A_in, float2* M_out, std
             static_cast<double>(A_in[0].x) + (cal_0 ? static_cast<double>(diag_loading) : 0.0);
         const double ai = static_cast<double>(A_in[0].y);
         const double den = ar * ar + ai * ai;
-        if (den < 1.0e-24) {
+        const double scale = 1.0 + std::fabs(static_cast<double>(diag_loading));
+        const double tol = 1.0e-12 * scale;
+        if (!(den > tol * tol)) {
             M_out[0] = make_float2(1.0f, 0.0f);
             return false;
         }
@@ -128,7 +131,11 @@ inline bool invert_complex_matrix_impl(const ComplexIn* A_in, float2* M_out, std
             }
         }
 
-        if (max_norm_sq < 1.0e-24) {
+        const double scale = 1.0 + std::fabs(static_cast<double>(diag_loading));
+        const double tol =
+            std::max(1.0e-12, static_cast<double>(B) * std::numeric_limits<double>::epsilon())
+            * scale;
+        if (!(max_norm_sq > tol * tol)) {
             for (std::size_t i = 0; i < B; ++i) {
                 for (std::size_t j = 0; j < B; ++j) {
                     M_out[i * B + j] = (i == j) ? make_float2(1.0f, 0.0f) : make_float2(0.0f, 0.0f);

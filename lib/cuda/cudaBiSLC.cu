@@ -2,6 +2,7 @@
 #include "cudaUtils.hpp"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -257,7 +258,9 @@ compute_and_invert_bislc_matrices_kernel(
                 }
             }
             s_pivot_row = best_r;
-            if (max_norm < 1.0e-24) {
+            const double scale = 1.0 + fabs(eps);
+            const double tol = fmax(1.0e-12, static_cast<double>(B) * DBL_EPSILON) * scale;
+            if (!(max_norm > tol * tol)) {
                 s_singular = true;
             }
         }

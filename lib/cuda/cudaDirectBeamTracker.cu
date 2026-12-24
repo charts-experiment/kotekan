@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <mma.h>
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -577,7 +578,9 @@ __device__ void build_and_invert_bislc_matrix(
                 }
             }
             s_pivot_row = best_r;
-            if (max_norm < 1.0e-14f) s_singular = true;
+            const float scale = 1.0f + fabsf(diag_loading);
+            const float tol = static_cast<float>(B) * FLT_EPSILON * scale;
+            if (!(max_norm > tol * tol)) s_singular = true;
         }
         __syncthreads();
         if (s_singular) return;

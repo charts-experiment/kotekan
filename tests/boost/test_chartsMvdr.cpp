@@ -298,3 +298,114 @@ BOOST_AUTO_TEST_CASE(loading_ref_noise_clamps_negative_median_on_rank_deficient_
         BOOST_CHECK(mvdr_b <= dft_b + 1e-4f);
     }
 }
+
+BOOST_AUTO_TEST_CASE(loading_ref_min_and_noise_reject_rounding_noise_singular_F) {
+    // Reproduce PR #94 review case: 16 inputs where 1 input gives only zeros while keeping its
+    // gain. With loading_ref: min, rounding noise in the zero eigenvalue must not pass Cholesky.
+    const int N = 16;
+    const int F = 200;
+    charts_mvdr::MvdrParams p;
+    p.num_elements = N;
+    p.num_freq = F;
+    p.samples_per_frame = 1.0;
+    for (int f = 0; f < F; ++f)
+        p.freqs_hz.push_back(400e6 + 0.3e6 * f);
+    p.pos_x_m.resize(N);
+    p.pos_y_m.resize(N);
+    for (int a = 0; a < N; ++a) {
+        p.pos_x_m[a] = -0.6 * (a % 4);
+        p.pos_y_m[a] = 0.6 * (a / 4);
+    }
+    p.beam_l = {0.1, -0.2};
+    p.beam_m = {0.15, 0.0};
+    p.gains.assign(static_cast<std::size_t>(F) * N, cplx(1.0, 0.0));
+    p.loading = 1.0;
+
+    // Non-trivial gains so Fm = G^-1 R G^-H introduces rounding noise in the zero eigenvalue.
+    std::vector<std::vector<cplx>> R_one_dead(F, std::vector<cplx>(N * N, cplx(0.0, 0.0)));
+    std::vector<std::vector<cplx>> R_many_dead(F, std::vector<cplx>(N * N, cplx(0.0, 0.0)));
+    uint64_t seed = 123456789ULL;
+    auto next_u = [&]() -> double {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<double>(seed >> 11) * (1.0 / 9007199254740992.0) - 0.5;
+    };
+    for (int f = 0; f < F; ++f) {
+        for (int a = 0; a < N; ++a) {
+            const double amp = 0.5 + (a + 1) * 0.1 + 0.01 * (f % 7);
+            const double ph = 0.37 * a + 0.19 * f;
+            p.gains[static_cast<std::size_t>(f) * N + a] = std::polar(amp, ph);
+        }
+        // Rank-15 covariance with dead input 7 (exact zeros in raw R) and slight random rotation.
+        for (int k = 0; k < 20; ++k) {
+            std::vector<cplx> v(N, cplx(0.0, 0.0));
+            for (int a = 0; a < N; ++a) {
+                if (a == 7)
+                    continue;
+                v[a] = cplx(std::round(10.0 * next_u()), std::round(10.0 * next_u()));
+            }
+            for (int i = 0; i < N; ++i)
+                for (int j = 0; j < N; ++j) {
+                    const cplx c = v[i] * std::conj(v[j]);
+                    R_one_dead[f][i * N + j] += c;
+                    if (i < 7 && j < 7)
+                        R_many_dead[f][i * N + j] += c;
+                }
+        }
+    }
+    const auto frame_one_dead = astron_frame(R_one_dead, N);
+    const auto frame_many_dead = astron_frame(R_many_dead, N);
+
+    // 1) loading_ref: min with 1 dead input -> 0 of F channels get weights.
+    p.loading_ref = charts_mvdr::LoadingRef::min;
+    charts_mvdr::MvdrEngine e_min(p);
+    BOOST_CHECK(!e_min.update({frame_one_dead.data()}));
+    BOOST_CHECK_EQUAL(e_min.failed_channels(), F);
+    BOOST_CHECK(!e_min.has_weights());
+
+    // 2) loading_ref: noise with > half inputs dead (median eigenvalue at rounding level) -> 0/F.
+    p.loading_ref = charts_mvdr::LoadingRef::noise;
+    charts_mvdr::MvdrEngine e_noise_many(p);
+    BOOST_CHECK(!e_noise_many.update({frame_many_dead.data()}));
+    BOOST_CHECK_EQUAL(e_noise_many.failed_channels(), F);
+    BOOST_CHECK(!e_noise_many.has_weights());
+
+    // 3) Default loading_ref: noise with only 1 dead input -> unaffected (all F channels succeed).
+    charts_mvdr::MvdrEngine e_noise_one(p);
+    BOOST_CHECK(e_noise_one.update({frame_one_dead.data()}));
+    BOOST_CHECK_EQUAL(e_noise_one.failed_channels(), 0);
+    BOOST_CHECK(e_noise_one.has_weights());
+
+    // 4) Direct cholesky_solve rejects rotated rank-deficient PSD matrix (rounding-noise pivot).
+    // Build Q * diag(100, 50, 20, 0) * Q^H via a complex Householder reflection so no row is zero.
+    std::vector<cplx> A_sing(16, cplx(0.0, 0.0));
+    const std::vector<double> lam = {100.0, 50.0, 20.0, 0.0};
+    std::vector<cplx> u = {cplx(1.0, 0.5), cplx(-0.7, 1.1), cplx(0.9, -0.3), cplx(0.4, 0.8)};
+    double un2 = 0.0;
+    for (const auto& z : u)
+        un2 += std::norm(z);
+    std::vector<cplx> Q(16, cplx(0.0, 0.0));
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            Q[i * 4 + j] = (i == j ? 1.0 : 0.0) - (2.0 / un2) * u[i] * std::conj(u[j]);
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            for (int k = 0; k < 4; ++k)
+                A_sing[i * 4 + j] += lam[k] * Q[i * 4 + k] * std::conj(Q[j * 4 + k]);
+    std::vector<cplx> B(4, cplx(1.0, 0.0));
+    BOOST_CHECK(!charts_mvdr::cholesky_solve(A_sing, B, 4, 1));
+
+    // Also verify loading == 0.0 on a non-axis-aligned rank-deficient covariance fails via
+    // cholesky_solve's rounding tolerance.
+    auto p0 = four_element_params(1);
+    p0.loading_ref = charts_mvdr::LoadingRef::min;
+    p0.loading = 0.0;
+    std::vector<cplx> R_rank1(16, cplx(0.0, 0.0));
+    const std::vector<cplx> vr = {cplx(10, 1), cplx(11, -3), cplx(-9, 7), cplx(8, 8)};
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            R_rank1[i * 4 + j] = vr[i] * std::conj(vr[j]);
+    const auto f_rank1 = astron_frame({R_rank1}, 4);
+    charts_mvdr::MvdrEngine e_zero(p0);
+    BOOST_CHECK(!e_zero.update({f_rank1.data()}));
+    BOOST_CHECK_EQUAL(e_zero.failed_channels(), 1);
+}

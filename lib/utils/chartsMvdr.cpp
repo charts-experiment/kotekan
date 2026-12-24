@@ -907,12 +907,23 @@ std::vector<double> hermitian_eigenvalues(std::vector<cplx>& A, int n) {
 }
 
 bool cholesky_solve(std::vector<cplx>& A, std::vector<cplx>& B, int n, int nrhs) {
+    double max_diag = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const double d = A[static_cast<std::size_t>(i) * n + i].real();
+        if (!std::isfinite(d))
+            return false;
+        if (d > max_diag)
+            max_diag = d;
+    }
+    if (!(max_diag > 0.0))
+        return false;
+    const double tol = n * std::numeric_limits<double>::epsilon() * max_diag;
     // A = L L^H, L stored in the lower triangle of A.
     for (int j = 0; j < n; ++j) {
         double djj = A[j * n + j].real();
         for (int k = 0; k < j; ++k)
             djj -= std::norm(A[j * n + k]);
-        if (!(djj > 0.0))
+        if (!std::isfinite(djj) || !(djj > tol))
             return false;
         const double ljj = std::sqrt(djj);
         A[j * n + j] = ljj;
@@ -1090,6 +1101,7 @@ bool MvdrEngine::update(const std::vector<const int32_t*>& frames) {
         }
 
         double delta = 0.0;
+        bool singular = false;
         if (p_.loading_ref == LoadingRef::absolute) {
             delta = p_.loading;
         } else if (p_.loading_ref == LoadingRef::trace) {
@@ -1100,10 +1112,13 @@ bool MvdrEngine::update(const std::vector<const int32_t*>& frames) {
         } else if (p_.loading != 0.0) {
             tmp = Fm;
             const auto ev = hermitian_eigenvalues(tmp, n);
-            // Rounding can leave eigenvalues of a singular F slightly negative for both min & noise.
+            // Treat eigenvalues at the rounding level as 0 so a singular F (e.g. a dead input
+            // that keeps its gain) fails instead of collapsing weight onto the zero mode.
+            const double tol = n * std::numeric_limits<double>::epsilon();
             const double ref_ev =
                 (p_.loading_ref == LoadingRef::min) ? ev.front() : median_sorted(ev);
-            delta = p_.loading * std::max(ref_ev, 0.0);
+            delta = (ev.back() > 0.0 && ref_ev > tol * ev.back()) ? p_.loading * ref_ev : 0.0;
+            singular = !(ev.front() + delta > tol * (ev.back() + delta));
         }
         for (int i = 0; i < n; ++i)
             Fm[static_cast<std::size_t>(i) * n + i] += delta;
@@ -1112,7 +1127,7 @@ bool MvdrEngine::update(const std::vector<const int32_t*>& frames) {
         for (int i = 0; i < n; ++i)
             for (int b = 0; b < n_beam_; ++b)
                 X[static_cast<std::size_t>(i) * n_beam_ + b] = steer_[f][b * n + i];
-        if (!cholesky_solve(Fm, X, n, n_beam_)) {
+        if (singular || !cholesky_solve(Fm, X, n, n_beam_)) {
             // Keep this channel's previous weights (none before the first success).
             w_new[f] = w_mvdr_[f];
             ++failed;

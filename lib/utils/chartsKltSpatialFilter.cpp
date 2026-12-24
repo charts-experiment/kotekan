@@ -13,10 +13,10 @@ constexpr double kPi = 3.1415926535897932384626433832795;
 constexpr double kDegToRad = kPi / 180.0;
 constexpr double kHoursToRad = kPi / 12.0;
 
-void tridiagonal_ql_with_vecs(std::vector<double>& d, std::vector<double>& e, std::vector<cplx>& U,
+bool tridiagonal_ql_with_vecs(std::vector<double>& d, std::vector<double>& e, std::vector<cplx>& U,
                               int n) {
     if (n <= 0)
-        return;
+        return true;
     e[static_cast<std::size_t>(n) - 1] = 0.0;
     const double eps = std::numeric_limits<double>::epsilon();
 
@@ -31,7 +31,7 @@ void tridiagonal_ql_with_vecs(std::vector<double>& d, std::vector<double>& e, st
             }
             if (m != l) {
                 if (iter++ >= 300) {
-                    return;
+                    return false;
                 }
                 double g = (d[l + 1] - d[l]) / (2.0 * e[l]);
                 double r = std::hypot(g, 1.0);
@@ -74,6 +74,7 @@ void tridiagonal_ql_with_vecs(std::vector<double>& d, std::vector<double>& e, st
             }
         } while (m != l);
     }
+    return true;
 }
 
 inline cplx astron_entry_scaled(const int64_t* base, int bs, int ey, int ex, double scale) {
@@ -265,7 +266,8 @@ bool hermitian_eigendecompose(std::vector<cplx>& A, int n, std::vector<double>& 
         e[i] = std::abs(A[static_cast<std::size_t>(i + 1) * n + i]);
     }
 
-    tridiagonal_ql_with_vecs(d, e, U, n);
+    if (!tridiagonal_ql_with_vecs(d, e, U, n))
+        return false;
 
     std::vector<int> order(n);
     for (int i = 0; i < n; ++i) {
@@ -689,7 +691,12 @@ bool KltSpatialFilterEngine::solve_from_accumulated(
             continue;
         }
 
-        const double lambda_med = std::max(median_of_copy(evals), 1.0e-12);
+        const double eig_tol = n_comp * std::numeric_limits<double>::epsilon();
+        const double raw_med = median_of_copy(evals);
+        if (!std::isfinite(evals[0]) || !(evals[0] > 0.0) || !(raw_med > eig_tol * evals[0])) {
+            continue;
+        }
+        const double lambda_med = raw_med;
         const double eig_ratio = evals[0] / lambda_med;
         out_snap.channel_eig_ratio[static_cast<std::size_t>(f)] = static_cast<float>(eig_ratio);
         out_diag.max_eig_ratio = std::max(out_diag.max_eig_ratio, eig_ratio);
