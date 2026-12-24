@@ -17,9 +17,7 @@ namespace {
 
 using Clock = std::chrono::high_resolution_clock;
 
-// ============================================================================
 // Test 1: Gaussian Noise Baseline Verification
-// ============================================================================
 bool test_gaussian_noise_baseline() {
     std::cout << "\n======================================================\n";
     std::cout << "[Test 1/5] Gaussian Noise Baseline Verification\n";
@@ -100,9 +98,7 @@ bool test_gaussian_noise_baseline() {
     return pass;
 }
 
-// ============================================================================
 // Test 2: Target Beam Transient Injection (Celestial Event Trigger)
-// ============================================================================
 bool test_target_transient_injection() {
     std::cout << "\n======================================================\n";
     std::cout << "[Test 2/5] Celestial Transient Injection (Beam 0 Only)\n";
@@ -188,9 +184,7 @@ bool test_target_transient_injection() {
     return pass;
 }
 
-// ============================================================================
 // Test 3: Common-Mode RFI Suppression (Spatial Coincidence Veto)
-// ============================================================================
 bool test_rfi_spatial_coincidence_suppression() {
     std::cout << "\n======================================================\n";
     std::cout << "[Test 3/5] Common-Mode RFI Suppression (Spatial Veto)\n";
@@ -277,9 +271,7 @@ bool test_rfi_spatial_coincidence_suppression() {
     return pass;
 }
 
-// ============================================================================
 // Test 4: VRAM Circular Ring Buffer Extraction Verification
-// ============================================================================
 bool test_ring_buffer_extraction() {
     std::cout << "\n======================================================\n";
     std::cout << "[Test 4/5] VRAM Circular Ring Buffer Preservation & Extraction\n";
@@ -350,9 +342,7 @@ bool test_ring_buffer_extraction() {
     return matched;
 }
 
-// ============================================================================
 // Test 5: Latency and Throughput Benchmark (RTX 5090 / Blackwell)
-// ============================================================================
 bool test_benchmark_latency_throughput() {
     std::cout << "\n======================================================\n";
     std::cout << "[Test 5/5] GPU Execution Latency & Throughput Benchmark\n";
@@ -411,9 +401,7 @@ bool test_benchmark_latency_throughput() {
     return pass;
 }
 
-// ============================================================================
 // Test 6: RFI-Masked Gaussian Noise SK Neutrality & Fully-Masked Channel (FIX-1.3)
-// ============================================================================
 bool test_rfi_masked_sk_neutrality() {
     std::cout << "\n======================================================\n";
     std::cout << "[Test 6/6] RFI-Masked SK Neutrality & Fully-Masked Channel\n";

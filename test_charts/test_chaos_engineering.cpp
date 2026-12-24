@@ -95,9 +95,7 @@ generate_rfsoc_data(std::size_t n_time, std::size_t n_freq, std::size_t n_ant,
 
 } // namespace
 
-// ============================================================================
 // CHAOS TEST 1: Antennas Dying and Reviving Mid-Stream (Dynamic Flapping)
-// ============================================================================
 
 bool test_v5_dynamic_antenna_mortality_and_revival(std::size_t n_ant = 256) {
     std::cout << ">>> [CHAOS TEST 1 - V5] Dynamic Antenna Mortality & Revival Mid-Stream (" << n_ant
@@ -389,9 +387,7 @@ bool test_direct_dynamic_antenna_mortality_and_revival(std::size_t n_ant = 256) 
     return passed;
 }
 
-// ============================================================================
 // CHAOS TEST 2: Upchannelization + Beam Tracker Integration
-// ============================================================================
 
 bool test_v5_upchannelized_beam_tracker_pipeline() {
     std::cout << ">>> [CHAOS TEST 2 - V5] Upchannelization Stage + Beam Tracker Integration <<<\n";
@@ -602,9 +598,7 @@ bool test_direct_upchannelized_beam_tracker_pipeline() {
     return passed;
 }
 
-// ============================================================================
 // CHAOS TEST 3: Extreme Sky Coordinates & Horizon Traversal
-// ============================================================================
 
 bool test_v5_extreme_sky_coordinates_and_horizons() {
     std::cout << ">>> [CHAOS TEST 3 - V5] Extreme Sky Coordinates & Horizon Clamping (l^2 + m^2 >= "
@@ -765,9 +759,7 @@ bool test_direct_extreme_sky_coordinates_and_horizons() {
     return passed;
 }
 
-// ============================================================================
 // Main Chaos Runner
-// ============================================================================
 
 int main(int /*argc*/, char** /*argv*/) {
     std::cout << "================================================================================="

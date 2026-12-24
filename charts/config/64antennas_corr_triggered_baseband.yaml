@@ -56,10 +56,6 @@ run_metadata:
       note: "In the positon of antenna 6"
     - antenna: 6
       note: "In the positon of antenna 7"
-  # position_overrides:
-  #   - antenna: 32
-  #     position_m: [-33.421117, -70.863486, 460.0]
-  #     note: "CHORD antenna next to the container"
 
 # Main CHARTS Metadata Pool
 main_pool:

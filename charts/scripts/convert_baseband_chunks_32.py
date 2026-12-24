@@ -15,8 +15,6 @@ NUM_ELEMENTS = 32
 # Kotekan Raw Parameters
 METADATA_SIZE = 96  # Baseband frame metadata size in bytes
 SPECTRUM_SIZE = 21504
-# SPECTRA_PER_FRAME = 14976
-# FRAME_SIZE = METADATA_SIZE + SPECTRA_PER_FRAME * SPECTRUM_SIZE
 
 
 # File output parameters: objective is 500 MB files

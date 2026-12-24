@@ -93,9 +93,7 @@ int main() {
         write_test_npy(path64, total_freq, 64, g64_data);
     }
 
-    // -------------------------------------------------------------------------
     // 1. 4-Column vs. 64-Column Drop-In Equivalence & Dual-Stream Slicing
-    // -------------------------------------------------------------------------
     std::cout << "1. Verifying 4-Column vs. 64-Column drop-in equivalence across dual streams...\n";
     for (int stream = 0; stream < 2; ++stream) {
         int first_chan = stream * 336;
@@ -134,9 +132,7 @@ int main() {
         assert(max_diff == 0.0f);
     }
 
-    // -------------------------------------------------------------------------
     // 2. Complex Phase Sign & Amplitude Inversion Convention
-    // -------------------------------------------------------------------------
     std::cout << "2. Verifying Complex Phase Sign & Amplitude Inversion Convention...\n";
     {
         int num_freq = 336;
@@ -183,9 +179,7 @@ int main() {
         std::cout << "   60 uncalibrated antennas masked to 0.0 + 0.0j (total dropped = " << dropped << ") [PASS]\n";
     }
 
-    // -------------------------------------------------------------------------
     // 3. Fault Injection & Boundary Guards
-    // -------------------------------------------------------------------------
     std::cout << "3. Testing Fault Injection & Boundary Guards...\n";
     {
         // 3a. Zero / Subnormal / Non-Finite Gains
@@ -291,9 +285,7 @@ int main() {
         (void)caught_oob;
     }
 
-    // -------------------------------------------------------------------------
     // 4. Strict Phase Inversion Boundaries, Dynamic Range & Physical Geometry
-    // -------------------------------------------------------------------------
     std::cout << "4. Testing Strict Phase Inversions, Dynamic Range & Interferometer Baselines...\n";
     {
         // 4a. Extreme Phase Jumps (180 deg, +90 deg, -90 deg)
@@ -375,9 +367,7 @@ int main() {
         }
     }
 
-    // -------------------------------------------------------------------------
     // 5. Voltage-Domain Gains Toggle (conjugate_gains = true vs false)
-    // -------------------------------------------------------------------------
     std::cout << "5. Testing conjugate_gains toggle (format-1 vs voltage-domain .npy)...\n";
     {
         const std::string tmp_conj =
@@ -407,9 +397,7 @@ int main() {
         std::cout << "   default=false preserves, conjugate_gains=true conjugates, false preserves [PASS]\n";
     }
 
-    // -------------------------------------------------------------------------
     // 6. Inverse-SEFD / maxSNR Weighting (CAL-2.1)
-    // -------------------------------------------------------------------------
     std::cout << "6. Testing load_sefd_weights_npy & apply_inverse_sefd_weights...\n";
     {
         const std::string tmp_sefd1d =
@@ -486,9 +474,7 @@ int main() {
         std::cout << "   Inverse-SEFD weights (|w0|/|w5|=" << (w0 / w5) << ", norm preserved) [PASS]\n";
     }
 
-    // -------------------------------------------------------------------------
     // 7. Gain Weight Modes ("phase_only", "matched") & min_gain_amp Masking
-    // -------------------------------------------------------------------------
     std::cout << "7. Testing gain_weight_mode (phase_only, matched) & min_gain_amp masking...\n";
     {
         auto elem_to_ant = charts_mvdr::element_to_antenna(64, "descending");
@@ -599,10 +585,8 @@ int main() {
         std::cout << "   min_gain_amp=0.3 zeroed |g|=0.17 cleanly, 1e-12 floor & validation [PASS]\n";
     }
 
-    // -------------------------------------------------------------------------
     // 8. Inverse gain + true SEFD proxy: c = (1/g) * (1/SEFD) = conj(g) / sigma^2
     //    SEFD[f, a] = sigma^2[f, a] / |g_v[f, a]|^2  =>  c = conj(g) / sigma^2
-    // -------------------------------------------------------------------------
     {
         std::cout << "8. Testing inverse gain + true SEFD proxy (c = conj(g) / sigma^2)\n";
         auto elem_to_ant = charts_mvdr::element_to_antenna(64, "descending");
@@ -692,9 +676,7 @@ int main() {
         std::cout << "   inverse + SEFD == conj(g)/sigma^2 up to per-(freq,pol) scalar; dead antenna zeroed [PASS]\n";
     }
 
-    // -------------------------------------------------------------------------
     // 9a. Uniformly scaled SEFD -> scale invariance of correctors
-    // -------------------------------------------------------------------------
     {
         std::cout << "9a. Testing uniformly scaled SEFD (scale invariance)\n";
         auto elem_to_ant = charts_mvdr::element_to_antenna(64, "descending");
@@ -717,9 +699,7 @@ int main() {
         std::cout << "   uniform SEFD scaling leaves correctors unchanged [PASS]\n";
     }
 
-    // -------------------------------------------------------------------------
     // 9b. Mixed extreme SEFD (finiteness only): huge and tiny SEFD must not crash
-    // -------------------------------------------------------------------------
     {
         std::cout << "9b. Testing mixed extreme SEFD (finiteness only)\n";
         auto elem_to_ant = charts_mvdr::element_to_antenna(64, "descending");
@@ -741,9 +721,7 @@ int main() {
         std::cout << "   extreme SEFD: all correctors finite, no overflow/underflow [PASS]\n";
     }
 
-    // -------------------------------------------------------------------------
     // 9c. Zeroed/uncalibrated slot with tiny SEFD must not underflow live antennas
-    // -------------------------------------------------------------------------
     {
         std::cout << "9c. Testing zeroed corrector with tiny SEFD -> live weights preserved\n";
         auto elem_to_ant = charts_mvdr::element_to_antenna(64, "descending");
@@ -782,9 +760,7 @@ int main() {
         std::cout << "   zeroed slot tiny SEFD ignored (|w0|/|w5|=" << (w0 / w5) << ") [PASS]\n";
     }
 
-    // -------------------------------------------------------------------------
     // 9d. Subnormal positive SEFD (1/s == +inf) is zeroed without NaN on survivors
-    // -------------------------------------------------------------------------
     {
         std::cout << "9d. Testing subnormal positive SEFD (1/s == +inf) -> zeroed cleanly\n";
         auto elem_to_ant = charts_mvdr::element_to_antenna(64, "descending");
@@ -816,9 +792,7 @@ int main() {
         std::cout << "   subnormal SEFD zeroed cleanly without NaN [PASS]\n";
     }
 
-    // -------------------------------------------------------------------------
     // 10. All-zero-SEFD channel -> all correctors zeroed
-    // -------------------------------------------------------------------------
     {
         std::cout << "10. Testing all-zero-SEFD channel -> all correctors zeroed\n";
         auto elem_to_ant = charts_mvdr::element_to_antenna(64, "descending");
@@ -838,10 +812,8 @@ int main() {
         std::cout << "   all-zero SEFD: every corrector exactly zero [PASS]\n";
     }
 
-    // -------------------------------------------------------------------------
     // 11. Out-of-range / negative elem_to_ant entry (-1): no crash, no OOB sefd access.
     //     Call apply_inverse_sefd_weights directly with pre-built correctors.
-    // -------------------------------------------------------------------------
     {
         std::cout << "11. Testing out-of-range elem_to_ant (-1) -> no crash\n";
         const int num_freq = 1;
@@ -883,9 +855,7 @@ int main() {
         }                                                                                         \
     } while (0)
 
-    // -------------------------------------------------------------------------
     // 12. Mask renormalization (SEFD re-applied after masking, matched flat norm, missing inputs)
-    // -------------------------------------------------------------------------
     {
         std::cout << "12. Testing mask renormalization (SEFD drop, matched norm, missing inputs)...\n";
         auto weighted_norm2 = [&](const std::vector<std::complex<float>>& c,
@@ -1019,9 +989,7 @@ int main() {
         std::cout << "   SEFD mask drop, matched flat norm & missing-input compensation [PASS]\n";
     }
 
-    // -------------------------------------------------------------------------
     // 13. Constant-RMS per-channel normalization + scale clamp guardrails
-    // -------------------------------------------------------------------------
     {
         std::cout << "13. Testing constant-RMS per-channel normalization & clamp guardrails...\n";
         const int num_freq = 4;

@@ -578,22 +578,17 @@ inline int rfsocHandlerShuffle::handle_packet(struct rte_mbuf* mbuf) {
         }
     }
 
-    // Basic packet checks
     if (unlikely(!check_packet_basic(mbuf)))
         return 0;
 
-    // Extract sequence number, subband, and timestamp from the packet header.
-    // The sequence number is the spectrum ID; all packets for the same spectrum
-    // share it across subbands and RFSoCs.
+    // Sequence number is the spectrum ID, shared across subbands and RFSoCs.
     const uint8_t* pkt = rte_pktmbuf_mtod(mbuf, const uint8_t*);
     cur_seq = extract_seq_le64(pkt + ETH_IP_UDP_HDR);
     subband = extract_subband_le8(pkt + ETH_IP_UDP_HDR + 8);
     rfsoc_id = extract_rfsoc_id(pkt + ETH_IP_UDP_HDR + rfsoc_id_header_offset);
-    // DEBUG("rfsocHandlerShuffle: Packet seq: {:d}, subband: {:d}", cur_seq, subband);
 
     cur_spec = cur_seq;
 
-    // Extract timestamp fields for metadata and status logging.
     timestamp_sec = extract_timestamp_le32(pkt + ETH_IP_UDP_HDR + 13);
     spectra_count = extract_timestamp_le32(pkt + ETH_IP_UDP_HDR + 9);
     timestamp_micro = (static_cast<uint64_t>(spectra_count) * 1000000ULL) / 300000ULL;
@@ -602,7 +597,6 @@ inline int rfsocHandlerShuffle::handle_packet(struct rte_mbuf* mbuf) {
     last_timestamp_micro = timestamp_micro;
     last_spectra_id = cur_spec;
 
-    // Check for valid subband number
     if (unlikely(subband >= subbands)) {
         INFO("rfsocHandlerShuffle: Invalid subband number {:d} in packet. Discarding packet.",
              subband);
@@ -750,32 +744,25 @@ inline bool rfsocHandlerShuffle::advance_frame(uint64_t new_spec, bool first_tim
             prev_meta->set_lost_timesamples(lost_in_frame);
         }
 
-        // DEBUG("advance_frame: closing frame_id {} start_spec {} valid_specs_total {}",
-        // out_frame_id, frame_start_spec, valid_specs_total);
-
-        // Mark the current output frame as full and move to the next one
         out_buf->mark_frame_full(unique_name, out_frame_id);
-        out_frame_id = (out_frame_id + 1) % out_buf->num_frames; // move to the next frame
+        out_frame_id = (out_frame_id + 1) % out_buf->num_frames;
 
-        // Mask buffer handling
         mask_buf->mark_frame_full(mask_name.c_str(), mask_frame_id);
         mask_frame_id = (mask_frame_id + 1) % mask_buf->num_frames;
 
         num_frames_captured++;
     }
 
-    std::fill(packets_seen.begin(), packets_seen.end(), 0); // reset tracking for the new frame
+    std::fill(packets_seen.begin(), packets_seen.end(), 0);
     valid_specs_in_frame = 0;
 
-    // Check if we have reached the configured number of frames to capture
     if (capture_n_frames != 0 && num_frames_captured >= capture_n_frames) {
         INFO("rfsocHandlerShuffle: Reached the configured number of frames to capture ({:d}). "
              "Stopping capture.",
              capture_n_frames);
-        return false; // stop capturing
+        return false;
     }
 
-    // Wait for the new output frame to be empty and get its pointer
     out_frame = out_buf->wait_for_empty_frame(unique_name, out_frame_id);
     if (out_frame == nullptr) {
         return false;
@@ -786,11 +773,9 @@ inline bool rfsocHandlerShuffle::advance_frame(uint64_t new_spec, bool first_tim
         return false;
     }
 
-    // Initialize the new frame (zero it out)
-    std::memset(mask_frame, 1, specs_per_frame); // set all to missing
+    std::memset(mask_frame, 1, specs_per_frame); // Mark all spectra missing until received
     frame_start_spec = new_spec;
 
-    // Set metadata values
     out_buf->allocate_new_metadata_object(out_frame_id);
     auto out_meta_obj = out_buf->get_metadata(out_frame_id);
 
@@ -805,20 +790,17 @@ inline bool rfsocHandlerShuffle::advance_frame(uint64_t new_spec, bool first_tim
                               frame_start_spec, anchor_spec, anchor_total_specs)
                         : time0_fpga;
 
-    charts_meta->set_first_packet_recv_time(
-        now); // the time when the first packet of the frame is received
-    charts_meta->set_fpga_seq_num(frame_start_spec); // the frame start spec
+    charts_meta->set_first_packet_recv_time(now);
+    charts_meta->set_fpga_seq_num(frame_start_spec);
     charts_meta->set_time_downsampling_fpga(1);
     charts_meta->set_coarse_freq(frame_coarse_freq);
     charts_meta->set_lost_timesamples(0);
     charts_meta->set_time0_fpga(frame_time0_fpga); // GPS-anchored UTC us of frame_start_spec
     charts_meta->dims = 3;
     charts_meta->type = kotekan::int4x2;
-    std::strncpy(charts_meta->dim_name[0], "T", sizeof charts_meta->dim_name[0]); // Time dimension
-    std::strncpy(charts_meta->dim_name[1], "F",
-                 sizeof charts_meta->dim_name[1]); // Frequency dimension
-    std::strncpy(charts_meta->dim_name[2], "E",
-                 sizeof charts_meta->dim_name[2]); // Element dimension
+    std::strncpy(charts_meta->dim_name[0], "T", sizeof charts_meta->dim_name[0]);
+    std::strncpy(charts_meta->dim_name[1], "F", sizeof charts_meta->dim_name[1]);
+    std::strncpy(charts_meta->dim_name[2], "E", sizeof charts_meta->dim_name[2]);
 
     // Lost samples buffer metadata
     if (mask_buf->metadata_pool != nullptr
@@ -837,21 +819,14 @@ inline bool rfsocHandlerShuffle::advance_frame(uint64_t new_spec, bool first_tim
     return true;
 }
 
-// This function copies the packet data from the mbuf to the output frame in the correct location
-// based on the sequence number and subband.
 inline bool rfsocHandlerShuffle::copy_packet(struct rte_mbuf* mbuf) {
-
-    // The packet sequence number is already the spectrum ID.
     const uint64_t spec_id = cur_spec;
 
-    // If the spec_id is less than the frame_start_spec, then this packet is out of order and
-    // belongs to a previous frame, so we discard it.
     if (spec_id < frame_start_spec) {
         rx_out_of_order_total++;
         return true;
     }
 
-    // Location in specs relative to the start of the frame
     uint64_t spec_loc = spec_id - frame_start_spec;
 
     // Keep every frame on the original sequence grid, including completely

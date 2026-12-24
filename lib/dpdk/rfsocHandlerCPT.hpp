@@ -66,7 +66,6 @@ protected:
     uint64_t event_id = 0;
     uint64_t freq_id = 0;
 
-    // Check basic packet validity
     inline bool check_packet_basic(struct rte_mbuf* mbuf) {
         if (unlikely(mbuf == nullptr)) {
             rx_error_total += 1;
@@ -83,7 +82,6 @@ protected:
         return true;
     };
 
-    // Acquire new output frame
     inline bool acquire_new_frame() {
         if (out_frame != nullptr) {
             return true;
@@ -102,26 +100,17 @@ protected:
         return true;
     };
 
-    // Finalize current output frame, mark full and fill metadata
     inline bool finalize_frame() {
         BasebandMetadata* out_metadata = nullptr;
 
         out_buf->allocate_new_metadata_object(out_frame_id);
-        // auto meta = get_chord_metadata(out_buf, out_frame_id);
 
         out_metadata = (BasebandMetadata*)(out_buf->get_metadata(out_frame_id).get());
-        // if (meta == nullptr) {
-        //     rx_error_total += 1;
-        //     WARN("rfsocHandlerCPT: Port {:d}; Failed to get chord metadata for frame {:d}",
-        //          port, out_frame_id);
-        //     return false;
-        // }
 
-        out_metadata->event_id = 0; // TODO: Set proper event ID (only testing)
-        out_metadata->freq_id = 0;  // TODO: Set proper frequency ID (only testing)
+        out_metadata->event_id = 0;
+        out_metadata->freq_id = 0;
 
         [[maybe_unused]] static uint64_t fpga_seq_counter = 0;
-        // meta->set_fpga_seq_num(fpga_seq_counter);
         fpga_seq_counter += (packets_written_in_frame * time_sampels_per_packet);
 
         out_buf->mark_frame_full(unique_name, out_frame_id);
@@ -145,7 +134,6 @@ protected:
         }
 
         if (elapsed_sec_10 >= 10) {
-            // Calcula rate basado en intervalo completo de 10 segundos
             const auto rate_elapsed_sec =
                 std::chrono::duration_cast<std::chrono::duration<double>>(now - last_rate_time)
                     .count();
@@ -153,14 +141,12 @@ protected:
             const uint64_t bytes_diff = rx_bytes_total - rx_bytes_last;
             const double bps = (rate_elapsed_sec > 0) ? (8.0 * bytes_diff / rate_elapsed_sec) : 0.0;
 
-            // Print todo junto cada 10 segundos
             INFO("rfsocHandlerCPT: RX Stats - Total Packets: {:d}, "
                  "Errors: {:d}, Len Errors: {:d}, Bytes: {:d}, "
                  "Rate: {:.2f} Mbps ({:.2e} bps)",
                  rx_packets_total, rx_error_total, rx_len_error_total, rx_bytes_total, bps / 1e6,
                  bps);
 
-            // Reset timers y contadores
             last_report = now;
             last_rate_time = now;
             rx_bytes_last = rx_bytes_total;
@@ -168,7 +154,6 @@ protected:
     };
 };
 
-// Constructor
 inline rfsocHandlerCPT::rfsocHandlerCPT(kotekan::Config& config, const std::string& unique_name,
                                         kotekan::bufferContainer& buffer_container, int port) :
     dpdkRXhandler(config, unique_name, buffer_container, port) {
@@ -194,28 +179,24 @@ inline int rfsocHandlerCPT::handle_packet(struct rte_mbuf* mbuf) {
         print_status();
         return 0;
     }
-    // End current frame if full
     if (packets_written_in_frame == frame_packets) {
         if (!finalize_frame()) {
             print_status();
             return -1;
         }
     }
-    // Adquiere frame si es necesario
     if (out_frame == nullptr) {
         if (!acquire_new_frame()) {
             print_status();
             return -1;
         }
     }
-    // Copy packet data to output frame
-    const uint32_t packet_index = packets_written_in_frame;        // Current packet index in frame
-    for (uint32_t block = 0; block < blocks_per_packet; block++) { // 8 blocks per packet
+    const uint32_t packet_index = packets_written_in_frame;
+    for (uint32_t block = 0; block < blocks_per_packet; block++) {
         const uint32_t pol = block % num_pol;
         const uint32_t t_in_pkt = block / num_pol;
-        const uint64_t t =
-            (uint64_t)packet_index * time_sampels_per_packet + t_in_pkt; // Global time sample index
-        const uint64_t dst_offset = (t * num_pol + pol) * spectrum_size; //
+        const uint64_t t = (uint64_t)packet_index * time_sampels_per_packet + t_in_pkt;
+        const uint64_t dst_offset = (t * num_pol + pol) * spectrum_size;
 
         if (dst_offset + spectrum_size > (uint64_t)out_buf->frame_size) {
             WARN("rfsocHandlerCPT: Port {:d}; Destination offset exceeds frame size. "
@@ -224,11 +205,9 @@ inline int rfsocHandlerCPT::handle_packet(struct rte_mbuf* mbuf) {
             return 0;
         }
 
-        // Destination pointer in output frame
         uint8_t* dst = out_frame + dst_offset;
         const uint32_t src_offset = payload_offset + block * spectrum_size;
 
-        // Copy data from packet to output frame
         const void* ret = rte_pktmbuf_read(mbuf, src_offset, spectrum_size, dst);
         if (unlikely(ret == nullptr)) {
             rx_error_total += 1;
