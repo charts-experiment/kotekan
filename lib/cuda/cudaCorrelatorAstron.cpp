@@ -1,8 +1,9 @@
 #include "cudaCorrelatorAstron.hpp"
 
 #include "cuda.h"             // for cuGetErrorString, cuLaunchKernel, CUresult, cudaError_enum
+#include "cudaUtils.hpp"      // for CHECK_CUDA_ERROR
 #include "gpuCommand.hpp"     // for gpuCommandType
-#include "kotekanLogging.hpp" // for INFO
+#include "kotekanLogging.hpp" // for FATAL_ERROR, INFO
 
 #include "fmt.hpp" // for format, format_string, compile_string_to_view
 
@@ -86,7 +87,8 @@ cudaCorrelatorAstron::cudaCorrelatorAstron(Config& config, const std::string& un
 
 cudaCorrelatorAstron::~cudaCorrelatorAstron() {}
 
-cudaEvent_t cudaCorrelatorAstron::execute(cudaPipelineState&, const std::vector<cudaEvent_t>&) {
+cudaEvent_t cudaCorrelatorAstron::execute(cudaPipelineState&,
+                                          const std::vector<cudaEvent_t>& pre_events) {
     pre_execute();
 
     size_t input_frame_len = (size_t)_num_elements * _num_local_freq * _samples_per_data_set;
@@ -96,6 +98,11 @@ cudaEvent_t cudaCorrelatorAstron::execute(cudaPipelineState&, const std::vector<
                         * _num_data_sets * sizeof(int32_t);
     void* output_memory = device.get_gpu_memory_array(_gpu_mem_correlation_matrix, gpu_frame_id,
                                                       _gpu_buffer_depth, output_len);
+
+    if (pre_events[cuda_stream_id]) {
+        CHECK_CUDA_ERROR(
+            cudaStreamWaitEvent(device.getStream(cuda_stream_id), pre_events[cuda_stream_id], 0));
+    }
 
     record_start_event();
 
@@ -117,9 +124,9 @@ cudaEvent_t cudaCorrelatorAstron::execute(cudaPipelineState&, const std::vector<
     err = cuLaunchKernel(device.runtime_kernels["correlate"], num_thread_blocks, _num_local_freq, 1,
                          32, 2, 2, 0, device.getStream(cuda_stream_id), parameters, NULL);
     if (err != CUDA_SUCCESS) {
-        const char* errStr;
+        const char* errStr = "unknown";
         cuGetErrorString(err, &errStr);
-        INFO("ERROR IN cuLaunchKernel: {}", errStr);
+        FATAL_ERROR("cudaCorrelatorAstron: cuLaunchKernel failed: {}", errStr);
     }
 
     return record_end_event();

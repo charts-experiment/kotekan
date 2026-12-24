@@ -137,7 +137,8 @@ cudaVisibilityCalibrator::~cudaVisibilityCalibrator() {
         cudaFree(_d_calibration);
 }
 
-cudaEvent_t cudaVisibilityCalibrator::execute(cudaPipelineState&, const std::vector<cudaEvent_t>&) {
+cudaEvent_t cudaVisibilityCalibrator::execute(cudaPipelineState&,
+                                              const std::vector<cudaEvent_t>& pre_events) {
     pre_execute();
 
     const size_t frame_len = _num_visibilities * 2 * sizeof(int32_t);
@@ -149,11 +150,17 @@ cudaEvent_t cudaVisibilityCalibrator::execute(cudaPipelineState&, const std::vec
         output = device.get_gpu_memory_array(_gpu_mem_calibrated_out, gpu_frame_id,
                                              _gpu_buffer_depth, frame_len);
 
+    if (pre_events[cuda_stream_id]) {
+        CHECK_CUDA_ERROR(
+            cudaStreamWaitEvent(device.getStream(cuda_stream_id), pre_events[cuda_stream_id], 0));
+    }
+
     record_start_event();
     if (_d_calibration) {
         launch_apply_visibility_calibration(static_cast<int32_t*>(correlation),
                                             static_cast<int32_t*>(output), _d_calibration,
                                             _num_visibilities, device.getStream(cuda_stream_id));
+        CHECK_CUDA_ERROR(cudaGetLastError());
     } else if (output != correlation) {
         CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(output, correlation, frame_len,
                                                 cudaMemcpyDeviceToDevice,

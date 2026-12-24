@@ -50,39 +50,75 @@ __device__ __forceinline__ float2 c_mul(float2 a, float2 b) {
     return make_float2(fmaf(a.x, b.x, -a.y * b.y), fmaf(a.x, b.y, a.y * b.x));
 }
 
-__device__ __forceinline__ void fft16_forward_in_reg(float2 x[16]) {
-    constexpr int perm[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
-    float2 t[16];
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        t[i] = x[perm[i]];
-    }
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        x[i] = t[i];
-    }
+__device__ __forceinline__ void radix4_fwd(float2& a, float2& b, float2& c, float2& d) {
+    const float2 t0 = make_float2(a.x + c.x, a.y + c.y);
+    const float2 t1 = make_float2(a.x - c.x, a.y - c.y);
+    const float2 t2 = make_float2(b.x + d.x, b.y + d.y);
+    const float2 t3 = make_float2(b.x - d.x, b.y - d.y);
+    a = make_float2(t0.x + t2.x, t0.y + t2.y);
+    c = make_float2(t0.x - t2.x, t0.y - t2.y);
+    // Multiply t3 by -i: (-i)*(x + i y) = y - i x
+    b = make_float2(t1.x + t3.y, t1.y - t3.x);
+    d = make_float2(t1.x - t3.y, t1.y + t3.x);
+}
 
-    constexpr float TWO_PI_F = 6.2831853071795864769f;
-    #pragma unroll
-    for (int len = 2; len <= 16; len <<= 1) {
-        const int half_len = len >> 1;
-        const float base_ang = -TWO_PI_F / static_cast<float>(len);
-        for (int i = 0; i < 16; i += len) {
-            for (int j = 0; j < half_len; ++j) {
-                float s, c;
-                __sincosf(base_ang * static_cast<float>(j), &s, &c);
-                const float2 w = make_float2(c, s);
-                const float2 u = x[i + j];
-                const float2 v = c_mul(x[i + j + half_len], w);
-                x[i + j] = make_float2(u.x + v.x, u.y + v.y);
-                x[i + j + half_len] = make_float2(u.x - v.x, u.y - v.y);
-            }
-        }
-    }
+// Exact compile-time radix-4 x radix-4 forward 16-pt DFT (zero SFU __sincosf calls).
+__device__ __forceinline__ void fft16_forward_in_reg(float2 x[16]) {
+    constexpr float C1 = 0.92387953251128675613f; // cos(pi/8)
+    constexpr float S1 = 0.38268343236508977173f; // sin(pi/8)
+    constexpr float C2 = 0.70710678118654752440f; // cos(pi/4) = sin(pi/4)
+
+    // Stage 1: four stride-4 radix-4 butterflies
+    radix4_fwd(x[0], x[4], x[8], x[12]);
+    radix4_fwd(x[1], x[5], x[9], x[13]);
+    radix4_fwd(x[2], x[6], x[10], x[14]);
+    radix4_fwd(x[3], x[7], x[11], x[15]);
+
+    // Inter-stage twiddles W_16^(n0 * k1) = exp(-i * 2*pi * n0 * k1 / 16)
+    // n0 = 1: k1 = 1, 2, 3 -> m = 1, 2, 3
+    x[5] = c_mul(x[5], make_float2(C1, -S1));
+    x[9] = c_mul(x[9], make_float2(C2, -C2));
+    x[13] = c_mul(x[13], make_float2(S1, -C1));
+    // n0 = 2: k1 = 1, 2, 3 -> m = 2, 4 (-i), 6
+    x[6] = c_mul(x[6], make_float2(C2, -C2));
+    x[10] = make_float2(x[10].y, -x[10].x);
+    x[14] = c_mul(x[14], make_float2(-C2, -C2));
+    // n0 = 3: k1 = 1, 2, 3 -> m = 3, 6, 9
+    x[7] = c_mul(x[7], make_float2(S1, -C1));
+    x[11] = c_mul(x[11], make_float2(-C2, -C2));
+    x[15] = c_mul(x[15], make_float2(-C1, S1));
+
+    // Stage 2: four contiguous radix-4 butterflies; result lands at X[4*k0 + k1]
+    float2 r0 = x[0], r1 = x[1], r2 = x[2], r3 = x[3];
+    radix4_fwd(r0, r1, r2, r3);
+    float2 r4 = x[4], r5 = x[5], r6 = x[6], r7 = x[7];
+    radix4_fwd(r4, r5, r6, r7);
+    float2 r8 = x[8], r9 = x[9], r10 = x[10], r11 = x[11];
+    radix4_fwd(r8, r9, r10, r11);
+    float2 r12 = x[12], r13 = x[13], r14 = x[14], r15 = x[15];
+    radix4_fwd(r12, r13, r14, r15);
+
+    x[0] = r0;
+    x[1] = r4;
+    x[2] = r8;
+    x[3] = r12;
+    x[4] = r1;
+    x[5] = r5;
+    x[6] = r9;
+    x[7] = r13;
+    x[8] = r2;
+    x[9] = r6;
+    x[10] = r10;
+    x[11] = r14;
+    x[12] = r3;
+    x[13] = r7;
+    x[14] = r11;
+    x[15] = r15;
 }
 
 template <bool HANN_WINDOW, bool WRITE_VOLTAGES, bool WRITE_POWER>
-__global__ void beam_upchannelize_16pt_kernel(const float2* __restrict__ d_formed_beams,
+__global__ void __launch_bounds__(128, 4)
+beam_upchannelize_16pt_kernel(const float2* __restrict__ d_formed_beams,
                                               float2* __restrict__ d_upchan_beams,
                                               float* __restrict__ d_upchan_power,
                                               const std::size_t n_time_out,

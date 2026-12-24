@@ -168,9 +168,12 @@ void chartsAccumulate::main_thread() {
                     float_accumulation[i] += static_cast<double>(input[i]);
             }
         } else {
+            // Up to INT32_MAX frames of int32_t values cannot overflow int64_t
+            // (|sum| <= (2^31 - 1) * 2^31 < 2^62 < INT64_MAX); exact int32_t range is checked
+            // on output, allowing SIMD vectorization of the accumulation loop.
             const auto* input = reinterpret_cast<const int32_t*>(in_frame);
             for (std::size_t i = 0; i < _num_values; ++i)
-                add_checked(accumulation[i], input[i]);
+                accumulation[i] += static_cast<int64_t>(input[i]);
         }
 
         if (input_metadata->has_lost_timesamples())

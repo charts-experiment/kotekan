@@ -34,6 +34,7 @@ public:
 
     struct StatusSnapshot {
         double freq_start_hz = 0.0;
+        double delta_freq_hz = 0.0;
         int num_local_freq = 0;
         std::uint64_t update_count = 0;
         double last_solve_ms = 0.0;

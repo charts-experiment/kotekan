@@ -5,6 +5,9 @@
 #include <cmath>
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
+#include <map>
+#include <mutex>
+#include <utility>
 
 namespace kotekan {
 
@@ -60,27 +63,97 @@ __device__ __forceinline__ std::uint8_t pack_int4x2_rfi_fmt(int re, int im) {
     }
 }
 
-__device__ __forceinline__ float device_median_small(float* buf, int n) {
-    if (n <= 0)
+__device__ __forceinline__ unsigned int warp_sum_u32(unsigned int v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    return __reduce_add_sync(0xFFFFFFFFu, v);
+#else
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFu, v, offset);
+    }
+    return v;
+#endif
+}
+
+__device__ __forceinline__ unsigned int warp_or_u32(unsigned int v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    return __reduce_or_sync(0xFFFFFFFFu, v);
+#else
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v |= __shfl_xor_sync(0xFFFFFFFFu, v, offset);
+    }
+    return v;
+#endif
+}
+
+// Warp-parallel exact bitonic median for 1 <= n <= 128 in shared memory (zero stack spills).
+// All 32 lanes of the warp must call this function uniformly with the same n and s_buf.
+__device__ __forceinline__ float warp_bitonic_median(float* s_buf, int n, unsigned int lane) {
+    if (n <= 0) {
         return 0.0f;
-    for (int i = 1; i < n; ++i) {
-        float key = buf[i];
-        int j = i - 1;
-        while (j >= 0 && buf[j] > key) {
-            buf[j + 1] = buf[j];
-            --j;
+    }
+    const float inf_val = __int_as_float(0x7F800000);
+    if (n <= 32) {
+        float v = (static_cast<int>(lane) < n) ? s_buf[lane] : inf_val;
+        #pragma unroll
+        for (int k = 2; k <= 32; k <<= 1) {
+            #pragma unroll
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                const float other = __shfl_xor_sync(0xFFFFFFFFu, v, j);
+                const bool asc = ((lane & static_cast<unsigned int>(k)) == 0U);
+                const bool lo = ((lane & static_cast<unsigned int>(j)) == 0U);
+                const bool take = lo ? (asc ? (v > other) : (v < other))
+                                     : (asc ? (v < other) : (v > other));
+                if (take) {
+                    v = other;
+                }
+            }
         }
-        buf[j + 1] = key;
+        const int mid = n >> 1;
+        const float hi = __shfl_sync(0xFFFFFFFFu, v, mid);
+        if (n & 1) {
+            return hi;
+        }
+        const float lo_v = __shfl_sync(0xFFFFFFFFu, v, mid - 1);
+        return 0.5f * (lo_v + hi);
     }
+
+    const int N = (n <= 64) ? 64 : 128;
+    for (int i = static_cast<int>(lane) + n; i < N; i += 32) {
+        s_buf[i] = inf_val;
+    }
+    __syncwarp();
+
+    const int half_n = N >> 1; // 32 or 64
+    for (int k = 2; k <= N; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int lo_mask = j - 1;
+            for (int p = static_cast<int>(lane); p < half_n; p += 32) {
+                const int idx = ((p & ~lo_mask) << 1) | (p & lo_mask);
+                const int ixj = idx | j;
+                const float a = s_buf[idx];
+                const float b = s_buf[ixj];
+                const bool asc = ((idx & k) == 0);
+                if (asc ? (a > b) : (a < b)) {
+                    s_buf[idx] = b;
+                    s_buf[ixj] = a;
+                }
+            }
+            __syncwarp();
+        }
+    }
+
+    const int mid = n >> 1;
     if (n & 1) {
-        return buf[n / 2];
+        return s_buf[mid];
     }
-    return 0.5f * (buf[n / 2 - 1] + buf[n / 2]);
+    return 0.5f * (s_buf[mid - 1] + s_buf[mid]);
 }
 
 // ============================================================================
 // Pass 1: Coalesced Per-(Chunk, Freq) Scale-Invariant SK, Power, Saturation,
-//         and Array Autocorrelation Moments (Ravi 2026)
+//         and Exact Integer Array Autocorrelation Moments (Ravi 2026)
 // ============================================================================
 
 template <DirectInputFormat INPUT_FMT>
@@ -111,8 +184,8 @@ __global__ void __launch_bounds__(256, 4) inspect_rfi_chunks_64_kernel(
     __shared__ unsigned int s_p1[8][64];
     __shared__ unsigned long long s_p2[8][64];
     __shared__ unsigned int s_sat[8][64];
-    __shared__ float s_arr_s1[8];
-    __shared__ float s_arr_s2[8];
+    __shared__ unsigned long long s_arr_s1[8];
+    __shared__ unsigned long long s_arr_s2[8];
     __shared__ float s_ant_p[64];
     __shared__ float s_ant_sk[64];
     __shared__ float s_ant_sat[64];
@@ -136,51 +209,73 @@ __global__ void __launch_bounds__(256, 4) inspect_rfi_chunks_64_kernel(
     unsigned int lp1_0 = 0U, lp1_1 = 0U;
     unsigned long long lp2_0 = 0ULL, lp2_1 = 0ULL;
     unsigned int lsat_0 = 0U, lsat_1 = 0U;
-    float warp_arr_s1 = 0.0f;
-    float warp_arr_s2 = 0.0f;
+    unsigned long long warp_arr_s1 = 0ULL;
+    unsigned long long warp_arr_s2 = 0ULL;
 
     const std::size_t t_stride = n_freq * 64ULL;
-    const std::uint8_t* base_f = raw_bytes + f * 64ULL;
+    const std::size_t step_bytes = 8ULL * sample_stride * t_stride;
+    const std::size_t t0 = t_start + static_cast<std::size_t>(warp) * sample_stride;
+    const std::size_t n_iters =
+        (t0 < t_end) ? ((t_end - t0 + 8ULL * sample_stride - 1ULL) / (8ULL * sample_stride)) : 0ULL;
 
-    for (std::size_t t = t_start + static_cast<std::size_t>(warp) * sample_stride; t < t_end;
-         t += 8ULL * sample_stride) {
-        // Coalesced 16-bit load per lane = 64 bytes per warp per spectrum
-        const std::uint16_t pair =
-            __ldg(reinterpret_cast<const std::uint16_t*>(base_f + t * t_stride) + lane);
+    const std::uint8_t* ptr = raw_bytes + t0 * t_stride + f * 64ULL;
 
-        unsigned int p_sample = 0U;
-        if (act0 != 0U) {
-            int re0, im0;
-            decode_int4x2_rfi_fmt<INPUT_FMT>(pair & 0xFFu, re0, im0);
-            const unsigned int p0 = static_cast<unsigned int>(re0 * re0 + im0 * im0);
-            lp1_0 += p0;
-            lp2_0 += static_cast<unsigned long long>(p0) * static_cast<unsigned long long>(p0);
-            if (re0 <= -7 || re0 >= 7 || im0 <= -7 || im0 >= 7) {
-                lsat_0++;
+    // Accumulate p^2 in 32-bit registers in chunks of <= 131072 iterations (max p^2 = 16384;
+    // 131072 * 16384 = 2^31 < UINT32_MAX), flushing to 64-bit between chunks.
+    std::size_t rem = n_iters;
+    while (rem > 0) {
+        const std::size_t blk_iters = (rem < 131072U) ? rem : 131072U;
+        unsigned int c_p2_0 = 0U;
+        unsigned int c_p2_1 = 0U;
+
+        auto process_pair = [&](std::uint16_t pair) {
+            unsigned int p_sample = 0U;
+            if (act0 != 0U) {
+                int re0, im0;
+                decode_int4x2_rfi_fmt<INPUT_FMT>(pair & 0xFFu, re0, im0);
+                const unsigned int p0 = static_cast<unsigned int>(re0 * re0 + im0 * im0);
+                lp1_0 += p0;
+                c_p2_0 += p0 * p0;
+                lsat_0 += static_cast<unsigned int>((re0 <= -7) | (re0 >= 7) | (im0 <= -7) | (im0 >= 7));
+                p_sample += p0;
             }
-            p_sample += p0;
-        }
-        if (act1 != 0U) {
-            int re1, im1;
-            decode_int4x2_rfi_fmt<INPUT_FMT>((pair >> 8) & 0xFFu, re1, im1);
-            const unsigned int p1 = static_cast<unsigned int>(re1 * re1 + im1 * im1);
-            lp1_1 += p1;
-            lp2_1 += static_cast<unsigned long long>(p1) * static_cast<unsigned long long>(p1);
-            if (re1 <= -7 || re1 >= 7 || im1 <= -7 || im1 >= 7) {
-                lsat_1++;
+            if (act1 != 0U) {
+                int re1, im1;
+                decode_int4x2_rfi_fmt<INPUT_FMT>((pair >> 8) & 0xFFu, re1, im1);
+                const unsigned int p1 = static_cast<unsigned int>(re1 * re1 + im1 * im1);
+                lp1_1 += p1;
+                c_p2_1 += p1 * p1;
+                lsat_1 += static_cast<unsigned int>((re1 <= -7) | (re1 >= 7) | (im1 <= -7) | (im1 >= 7));
+                p_sample += p1;
             }
-            p_sample += p1;
+            const unsigned int p_arr_t = warp_sum_u32(p_sample);
+            if (lane == 0U) {
+                const unsigned long long pa = static_cast<unsigned long long>(p_arr_t);
+                warp_arr_s1 += pa;
+                warp_arr_s2 += pa * pa;
+            }
+        };
+
+        std::size_t k = 0;
+        for (; k + 2 <= blk_iters; k += 2) {
+            const std::uint16_t pair0 =
+                __ldg(reinterpret_cast<const std::uint16_t*>(ptr) + lane);
+            const std::uint16_t pair1 =
+                __ldg(reinterpret_cast<const std::uint16_t*>(ptr + step_bytes) + lane);
+            ptr += step_bytes * 2;
+            process_pair(pair0);
+            process_pair(pair1);
+        }
+        if (k < blk_iters) {
+            const std::uint16_t pair0 =
+                __ldg(reinterpret_cast<const std::uint16_t*>(ptr) + lane);
+            ptr += step_bytes;
+            process_pair(pair0);
         }
 
-        float p_arr_t = static_cast<float>(p_sample);
-        #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            p_arr_t += __shfl_down_sync(0xFFFFFFFFu, p_arr_t, offset);
-        }
-        if (lane == 0U) {
-            warp_arr_s1 += p_arr_t;
-            warp_arr_s2 += p_arr_t * p_arr_t;
-        }
+        lp2_0 += static_cast<unsigned long long>(c_p2_0);
+        lp2_1 += static_cast<unsigned long long>(c_p2_1);
+        rem -= blk_iters;
     }
 
     s_p1[warp][2U * lane] = lp1_0;
@@ -270,8 +365,8 @@ __global__ void __launch_bounds__(256, 4) inspect_rfi_chunks_64_kernel(
             }
 
             if (d_chunk_arr_s1 != nullptr || d_chunk_arr_s2 != nullptr || d_chunk_neff != nullptr) {
-                float tot_s1 = 0.0f;
-                float tot_s2 = 0.0f;
+                unsigned long long tot_s1 = 0ULL;
+                unsigned long long tot_s2 = 0ULL;
                 #pragma unroll
                 for (int w = 0; w < 8; ++w) {
                     tot_s1 += s_arr_s1[w];
@@ -279,9 +374,9 @@ __global__ void __launch_bounds__(256, 4) inspect_rfi_chunks_64_kernel(
                 }
                 const float neff = (p_sq_sum > 0.0f) ? ((p_sum * p_sum) / p_sq_sum) : 1.0f;
                 if (d_chunk_arr_s1 != nullptr)
-                    d_chunk_arr_s1[out_idx] = tot_s1;
+                    d_chunk_arr_s1[out_idx] = static_cast<float>(tot_s1);
                 if (d_chunk_arr_s2 != nullptr)
-                    d_chunk_arr_s2[out_idx] = tot_s2;
+                    d_chunk_arr_s2[out_idx] = static_cast<float>(tot_s2);
                 if (d_chunk_neff != nullptr)
                     d_chunk_neff[out_idx] = neff;
             }
@@ -433,19 +528,134 @@ __global__ void __launch_bounds__(256, 4) inspect_rfi_chunks_generic_kernel(
 }
 
 // ============================================================================
-// Pass 2: Fused Literature-Backed RFI Flag Evaluation
-//   - Temporal MAD + EMA baseline + outlier-rejected passband MAD
-//   - Scale-invariant SK + Ravi (2026) Multi-Depth Array Autocorrelation SK
-//   - Ravi (2026) FRB-guarded Array-Burst EMA (~30 s) + Persistence Lock
-//   - Stage 2 -> Stage 4 spatial-managed channel handoff + valid sample counts
+// Pass 2: Multi-Block Warp-Per-Channel RFI Flag Evaluation (Zero Stack Spills,
+//         Race-Free Shoulder/Persistence Ordering, Exact Partial-Chunk SK)
 // ============================================================================
 
 constexpr int MAX_STACK_CHUNKS = 128;
-constexpr int MAX_SHARED_FREQ = 768;
 constexpr int MAX_FREQ_WINDOW = 65;
+constexpr int EVAL_WARPS_PER_BLOCK = 4;
+
+constexpr std::uint8_t CHAN_FLAG_EDGE = 1U << 0;
+constexpr std::uint8_t CHAN_FLAG_EXEMPT = 1U << 1;
+constexpr std::uint8_t CHAN_FLAG_SPATIAL = 1U << 2;
+constexpr std::uint8_t CHAN_FLAG_NOTCHED = 1U << 3;
+
+struct RfiEvalScratchView {
+    float* chan_med;
+    float* chan_mad;
+    float* chan_med_sk;
+    float* chan_mad_sk;
+    float* chan_local_med;
+    float* chan_local_mad;
+    float* chan_ema_norm;
+    float* chan_ref_med;
+    float* chan_burst_sigma;
+    float* chan_freq_z;
+    std::uint32_t* chan_ext_bits;
+    std::uint8_t* chan_flags;
+    float* chunk_band_pwr;
+    unsigned int* chunk_occ;
+    std::uint8_t* chunk_array_burst;
+    unsigned int* active_freq_count;
+    int* any_array_burst;
+    std::uint8_t* shoulder_mask;
+};
+
+struct RfiEvalScratchAlloc {
+    void* base = nullptr;
+    std::size_t cap_bytes = 0;
+    std::size_t cap_freq = 0;
+    std::size_t cap_cells = 0;
+};
+
+std::size_t align_up_256(std::size_t n) {
+    return (n + 255U) & ~static_cast<std::size_t>(255U);
+}
+
+RfiEvalScratchView get_eval_scratch(cudaStream_t stream, std::size_t n_freq, std::size_t n_chunks) {
+    static std::mutex s_mu;
+    static std::map<std::pair<int, cudaStream_t>, RfiEvalScratchAlloc> s_pool;
+
+    int dev = 0;
+    cudaGetDevice(&dev);
+
+    const std::size_t nc = std::min<std::size_t>(n_chunks, MAX_STACK_CHUNKS);
+    const std::size_t cells = n_chunks * n_freq;
+
+    const std::size_t off_chan_med = 0;
+    const std::size_t f_bytes = align_up_256(n_freq * sizeof(float));
+    const std::size_t u32_f_bytes = align_up_256(n_freq * sizeof(std::uint32_t));
+    const std::size_t u8_f_bytes = align_up_256(n_freq * sizeof(std::uint8_t));
+    const std::size_t c_f_bytes = align_up_256(nc * sizeof(float));
+    const std::size_t c_u32_bytes = align_up_256(nc * sizeof(unsigned int));
+    const std::size_t c_u8_bytes = align_up_256(nc * sizeof(std::uint8_t));
+    const std::size_t cell_bytes = align_up_256(cells * sizeof(std::uint8_t));
+
+    const std::size_t total_bytes =
+        10U * f_bytes + u32_f_bytes + u8_f_bytes + c_f_bytes + c_u32_bytes + c_u8_bytes + 512U
+        + cell_bytes;
+
+    void* ptr = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(s_mu);
+        auto& entry = s_pool[{dev, stream}];
+        if (entry.base == nullptr || entry.cap_bytes < total_bytes) {
+            if (entry.base != nullptr) {
+                cudaStreamSynchronize(stream);
+                cudaFree(entry.base);
+                entry.base = nullptr;
+                entry.cap_bytes = 0;
+            }
+            CHECK_CUDA_ERROR_NON_OO(cudaMalloc(&entry.base, total_bytes));
+            entry.cap_bytes = total_bytes;
+            entry.cap_freq = n_freq;
+            entry.cap_cells = cells;
+        }
+        ptr = entry.base;
+    }
+
+    auto* base = static_cast<std::uint8_t*>(ptr);
+    std::size_t off = off_chan_med;
+    RfiEvalScratchView v{};
+    auto take_f = [&]() {
+        auto* p = reinterpret_cast<float*>(base + off);
+        off += f_bytes;
+        return p;
+    };
+    v.chan_med = take_f();
+    v.chan_mad = take_f();
+    v.chan_med_sk = take_f();
+    v.chan_mad_sk = take_f();
+    v.chan_local_med = take_f();
+    v.chan_local_mad = take_f();
+    v.chan_ema_norm = take_f();
+    v.chan_ref_med = take_f();
+    v.chan_burst_sigma = take_f();
+    v.chan_freq_z = take_f();
+
+    v.chan_ext_bits = reinterpret_cast<std::uint32_t*>(base + off);
+    off += u32_f_bytes;
+    v.chan_flags = reinterpret_cast<std::uint8_t*>(base + off);
+    off += u8_f_bytes;
+
+    v.chunk_band_pwr = reinterpret_cast<float*>(base + off);
+    off += c_f_bytes;
+    v.chunk_occ = reinterpret_cast<unsigned int*>(base + off);
+    off += c_u32_bytes;
+    v.chunk_array_burst = reinterpret_cast<std::uint8_t*>(base + off);
+    off += c_u8_bytes;
+
+    v.active_freq_count = reinterpret_cast<unsigned int*>(base + off);
+    off += 256U;
+    v.any_array_burst = reinterpret_cast<int*>(base + off);
+    off += 256U;
+    v.shoulder_mask = reinterpret_cast<std::uint8_t*>(base + off);
+    return v;
+}
 
 __device__ __forceinline__ float prewhite_power(float p_val, const float* __restrict__ gains,
-                                              int idx) {
+                                                int idx) {
     if (gains != nullptr) {
         const float g = gains[idx];
         if (g > 0.0f) {
@@ -455,143 +665,186 @@ __device__ __forceinline__ float prewhite_power(float p_val, const float* __rest
     return p_val;
 }
 
-__global__ void __launch_bounds__(512, 2) evaluate_rfi_flags_v2_kernel(
+__device__ __forceinline__ std::size_t chunk_eff_samples(int c, std::size_t n_time,
+                                                         std::size_t chunk_size,
+                                                         std::size_t eff_samples_per_chunk,
+                                                         std::size_t approx_stride) {
+    const std::size_t t_start = static_cast<std::size_t>(c) * chunk_size;
+    if (t_start >= n_time) {
+        return 0U;
+    }
+    const std::size_t t_end = (t_start + chunk_size < n_time) ? (t_start + chunk_size) : n_time;
+    const std::size_t span = t_end - t_start;
+    if (span == chunk_size) {
+        return eff_samples_per_chunk;
+    }
+    return (span + approx_stride - 1U) / approx_stride;
+}
+
+// Pass 2A: Per-channel temporal median & MAD of power and SK (1 warp per frequency channel)
+__global__ void __launch_bounds__(128, 8) rfi_phase_a_kernel(
     const float* __restrict__ d_chunk_power, const float* __restrict__ d_chunk_sk,
-    const float* __restrict__ d_chunk_sat_fraction, const float* __restrict__ d_chunk_arr_s1,
-    const float* __restrict__ d_chunk_arr_s2, const float* __restrict__ d_chunk_neff,
     const std::uint8_t* __restrict__ d_static_notch,
-    const std::uint8_t* __restrict__ d_spatial_managed, const float* __restrict__ d_channel_gains,
-    std::uint8_t* __restrict__ d_chunk_rfi_mask, RfiChannelStats* __restrict__ d_channel_stats,
-    std::uint32_t* __restrict__ d_valid_sample_counts, std::size_t n_time, std::size_t chunk_size,
-    std::size_t n_chunks, std::size_t n_freq, std::size_t eff_samples_per_chunk,
-    float sk_sigma_unit, bool enable_sk, float sk_sigma_thresh, bool enable_multidepth_sk,
-    float multidepth_rho0, bool enable_burst, float burst_sigma_thresh, bool enable_array_burst,
-    float array_burst_sigma_thresh, float array_burst_min_occ, float array_burst_ema_alpha,
-    bool enable_freq_mad, int freq_win_half, float mad_sigma_thresh, bool enable_saturation_check,
-    float sat_fraction_thresh, bool enable_morphology_sir, bool enable_freq_shoulder,
-    int freq_shoulder_half_width, float shoulder_sigma_thresh, int edge_channels_to_ignore,
-    const std::uint8_t* __restrict__ d_exempt_channels, bool enable_persistent_ema,
-    bool enable_ema_freq_prewhite, float ema_alpha, bool enable_persistence_lock,
-    std::uint16_t persist_trigger_frames, std::uint16_t persist_hold_frames,
-    float persist_trigger_frac, RfiPersistentState state) {
+    const std::uint8_t* __restrict__ d_spatial_managed,
+    const std::uint8_t* __restrict__ d_exempt_channels, RfiEvalScratchView sc,
+    std::size_t n_freq, int nc, int edge_channels_to_ignore) {
 
-    __shared__ float s_chan_med[MAX_SHARED_FREQ];
-    __shared__ float s_chan_mad[MAX_SHARED_FREQ];
-    __shared__ float s_chan_med_sk[MAX_SHARED_FREQ];
-    __shared__ float s_chan_mad_sk[MAX_SHARED_FREQ];
-    __shared__ float s_chan_local_med[MAX_SHARED_FREQ];
-    __shared__ float s_chan_local_mad[MAX_SHARED_FREQ];
-    __shared__ float s_chan_ema_norm[MAX_SHARED_FREQ];
-    __shared__ float s_chan_ref_med[MAX_SHARED_FREQ];
-    __shared__ float s_chan_burst_sigma[MAX_SHARED_FREQ];
-    __shared__ float s_chan_freq_z[MAX_SHARED_FREQ];
-    __shared__ std::uint8_t s_chan_exempt[MAX_SHARED_FREQ];
-    __shared__ std::uint8_t s_chan_spatial[MAX_SHARED_FREQ];
-    __shared__ std::uint8_t s_chan_notched[MAX_SHARED_FREQ];
-    __shared__ std::uint8_t s_chan_edge[MAX_SHARED_FREQ];
-    __shared__ std::uint32_t s_chan_ext_bits[MAX_SHARED_FREQ];
+    __shared__ float s_sort[EVAL_WARPS_PER_BLOCK][MAX_STACK_CHUNKS];
 
-    __shared__ float s_chunk_band_pwr[MAX_STACK_CHUNKS];
-    __shared__ unsigned int s_chunk_occ[MAX_STACK_CHUNKS];
-    __shared__ std::uint8_t s_chunk_array_burst[MAX_STACK_CHUNKS];
-    __shared__ unsigned int s_active_freq_count;
-    __shared__ int s_any_array_burst;
+    const unsigned int warp = threadIdx.x >> 5;
+    const unsigned int lane = threadIdx.x & 31U;
 
-    const int n_f = static_cast<int>((n_freq < MAX_SHARED_FREQ) ? n_freq : MAX_SHARED_FREQ);
-    const int nc = static_cast<int>((n_chunks < MAX_STACK_CHUNKS) ? n_chunks : MAX_STACK_CHUNKS);
-
-    if (threadIdx.x == 0) {
-        s_active_freq_count = 0U;
-        s_any_array_burst = 0;
-    }
-    for (int c = static_cast<int>(threadIdx.x); c < nc; c += static_cast<int>(blockDim.x)) {
-        s_chunk_band_pwr[c] = 0.0f;
-        s_chunk_occ[c] = 0U;
-        s_chunk_array_burst[c] = 0U;
+    // Block 0 zeroes per-chunk accumulators before Phase B begins.
+    if (blockIdx.x == 0) {
+        for (int c = static_cast<int>(threadIdx.x); c < nc; c += static_cast<int>(blockDim.x)) {
+            sc.chunk_band_pwr[c] = 0.0f;
+            sc.chunk_occ[c] = 0U;
+            sc.chunk_array_burst[c] = 0U;
+        }
+        if (threadIdx.x == 0) {
+            *sc.active_freq_count = 0U;
+            *sc.any_array_burst = 0;
+        }
     }
 
-    // Phase A: Temporal statistics per frequency channel
-    for (int f = static_cast<int>(threadIdx.x); f < n_f; f += static_cast<int>(blockDim.x)) {
-        float buf[MAX_STACK_CHUNKS];
-        for (int c = 0; c < nc; ++c) {
-            buf[c] = d_chunk_power[static_cast<std::size_t>(c) * n_freq + f];
+    const int f = static_cast<int>(blockIdx.x) * EVAL_WARPS_PER_BLOCK + static_cast<int>(warp);
+    if (f >= static_cast<int>(n_freq)) {
+        return;
+    }
+
+    float* s_buf = s_sort[warp];
+    float p_reg[4];
+    float sk_reg[4];
+
+    for (int i = 0; i < 4; ++i) {
+        const int c = i * 32 + static_cast<int>(lane);
+        if (c < nc) {
+            const std::size_t idx = static_cast<std::size_t>(c) * n_freq + f;
+            const float pv = d_chunk_power[idx];
+            const float sv = d_chunk_sk[idx];
+            p_reg[i] = pv;
+            sk_reg[i] = sv;
+            s_buf[c] = pv;
         }
-        const float med_p = device_median_small(buf, nc);
+    }
+    __syncwarp();
+    const float med_p = warp_bitonic_median(s_buf, nc, lane);
 
-        for (int c = 0; c < nc; ++c) {
-            const float p = d_chunk_power[static_cast<std::size_t>(c) * n_freq + f];
-            buf[c] = fabsf(p - med_p);
+    for (int i = 0; i < 4; ++i) {
+        const int c = i * 32 + static_cast<int>(lane);
+        if (c < nc) {
+            s_buf[c] = fabsf(p_reg[i] - med_p);
         }
-        const float mad_p = 1.4826f * device_median_small(buf, nc);
+    }
+    __syncwarp();
+    const float mad_p = 1.4826f * warp_bitonic_median(s_buf, nc, lane);
 
-        for (int c = 0; c < nc; ++c) {
-            buf[c] = d_chunk_sk[static_cast<std::size_t>(c) * n_freq + f];
+    for (int i = 0; i < 4; ++i) {
+        const int c = i * 32 + static_cast<int>(lane);
+        if (c < nc) {
+            s_buf[c] = sk_reg[i];
         }
-        const float med_sk = device_median_small(buf, nc);
+    }
+    __syncwarp();
+    const float med_sk = warp_bitonic_median(s_buf, nc, lane);
 
-        for (int c = 0; c < nc; ++c) {
-            const float sk = d_chunk_sk[static_cast<std::size_t>(c) * n_freq + f];
-            buf[c] = fabsf(sk - med_sk);
+    for (int i = 0; i < 4; ++i) {
+        const int c = i * 32 + static_cast<int>(lane);
+        if (c < nc) {
+            s_buf[c] = fabsf(sk_reg[i] - med_sk);
         }
-        const float mad_sk = 1.4826f * device_median_small(buf, nc);
+    }
+    __syncwarp();
+    const float mad_sk = 1.4826f * warp_bitonic_median(s_buf, nc, lane);
 
-        s_chan_med[f] = med_p;
-        s_chan_mad[f] = mad_p;
-        s_chan_med_sk[f] = med_sk;
-        s_chan_mad_sk[f] = mad_sk;
-        s_chan_ext_bits[f] = 0U;
+    if (lane == 0U) {
+        sc.chan_med[f] = med_p;
+        sc.chan_mad[f] = mad_p;
+        sc.chan_med_sk[f] = med_sk;
+        sc.chan_mad_sk[f] = mad_sk;
 
+        const int n_f = static_cast<int>(n_freq);
         const bool is_edge = (f < edge_channels_to_ignore) || (f >= n_f - edge_channels_to_ignore);
         const bool is_exempt = (d_exempt_channels != nullptr && d_exempt_channels[f] != 0);
         const bool is_spatial = (d_spatial_managed != nullptr && d_spatial_managed[f] != 0);
         const bool is_notched =
             (!is_spatial) && (d_static_notch != nullptr && d_static_notch[f] != 0);
 
-        s_chan_edge[f] = is_edge ? 1U : 0U;
-        s_chan_exempt[f] = is_exempt ? 1U : 0U;
-        s_chan_spatial[f] = is_spatial ? 1U : 0U;
-        s_chan_notched[f] = is_notched ? 1U : 0U;
-        if (is_spatial) {
-            s_chan_ext_bits[f] |= RFI_EXT_SPATIAL_MANAGED;
-        }
+        std::uint8_t flags = 0U;
+        if (is_edge)
+            flags |= CHAN_FLAG_EDGE;
+        if (is_exempt)
+            flags |= CHAN_FLAG_EXEMPT;
+        if (is_spatial)
+            flags |= CHAN_FLAG_SPATIAL;
+        if (is_notched)
+            flags |= CHAN_FLAG_NOTCHED;
+        sc.chan_flags[f] = flags;
+        sc.chan_ext_bits[f] = is_spatial ? RFI_EXT_SPATIAL_MANAGED : 0U;
     }
-    __syncthreads();
+}
 
-    // Phase B: Passband MAD, SK, Multi-Depth Array SK, Temporal Burst, Saturation & SIR
-    const bool has_arr_moments =
-        (d_chunk_arr_s1 != nullptr && d_chunk_arr_s2 != nullptr && d_chunk_neff != nullptr);
+// Pass 2B: Passband MAD, SK, Multi-Depth Array SK, Temporal Burst, Saturation & SIR
+__global__ void __launch_bounds__(128, 6) rfi_phase_b_kernel(
+    const float* __restrict__ d_chunk_power, const float* __restrict__ d_chunk_sk,
+    const float* __restrict__ d_chunk_sat_fraction, const float* __restrict__ d_chunk_arr_s1,
+    const float* __restrict__ d_chunk_arr_s2, const float* __restrict__ d_chunk_neff,
+    const float* __restrict__ d_channel_gains, std::uint8_t* __restrict__ d_chunk_rfi_mask,
+    RfiEvalScratchView sc, std::size_t n_time, std::size_t chunk_size, std::size_t n_chunks,
+    std::size_t n_freq, int nc, std::size_t eff_samples_per_chunk, std::size_t approx_stride,
+    float sk_sigma_unit, bool enable_sk, float sk_sigma_thresh, bool enable_multidepth_sk,
+    float multidepth_rho0, bool enable_burst, float burst_sigma_thresh, bool enable_freq_mad,
+    int freq_win_half, float mad_sigma_thresh, bool enable_saturation_check,
+    float sat_fraction_thresh, bool enable_morphology_sir, bool enable_persistent_ema,
+    bool enable_ema_freq_prewhite, RfiPersistentState state) {
 
-    for (int f = static_cast<int>(threadIdx.x); f < n_f; f += static_cast<int>(blockDim.x)) {
-        const float chan_med_p = s_chan_med[f];
-        const bool is_edge = (s_chan_edge[f] != 0U);
-        const bool is_exempt = (s_chan_exempt[f] != 0U);
-        const bool is_spatial = (s_chan_spatial[f] != 0U);
-        const bool is_static_notch = (s_chan_notched[f] != 0U);
+    __shared__ float s_sort[EVAL_WARPS_PER_BLOCK][MAX_STACK_CHUNKS];
+    __shared__ float s_orig[EVAL_WARPS_PER_BLOCK][MAX_FREQ_WINDOW];
+    __shared__ float s_aux[EVAL_WARPS_PER_BLOCK][MAX_FREQ_WINDOW];
+    __shared__ float s_ema[EVAL_WARPS_PER_BLOCK][MAX_FREQ_WINDOW];
+    __shared__ std::uint8_t s_sir_mask[EVAL_WARPS_PER_BLOCK][MAX_STACK_CHUNKS];
 
-        float freq_z = 0.0f;
-        bool is_freq_mad_outlier = false;
-        float local_sk_center = 1.0f;
-        float local_med = 0.0f;
-        float local_mad = 0.0f;
-        float ema_norm_f = 1.0f;
+    const unsigned int warp = threadIdx.x >> 5;
+    const unsigned int lane = threadIdx.x & 31U;
+    const int n_f = static_cast<int>(n_freq);
+    const int f = static_cast<int>(blockIdx.x) * EVAL_WARPS_PER_BLOCK + static_cast<int>(warp);
+    if (f >= n_f) {
+        return;
+    }
 
-        if (n_f >= 5 && !is_edge) {
-            float win_buf[MAX_FREQ_WINDOW];
-            float p_orig[MAX_FREQ_WINDOW];
-            float sk_win_buf[MAX_FREQ_WINDOW];
-            float pw_ema_win[MAX_FREQ_WINDOW];
-            float ema_valid_buf[MAX_FREQ_WINDOW];
-            int half_w = freq_win_half;
-            if (2 * half_w + 1 > MAX_FREQ_WINDOW)
-                half_w = (MAX_FREQ_WINDOW - 1) / 2;
-            const int target_n = min(2 * half_w + 1, MAX_FREQ_WINDOW);
-            const bool try_ema_prewhite =
-                enable_ema_freq_prewhite && enable_persistent_ema && (state.d_ema_power != nullptr);
+    float* s_buf = s_sort[warp];
+    float* p_orig = s_orig[warp];
+    float* sk_win = s_aux[warp];
+    float* pw_ema = s_ema[warp];
 
-            // Exclude static-notched and spatial-managed channels from the clean passband baseline
+    const std::uint8_t flags = sc.chan_flags[f];
+    const bool is_edge = (flags & CHAN_FLAG_EDGE) != 0U;
+    const bool is_exempt = (flags & CHAN_FLAG_EXEMPT) != 0U;
+    const bool is_spatial = (flags & CHAN_FLAG_SPATIAL) != 0U;
+    const bool is_static_notch = (flags & CHAN_FLAG_NOTCHED) != 0U;
+    const float chan_med_p = sc.chan_med[f];
+    const float chan_mad_p = sc.chan_mad[f];
+    const float chan_mad_sk = sc.chan_mad_sk[f];
+
+    float freq_z = 0.0f;
+    bool is_freq_mad_outlier = false;
+    float local_sk_center = 1.0f;
+    float local_med = 0.0f;
+    float local_mad = 0.0f;
+    float ema_norm_f = 1.0f;
+
+    if (n_f >= 5 && !is_edge) {
+        int half_w = freq_win_half;
+        if (2 * half_w + 1 > MAX_FREQ_WINDOW)
+            half_w = (MAX_FREQ_WINDOW - 1) / 2;
+        const int target_n = min(2 * half_w + 1, MAX_FREQ_WINDOW);
+        const bool try_ema_prewhite =
+            enable_ema_freq_prewhite && enable_persistent_ema && (state.d_ema_power != nullptr);
+
+        int count = 0;
+        int ema_valid_count = 0;
+        if (lane == 0U) {
             bool skip_special = true;
-            int count = 0;
-            int ema_valid_count = 0;
             for (int pass = 0; pass < 2; ++pass) {
                 count = 0;
                 ema_valid_count = 0;
@@ -602,23 +855,24 @@ __global__ void __launch_bounds__(512, 2) evaluate_rfi_flags_v2_kernel(
                         const int idx = f + offsets[k];
                         if (idx < 0 || idx >= n_f)
                             continue;
-                        if (skip_special && (s_chan_notched[idx] != 0U || s_chan_spatial[idx] != 0U))
+                        const std::uint8_t fl_i = sc.chan_flags[idx];
+                        if (skip_special
+                            && ((fl_i & (CHAN_FLAG_NOTCHED | CHAN_FLAG_SPATIAL)) != 0U))
                             continue;
-                        const float pw = prewhite_power(s_chan_med[idx], d_channel_gains, idx);
+                        const float pw = prewhite_power(sc.chan_med[idx], d_channel_gains, idx);
                         p_orig[count] = pw;
-                        win_buf[count] = pw;
-                        sk_win_buf[count] = s_chan_med_sk[idx];
-                        float pw_ema = 0.0f;
+                        sk_win[count] = sc.chan_med_sk[idx];
+                        float pwe = 0.0f;
                         if (try_ema_prewhite) {
                             const float raw_ema = state.d_ema_power[idx];
                             if (raw_ema > 0.0f) {
-                                pw_ema = prewhite_power(raw_ema, d_channel_gains, idx);
-                                if (pw_ema > 0.0f) {
-                                    ema_valid_buf[ema_valid_count++] = pw_ema;
+                                pwe = prewhite_power(raw_ema, d_channel_gains, idx);
+                                if (pwe > 0.0f) {
+                                    s_buf[ema_valid_count++] = pwe;
                                 }
                             }
                         }
-                        pw_ema_win[count] = pw_ema;
+                        pw_ema[count] = pwe;
                         count++;
                     }
                 }
@@ -626,274 +880,370 @@ __global__ void __launch_bounds__(512, 2) evaluate_rfi_flags_v2_kernel(
                     break;
                 skip_special = false;
             }
+        }
+        count = __shfl_sync(0xFFFFFFFFu, count, 0);
+        ema_valid_count = __shfl_sync(0xFFFFFFFFu, ema_valid_count, 0);
+        __syncwarp();
 
-            if (try_ema_prewhite && ema_valid_count >= 3) {
-                const float ema_ref_med = device_median_small(ema_valid_buf, ema_valid_count);
-                if (ema_ref_med > 0.0f) {
-                    for (int i = 0; i < count; ++i) {
-                        const float norm_i = (pw_ema_win[i] > 0.0f) ? pw_ema_win[i] : ema_ref_med;
-                        p_orig[i] /= norm_i;
-                        win_buf[i] = p_orig[i];
-                    }
-                    const float raw_ema_f = state.d_ema_power[f];
-                    const float pw_ema_f =
-                        (raw_ema_f > 0.0f) ? prewhite_power(raw_ema_f, d_channel_gains, f) : 0.0f;
-                    ema_norm_f = (pw_ema_f > 0.0f) ? pw_ema_f : ema_ref_med;
+        if (try_ema_prewhite && ema_valid_count >= 3) {
+            const float ema_ref_med = warp_bitonic_median(s_buf, ema_valid_count, lane);
+            if (ema_ref_med > 0.0f) {
+                for (int i = static_cast<int>(lane); i < count; i += 32) {
+                    const float norm_i = (pw_ema[i] > 0.0f) ? pw_ema[i] : ema_ref_med;
+                    p_orig[i] /= norm_i;
                 }
+                __syncwarp();
+                const float raw_ema_f = state.d_ema_power[f];
+                const float pw_ema_f =
+                    (raw_ema_f > 0.0f) ? prewhite_power(raw_ema_f, d_channel_gains, f) : 0.0f;
+                ema_norm_f = (pw_ema_f > 0.0f) ? pw_ema_f : ema_ref_med;
             }
-            const float prelim_med = device_median_small(win_buf, count);
-            const float raw_sk_med = device_median_small(sk_win_buf, count);
-            if (raw_sk_med > 0.70f && raw_sk_med < 1.30f) {
-                local_sk_center = raw_sk_med;
-            }
+        }
 
-            for (int i = 0; i < count; ++i) {
-                win_buf[i] = fabsf(p_orig[i] - prelim_med);
-            }
-            const float prelim_mad = 1.4826f * device_median_small(win_buf, count);
+        for (int i = static_cast<int>(lane); i < count; i += 32) {
+            s_buf[i] = p_orig[i];
+        }
+        __syncwarp();
+        const float prelim_med = warp_bitonic_median(s_buf, count, lane);
 
-            const float mad_cutoff = 4.0f * fmaxf(prelim_mad, 0.05f * prelim_med);
-            int inlier_count = 0;
+        for (int i = static_cast<int>(lane); i < count; i += 32) {
+            s_buf[i] = sk_win[i];
+        }
+        __syncwarp();
+        const float raw_sk_med = warp_bitonic_median(s_buf, count, lane);
+        if (raw_sk_med > 0.70f && raw_sk_med < 1.30f) {
+            local_sk_center = raw_sk_med;
+        }
+
+        for (int i = static_cast<int>(lane); i < count; i += 32) {
+            s_buf[i] = fabsf(p_orig[i] - prelim_med);
+        }
+        __syncwarp();
+        const float prelim_mad = 1.4826f * warp_bitonic_median(s_buf, count, lane);
+
+        const float mad_cutoff = 4.0f * fmaxf(prelim_mad, 0.05f * prelim_med);
+        int inlier_count = 0;
+        if (lane == 0U) {
             for (int i = 0; i < count; ++i) {
                 if (fabsf(p_orig[i] - prelim_med) < mad_cutoff) {
-                    const float p_inlier = p_orig[i];
-                    p_orig[inlier_count] = p_inlier;
-                    win_buf[inlier_count] = p_inlier;
+                    const float pi = p_orig[i];
+                    p_orig[inlier_count] = pi;
+                    s_buf[inlier_count] = pi;
                     inlier_count++;
                 }
             }
-            if (inlier_count >= 3) {
-                local_med = device_median_small(win_buf, inlier_count);
-                for (int i = 0; i < inlier_count; ++i) {
-                    win_buf[i] = fabsf(p_orig[i] - local_med);
-                }
-                local_mad = 1.4826f * device_median_small(win_buf, inlier_count);
-            } else {
-                local_med = prelim_med;
-                local_mad = prelim_mad;
-            }
-            const float eff_sigma = fmaxf(local_mad, 0.05f * fmaxf(local_med, 1.0e-3f));
-            const float p_target = prewhite_power(chan_med_p, d_channel_gains, f) / ema_norm_f;
-            freq_z = (p_target - local_med) / eff_sigma;
-            if (enable_freq_mad && freq_z >= mad_sigma_thresh) {
-                is_freq_mad_outlier = true;
-            }
         }
-        s_chan_ema_norm[f] = ema_norm_f;
+        inlier_count = __shfl_sync(0xFFFFFFFFu, inlier_count, 0);
+        __syncwarp();
 
-        const float eff_sk_unit = fmaxf(sk_sigma_unit, fmaxf(s_chan_mad_sk[f], 0.025f));
-        const float sk_half_width = sk_sigma_thresh * eff_sk_unit;
-        const float sk_hi = local_sk_center + sk_half_width;
-        const float sk_lo = fmaxf(0.05f, local_sk_center - sk_half_width);
+        if (inlier_count >= 3) {
+            local_med = warp_bitonic_median(s_buf, inlier_count, lane);
+            for (int i = static_cast<int>(lane); i < inlier_count; i += 32) {
+                s_buf[i] = fabsf(p_orig[i] - local_med);
+            }
+            __syncwarp();
+            local_mad = 1.4826f * warp_bitonic_median(s_buf, inlier_count, lane);
+        } else {
+            local_med = prelim_med;
+            local_mad = prelim_mad;
+        }
 
-        const float ema_p = (state.d_ema_power != nullptr) ? state.d_ema_power[f] : 0.0f;
-        const float ema_mad = (state.d_ema_mad != nullptr) ? state.d_ema_mad[f] : 0.0f;
-        const bool use_ema =
-            enable_persistent_ema && (state.d_ema_power != nullptr) && !is_exempt && (ema_p > 0.0f);
-        const float ref_med_p = use_ema ? fminf(chan_med_p, ema_p) : chan_med_p;
-        const float ref_mad_p =
-            (use_ema && ema_mad > 0.0f) ? fminf(s_chan_mad[f], ema_mad) : s_chan_mad[f];
-        const float burst_eff_sigma = fmaxf(ref_mad_p, 0.025f * fmaxf(ref_med_p, 1.0e-3f));
+        const float eff_sigma = fmaxf(local_mad, 0.05f * fmaxf(local_med, 1.0e-3f));
+        const float p_target = prewhite_power(chan_med_p, d_channel_gains, f) / ema_norm_f;
+        freq_z = (p_target - local_med) / eff_sigma;
+        if (enable_freq_mad && freq_z >= mad_sigma_thresh) {
+            is_freq_mad_outlier = true;
+        }
+    }
 
-        s_chan_local_med[f] = local_med;
-        s_chan_local_mad[f] = local_mad;
-        s_chan_ref_med[f] = ref_med_p;
-        s_chan_burst_sigma[f] = burst_eff_sigma;
-        s_chan_freq_z[f] = freq_z;
+    const float eff_sk_unit = fmaxf(sk_sigma_unit, fmaxf(chan_mad_sk, 0.025f));
+    const float sk_half_width = sk_sigma_thresh * eff_sk_unit;
+    const float sk_hi = local_sk_center + sk_half_width;
+    const float sk_lo = fmaxf(0.05f, local_sk_center - sk_half_width);
 
-        const bool contribute_band = (!is_edge && !is_exempt && !is_static_notch && !is_spatial);
+    const float ema_p = (state.d_ema_power != nullptr) ? state.d_ema_power[f] : 0.0f;
+    const float ema_mad = (state.d_ema_mad != nullptr) ? state.d_ema_mad[f] : 0.0f;
+    const bool use_ema =
+        enable_persistent_ema && (state.d_ema_power != nullptr) && !is_exempt && (ema_p > 0.0f);
+    const float ref_med_p = use_ema ? fminf(chan_med_p, ema_p) : chan_med_p;
+    const float ref_mad_p = (use_ema && ema_mad > 0.0f) ? fminf(chan_mad_p, ema_mad) : chan_mad_p;
+    const float burst_eff_sigma = fmaxf(ref_mad_p, 0.025f * fmaxf(ref_med_p, 1.0e-3f));
+
+    const bool contribute_band = (!is_edge && !is_exempt && !is_static_notch && !is_spatial);
+    if (lane == 0U) {
+        sc.chan_ema_norm[f] = ema_norm_f;
+        sc.chan_local_med[f] = local_med;
+        sc.chan_local_mad[f] = local_mad;
+        sc.chan_ref_med[f] = ref_med_p;
+        sc.chan_burst_sigma[f] = burst_eff_sigma;
+        sc.chan_freq_z[f] = freq_z;
         if (contribute_band) {
-            atomicAdd(&s_active_freq_count, 1U);
+            atomicAdd(sc.active_freq_count, 1U);
         }
+    }
 
-        for (std::size_t c = 0; c < n_chunks; ++c) {
-            const std::size_t idx = c * n_freq + static_cast<std::size_t>(f);
-            const float p = d_chunk_power[idx];
-            const float sk = d_chunk_sk[idx];
+    // Per-chunk primary flags across all 32 lanes in parallel
+    for (std::size_t c = lane; c < n_chunks; c += 32U) {
+        const std::size_t idx = c * n_freq + static_cast<std::size_t>(f);
+        const float p = d_chunk_power[idx];
+        const float sk = d_chunk_sk[idx];
 
-            std::uint8_t mask_bits = RFI_CLEAN;
-            if (is_static_notch) {
-                mask_bits |= RFI_STATIC_NOTCH;
+        std::uint8_t mask_bits = RFI_CLEAN;
+        if (is_static_notch) {
+            mask_bits |= RFI_STATIC_NOTCH;
+        }
+        if (!is_spatial && is_freq_mad_outlier) {
+            mask_bits |= RFI_FREQ_MAD;
+        }
+        if (enable_sk && p > 0.0f) {
+            if (sk > sk_hi) {
+                mask_bits |= RFI_SK_IMPULSIVE;
+            } else if (!is_spatial && sk < sk_lo) {
+                mask_bits |= RFI_SK_CW_TONE;
             }
-            if (!is_spatial && is_freq_mad_outlier) {
-                mask_bits |= RFI_FREQ_MAD;
+        }
+        if (enable_burst && n_chunks >= 4) {
+            const float burst_z = (p - ref_med_p) / burst_eff_sigma;
+            if (burst_z >= burst_sigma_thresh) {
+                mask_bits |= RFI_TIME_BURST;
             }
-            if (enable_sk && p > 0.0f) {
-                if (sk > sk_hi) {
-                    mask_bits |= RFI_SK_IMPULSIVE;
-                } else if (!is_spatial && sk < sk_lo) {
-                    mask_bits |= RFI_SK_CW_TONE;
-                }
-            }
-            if (enable_burst && n_chunks >= 4) {
-                const float burst_z = (p - ref_med_p) / burst_eff_sigma;
-                if (burst_z >= burst_sigma_thresh) {
-                    mask_bits |= RFI_TIME_BURST;
-                }
-            }
-            if (enable_saturation_check && d_chunk_sat_fraction != nullptr) {
-                const float sat_frac = d_chunk_sat_fraction[idx];
-                if (sat_frac >= sat_fraction_thresh) {
-                    mask_bits |= RFI_SATURATION_CLIP;
-                }
-            }
-
-            d_chunk_rfi_mask[idx] = is_exempt ? RFI_CLEAN : mask_bits;
-
-            if (contribute_band && c < static_cast<std::size_t>(nc)) {
-                atomicAdd(&s_chunk_band_pwr[c], p);
-                const float elev_z = (p - ref_med_p) / burst_eff_sigma;
-                if (elev_z >= 2.5f) {
-                    atomicAdd(&s_chunk_occ[c], 1U);
-                }
+        }
+        if (enable_saturation_check && d_chunk_sat_fraction != nullptr) {
+            const float sat_frac = d_chunk_sat_fraction[idx];
+            if (sat_frac >= sat_fraction_thresh) {
+                mask_bits |= RFI_SATURATION_CLIP;
             }
         }
 
-        // Ravi (2026) §4.2-4.3 Multi-Depth Array Autocorrelation SK across depths D in {1, 4, 16, nc}
-        if (!is_exempt && enable_multidepth_sk && has_arr_moments && eff_samples_per_chunk >= 4) {
-            // Estimate stationary per-chunk array-SK baseline so correlated sky signals (Sun,
-            // celestial targets) and steady spatial-filter RFI do not trigger impulsive false alarms.
-            float arr_sk_buf[MAX_STACK_CHUNKS];
-            int arr_sk_cnt = 0;
-            const double m1_d = static_cast<double>(eff_samples_per_chunk);
-            for (int c = 0; c < nc; ++c) {
+        d_chunk_rfi_mask[idx] = is_exempt ? RFI_CLEAN : mask_bits;
+
+        if (contribute_band && c < static_cast<std::size_t>(nc)) {
+            atomicAdd(&sc.chunk_band_pwr[c], p);
+            const float elev_z = (p - ref_med_p) / burst_eff_sigma;
+            if (elev_z >= 2.5f) {
+                atomicAdd(&sc.chunk_occ[c], 1U);
+            }
+        }
+    }
+    __syncwarp();
+
+    // Ravi (2026) Multi-Depth Array Autocorrelation SK across D in {1, 4, 16, nc}
+    const bool has_arr_moments =
+        (d_chunk_arr_s1 != nullptr && d_chunk_arr_s2 != nullptr && d_chunk_neff != nullptr);
+    if (!is_exempt && enable_multidepth_sk && has_arr_moments && eff_samples_per_chunk >= 4) {
+        // Compute per-chunk array SK with exact per-chunk sample count (handles partial last chunk)
+        float arr_sk_reg[4];
+        std::uint8_t arr_valid_reg[4];
+        for (int i = 0; i < 4; ++i) {
+            const int c = i * 32 + static_cast<int>(lane);
+            arr_valid_reg[i] = 0U;
+            arr_sk_reg[i] = 0.0f;
+            if (c < nc) {
                 const std::size_t idx = static_cast<std::size_t>(c) * n_freq + f;
                 const double s1_c = static_cast<double>(d_chunk_arr_s1[idx]);
                 const double s2_c = static_cast<double>(d_chunk_arr_s2[idx]);
-                if (s1_c <= 0.0)
-                    continue;
-                const double neff_c = fmax(1.0, static_cast<double>(d_chunk_neff[idx]));
-                const double sk1_c = ((m1_d * neff_c + 1.0) / (m1_d - 1.0))
-                                     * ((m1_d * s2_c) / (s1_c * s1_c) - 1.0);
-                arr_sk_buf[arr_sk_cnt++] = static_cast<float>(sk1_c);
-            }
-            float med_arr_sk = 1.0f;
-            float mad_arr_sk = 0.025f;
-            if (arr_sk_cnt >= 3) {
-                float tmp_buf[MAX_STACK_CHUNKS];
-                for (int i = 0; i < arr_sk_cnt; ++i) {
-                    tmp_buf[i] = arr_sk_buf[i];
-                }
-                med_arr_sk = device_median_small(tmp_buf, arr_sk_cnt);
-                for (int i = 0; i < arr_sk_cnt; ++i) {
-                    tmp_buf[i] = fabsf(arr_sk_buf[i] - med_arr_sk);
-                }
-                mad_arr_sk = 1.4826f * device_median_small(tmp_buf, arr_sk_cnt);
-            }
-            const float hi_center = fmaxf(1.0f, med_arr_sk);
-            const float scale_guard = fmaxf(1.0f, med_arr_sk);
-
-            const int depths[4] = {1, 4, 16, nc};
-            for (int d_i = 0; d_i < 4; ++d_i) {
-                const int D = depths[d_i];
-                if (D > nc)
-                    continue;
-                if (d_i == 3 && (D == 1 || D == 4 || D == 16))
-                    continue;
-                const int n_win = (nc + D - 1) / D;
-                const float n_trials = fmaxf(1.0f, static_cast<float>(n_win * n_f));
-                const float rho_eff =
-                    sqrtf(multidepth_rho0 * multidepth_rho0 + 2.0f * logf(n_trials));
-                const float emp_arr_sig = mad_arr_sk / sqrtf(static_cast<float>(D));
-
-                for (int w = 0; w < n_win; ++w) {
-                    const int c_lo = w * D;
-                    const int c_hi = min(nc, c_lo + D);
-                    const int win_chunks = c_hi - c_lo;
-                    if (win_chunks <= 0)
-                        continue;
-
-                    double s1 = 0.0;
-                    double s2 = 0.0;
-                    double neff_acc = 0.0;
-                    for (int c = c_lo; c < c_hi; ++c) {
-                        const std::size_t idx = static_cast<std::size_t>(c) * n_freq + f;
-                        s1 += static_cast<double>(d_chunk_arr_s1[idx]);
-                        s2 += static_cast<double>(d_chunk_arr_s2[idx]);
-                        neff_acc += static_cast<double>(d_chunk_neff[idx]);
-                    }
-                    if (s1 <= 0.0)
-                        continue;
-
-                    const double m_d = static_cast<double>(win_chunks)
-                                       * static_cast<double>(eff_samples_per_chunk);
-                    if (m_d < 4.0)
-                        continue;
-                    const double neff =
-                        fmax(1.0, neff_acc / static_cast<double>(win_chunks));
-                    // Generalized Nita & Gary (2010) SK for Gamma(neff) autocorrelation sum
-                    const double sk_d = ((m_d * neff + 1.0) / (m_d - 1.0))
-                                        * ((m_d * s2) / (s1 * s1) - 1.0);
-                    const double var_d =
-                        (2.0 * m_d * m_d * neff * (neff + 1.0))
-                        / ((m_d - 1.0) * (m_d * neff + 2.0) * (m_d * neff + 3.0));
-                    const float sig_d = fmaxf(
-                        scale_guard * sqrtf(static_cast<float>(var_d)),
-                        fmaxf(emp_arr_sig, fmaxf(s_chan_mad_sk[f], 0.025f)));
-                    const float dev_hi = static_cast<float>(sk_d) - hi_center;
-                    const float dev_lo = static_cast<float>(sk_d) - 1.0f;
-
-                    if (dev_hi > rho_eff * sig_d) {
-                        s_chan_ext_bits[f] |= RFI_EXT_MULTIDEPTH_SK;
-                        for (int c = c_lo; c < c_hi; ++c) {
-                            d_chunk_rfi_mask[static_cast<std::size_t>(c) * n_freq + f] |=
-                                RFI_SK_IMPULSIVE;
-                        }
-                    } else if (!is_spatial && dev_lo < -rho_eff * sig_d) {
-                        s_chan_ext_bits[f] |= RFI_EXT_MULTIDEPTH_SK;
-                        for (int c = c_lo; c < c_hi; ++c) {
-                            d_chunk_rfi_mask[static_cast<std::size_t>(c) * n_freq + f] |=
-                                RFI_SK_CW_TONE;
-                        }
-                    }
+                const std::size_t m_c =
+                    chunk_eff_samples(c, n_time, chunk_size, eff_samples_per_chunk, approx_stride);
+                if (s1_c > 0.0 && m_c >= 2U) {
+                    const double m1_d = static_cast<double>(m_c);
+                    const double neff_c = fmax(1.0, static_cast<double>(d_chunk_neff[idx]));
+                    const double sk1_c = ((m1_d * neff_c + 1.0) / (m1_d - 1.0))
+                                         * ((m1_d * s2_c) / (s1_c * s1_c) - 1.0);
+                    arr_sk_reg[i] = static_cast<float>(sk1_c);
+                    arr_valid_reg[i] = 1U;
                 }
             }
         }
 
-        // 1D Temporal SIR / Morphology Dilation
-        if (!is_exempt && enable_morphology_sir && n_chunks >= 3) {
+        // Compact valid per-chunk array SK values into s_buf using warp ballot prefix sum
+        int arr_sk_cnt = 0;
+        for (int i = 0; i < 4; ++i) {
+            const unsigned int vmask = __ballot_sync(0xFFFFFFFFu, arr_valid_reg[i] != 0U);
+            if (arr_valid_reg[i] != 0U) {
+                const int pos = arr_sk_cnt + __popc(vmask & ((1U << lane) - 1U));
+                s_buf[pos] = arr_sk_reg[i];
+            }
+            arr_sk_cnt += __popc(vmask);
+        }
+        __syncwarp();
+
+        float med_arr_sk = 1.0f;
+        float mad_arr_sk = 0.025f;
+        if (arr_sk_cnt >= 3) {
+            med_arr_sk = warp_bitonic_median(s_buf, arr_sk_cnt, lane);
+            int pos_base = 0;
+            for (int i = 0; i < 4; ++i) {
+                const unsigned int vmask = __ballot_sync(0xFFFFFFFFu, arr_valid_reg[i] != 0U);
+                if (arr_valid_reg[i] != 0U) {
+                    const int pos = pos_base + __popc(vmask & ((1U << lane) - 1U));
+                    s_buf[pos] = fabsf(arr_sk_reg[i] - med_arr_sk);
+                }
+                pos_base += __popc(vmask);
+            }
+            __syncwarp();
+            mad_arr_sk = 1.4826f * warp_bitonic_median(s_buf, arr_sk_cnt, lane);
+        }
+
+        const float hi_center = fmaxf(1.0f, med_arr_sk);
+        const float scale_guard = fmaxf(1.0f, med_arr_sk);
+
+        bool triggered_any = false;
+        const int depths[4] = {1, 4, 16, nc};
+        for (int d_i = 0; d_i < 4; ++d_i) {
+            const int D = depths[d_i];
+            if (D > nc)
+                continue;
+            if (d_i == 3 && (D == 1 || D == 4 || D == 16))
+                continue;
+            const int n_win = (nc + D - 1) / D;
+            const float n_trials = fmaxf(1.0f, static_cast<float>(n_win * n_f));
+            const float rho_eff =
+                sqrtf(multidepth_rho0 * multidepth_rho0 + 2.0f * logf(n_trials));
+            const float emp_arr_sig = mad_arr_sk / sqrtf(static_cast<float>(D));
+
+            for (int w = static_cast<int>(lane); w < n_win; w += 32) {
+                const int c_lo = w * D;
+                const int c_hi = min(nc, c_lo + D);
+                const int win_chunks = c_hi - c_lo;
+                if (win_chunks <= 0)
+                    continue;
+
+                double s1 = 0.0;
+                double s2 = 0.0;
+                double neff_acc = 0.0;
+                double m_d = 0.0;
+                for (int c = c_lo; c < c_hi; ++c) {
+                    const std::size_t idx = static_cast<std::size_t>(c) * n_freq + f;
+                    s1 += static_cast<double>(d_chunk_arr_s1[idx]);
+                    s2 += static_cast<double>(d_chunk_arr_s2[idx]);
+                    neff_acc += static_cast<double>(d_chunk_neff[idx]);
+                    m_d += static_cast<double>(chunk_eff_samples(
+                        c, n_time, chunk_size, eff_samples_per_chunk, approx_stride));
+                }
+                if (s1 <= 0.0 || m_d < 4.0)
+                    continue;
+
+                const double neff = fmax(1.0, neff_acc / static_cast<double>(win_chunks));
+                const double sk_d =
+                    ((m_d * neff + 1.0) / (m_d - 1.0)) * ((m_d * s2) / (s1 * s1) - 1.0);
+                const double var_d =
+                    (2.0 * m_d * m_d * neff * (neff + 1.0))
+                    / ((m_d - 1.0) * (m_d * neff + 2.0) * (m_d * neff + 3.0));
+                const float sig_d =
+                    fmaxf(scale_guard * sqrtf(static_cast<float>(var_d)),
+                          fmaxf(emp_arr_sig, fmaxf(chan_mad_sk, 0.025f)));
+                const float dev_hi = static_cast<float>(sk_d) - hi_center;
+                const float dev_lo = static_cast<float>(sk_d) - 1.0f;
+
+                if (dev_hi > rho_eff * sig_d) {
+                    triggered_any = true;
+                    for (int c = c_lo; c < c_hi; ++c) {
+                        d_chunk_rfi_mask[static_cast<std::size_t>(c) * n_freq + f] |=
+                            RFI_SK_IMPULSIVE;
+                    }
+                } else if (!is_spatial && dev_lo < -rho_eff * sig_d) {
+                    triggered_any = true;
+                    for (int c = c_lo; c < c_hi; ++c) {
+                        d_chunk_rfi_mask[static_cast<std::size_t>(c) * n_freq + f] |=
+                            RFI_SK_CW_TONE;
+                    }
+                }
+            }
+            __syncwarp();
+        }
+        if (__any_sync(0xFFFFFFFFu, triggered_any) && lane == 0U) {
+            sc.chan_ext_bits[f] |= RFI_EXT_MULTIDEPTH_SK;
+        }
+    }
+
+    // 1D Temporal SIR / Morphology Dilation (non-cascading, warp-parallel)
+    if (!is_exempt && enable_morphology_sir && n_chunks >= 3) {
+        constexpr std::uint8_t kSirTrig =
+            RFI_TIME_BURST | RFI_SK_IMPULSIVE | RFI_SATURATION_CLIP;
+        if (n_chunks <= MAX_STACK_CHUNKS) {
+            std::uint8_t* sm = s_sir_mask[warp];
+            for (std::size_t c = lane; c < n_chunks; c += 32U) {
+                sm[c] = d_chunk_rfi_mask[c * n_freq + static_cast<std::size_t>(f)];
+            }
+            __syncwarp();
+            for (std::size_t c = lane; c < n_chunks; c += 32U) {
+                if (sm[c] != RFI_CLEAN)
+                    continue;
+                const bool nb_trig =
+                    (c > 0 && ((sm[c - 1] & kSirTrig) != 0U))
+                    || (c + 1 < n_chunks && ((sm[c + 1] & kSirTrig) != 0U));
+                if (nb_trig) {
+                    const std::size_t idx = c * n_freq + static_cast<std::size_t>(f);
+                    const float z = (d_chunk_power[idx] - ref_med_p) / burst_eff_sigma;
+                    if (z >= 0.5f * burst_sigma_thresh) {
+                        d_chunk_rfi_mask[idx] |= RFI_MORPHOLOGY_SIR;
+                    }
+                }
+            }
+        } else if (lane == 0U) {
             for (std::size_t c = 0; c < n_chunks; ++c) {
                 const std::size_t idx = c * n_freq + static_cast<std::size_t>(f);
-                if (d_chunk_rfi_mask[idx] & (RFI_TIME_BURST | RFI_SK_IMPULSIVE | RFI_SATURATION_CLIP)) {
+                if ((d_chunk_rfi_mask[idx] & kSirTrig) != 0U) {
                     if (c > 0) {
-                        const std::size_t prev_idx = (c - 1) * n_freq + static_cast<std::size_t>(f);
-                        if (d_chunk_rfi_mask[prev_idx] == RFI_CLEAN) {
-                            const float prev_p = d_chunk_power[prev_idx];
-                            const float prev_z = (prev_p - ref_med_p) / burst_eff_sigma;
-                            if (prev_z >= 0.5f * burst_sigma_thresh) {
-                                d_chunk_rfi_mask[prev_idx] |= RFI_MORPHOLOGY_SIR;
-                            }
+                        const std::size_t p_idx = (c - 1) * n_freq + static_cast<std::size_t>(f);
+                        if (d_chunk_rfi_mask[p_idx] == RFI_CLEAN
+                            && ((d_chunk_power[p_idx] - ref_med_p) / burst_eff_sigma)
+                                   >= 0.5f * burst_sigma_thresh) {
+                            d_chunk_rfi_mask[p_idx] |= RFI_MORPHOLOGY_SIR;
                         }
                     }
                     if (c + 1 < n_chunks) {
-                        const std::size_t next_idx = (c + 1) * n_freq + static_cast<std::size_t>(f);
-                        if (d_chunk_rfi_mask[next_idx] == RFI_CLEAN) {
-                            const float next_p = d_chunk_power[next_idx];
-                            const float next_z = (next_p - ref_med_p) / burst_eff_sigma;
-                            if (next_z >= 0.5f * burst_sigma_thresh) {
-                                d_chunk_rfi_mask[next_idx] |= RFI_MORPHOLOGY_SIR;
-                            }
+                        const std::size_t n_idx = (c + 1) * n_freq + static_cast<std::size_t>(f);
+                        if (d_chunk_rfi_mask[n_idx] == RFI_CLEAN
+                            && ((d_chunk_power[n_idx] - ref_med_p) / burst_eff_sigma)
+                                   >= 0.5f * burst_sigma_thresh) {
+                            d_chunk_rfi_mask[n_idx] |= RFI_MORPHOLOGY_SIR;
                         }
                     }
                 }
             }
         }
     }
+}
+
+// Pass 2B.5: FRB-Guarded Broadband Array-Burst Detector (~30 s EMA) + mask broadcast
+__global__ void __launch_bounds__(256, 2) rfi_phase_b5_array_burst_kernel(
+    std::uint8_t* __restrict__ d_chunk_rfi_mask, RfiEvalScratchView sc, std::size_t n_freq, int nc,
+    float array_burst_sigma_thresh, float array_burst_min_occ, float array_burst_ema_alpha,
+    RfiPersistentState state) {
+
+    __shared__ float s_bp[MAX_STACK_CHUNKS];
+    __shared__ float s_sort[MAX_STACK_CHUNKS];
+    __shared__ std::uint8_t s_burst[MAX_STACK_CHUNKS];
+    __shared__ int s_any;
+
+    if (threadIdx.x == 0) {
+        s_any = 0;
+    }
     __syncthreads();
 
-    // Phase B.5: Ravi (2026) §4.3.1-4.3.2 FRB-Guarded Broadband Array-Burst Detector (~30 s EMA)
-    if (threadIdx.x == 0 && enable_array_burst && nc >= 4 && s_active_freq_count >= 8U) {
-        const float inv_af = 1.0f / static_cast<float>(s_active_freq_count);
-        float band_buf[MAX_STACK_CHUNKS];
-        for (int c = 0; c < nc; ++c) {
-            s_chunk_band_pwr[c] *= inv_af;
-            band_buf[c] = s_chunk_band_pwr[c];
+    const unsigned int active_fc = *sc.active_freq_count;
+    if (active_fc < 8U) {
+        return;
+    }
+
+    if (threadIdx.x < 32U) {
+        const unsigned int lane = threadIdx.x;
+        const float inv_af = 1.0f / static_cast<float>(active_fc);
+        for (int c = static_cast<int>(lane); c < nc; c += 32) {
+            const float bp = sc.chunk_band_pwr[c] * inv_af;
+            s_bp[c] = bp;
+            s_sort[c] = bp;
+            s_burst[c] = 0U;
         }
-        const float frame_med_bp = device_median_small(band_buf, nc);
-        for (int c = 0; c < nc; ++c) {
-            band_buf[c] = fabsf(s_chunk_band_pwr[c] - frame_med_bp);
+        __syncwarp();
+
+        const float frame_med_bp = warp_bitonic_median(s_sort, nc, lane);
+        for (int c = static_cast<int>(lane); c < nc; c += 32) {
+            s_sort[c] = fabsf(s_bp[c] - frame_med_bp);
         }
-        const float frame_mad_bp = 1.4826f * device_median_small(band_buf, nc);
+        __syncwarp();
+        const float frame_mad_bp = 1.4826f * warp_bitonic_median(s_sort, nc, lane);
 
         float ref_bp_mean = frame_med_bp;
         float ref_bp_mad = frame_mad_bp;
@@ -907,98 +1257,118 @@ __global__ void __launch_bounds__(512, 2) evaluate_rfi_flags_v2_kernel(
         }
         const float bp_sigma = fmaxf(ref_bp_mad, 0.03f * fmaxf(ref_bp_mean, 1.0e-3f));
 
-        int burst_count = 0;
-        for (int c = 0; c < nc; ++c) {
-            const float bp_z = (s_chunk_band_pwr[c] - ref_bp_mean) / bp_sigma;
-            const float occ_frac = static_cast<float>(s_chunk_occ[c]) * inv_af;
-            // Guard 1: require >= 90% of coarse channels elevated so dispersed FRBs are not excised
+        unsigned int local_bursts = 0U;
+        for (int c = static_cast<int>(lane); c < nc; c += 32) {
+            const float bp_z = (s_bp[c] - ref_bp_mean) / bp_sigma;
+            const float occ_frac = static_cast<float>(sc.chunk_occ[c]) * inv_af;
             if (bp_z >= array_burst_sigma_thresh && occ_frac >= array_burst_min_occ) {
-                s_chunk_array_burst[c] = 1U;
-                burst_count++;
+                s_burst[c] = 1U;
+                local_bursts++;
             }
         }
-        if (burst_count > 0) {
-            s_any_array_burst = 1;
-        } else if (state.d_array_burst_ema_mean != nullptr
-                   && state.d_array_burst_ema_mad != nullptr && frame_med_bp > 0.0f) {
-            const float a = fminf(fmaxf(array_burst_ema_alpha, 1.0e-5f), 1.0f);
-            if (*state.d_array_burst_ema_mean <= 0.0f) {
-                *state.d_array_burst_ema_mean = frame_med_bp;
-                *state.d_array_burst_ema_mad = frame_mad_bp;
-            } else {
-                *state.d_array_burst_ema_mean =
-                    (1.0f - a) * (*state.d_array_burst_ema_mean) + a * frame_med_bp;
-                *state.d_array_burst_ema_mad =
-                    (1.0f - a) * (*state.d_array_burst_ema_mad) + a * frame_mad_bp;
+        const unsigned int total_bursts = warp_sum_u32(local_bursts);
+        if (lane == 0U) {
+            if (total_bursts > 0U) {
+                s_any = 1;
+                *sc.any_array_burst = 1;
+            } else if (state.d_array_burst_ema_mean != nullptr
+                       && state.d_array_burst_ema_mad != nullptr && frame_med_bp > 0.0f) {
+                const float a = fminf(fmaxf(array_burst_ema_alpha, 1.0e-5f), 1.0f);
+                if (*state.d_array_burst_ema_mean <= 0.0f) {
+                    *state.d_array_burst_ema_mean = frame_med_bp;
+                    *state.d_array_burst_ema_mad = frame_mad_bp;
+                } else {
+                    *state.d_array_burst_ema_mean =
+                        (1.0f - a) * (*state.d_array_burst_ema_mean) + a * frame_med_bp;
+                    *state.d_array_burst_ema_mad =
+                        (1.0f - a) * (*state.d_array_burst_ema_mad) + a * frame_mad_bp;
+                }
             }
         }
     }
     __syncthreads();
 
-    if (s_any_array_burst != 0) {
+    if (s_any != 0) {
+        const int n_f = static_cast<int>(n_freq);
         for (int f = static_cast<int>(threadIdx.x); f < n_f; f += static_cast<int>(blockDim.x)) {
-            if (s_chan_exempt[f] != 0U)
+            if ((sc.chan_flags[f] & CHAN_FLAG_EXEMPT) != 0U)
                 continue;
             bool touched = false;
             for (int c = 0; c < nc; ++c) {
-                if (s_chunk_array_burst[c] != 0U) {
+                if (s_burst[c] != 0U) {
                     d_chunk_rfi_mask[static_cast<std::size_t>(c) * n_freq + f] |= RFI_TIME_BURST;
                     touched = true;
                 }
             }
             if (touched) {
-                s_chan_ext_bits[f] |= RFI_EXT_ARRAY_BURST;
+                sc.chan_ext_bits[f] |= RFI_EXT_ARRAY_BURST;
             }
         }
-        __syncthreads();
     }
+}
 
-    // Phase C: Frequency-shoulder dilation, Stage 2->4 handoff, Persistence Lock, EMA & Valid Counts
+// Pass 2C1: Race-free frequency-shoulder detection (reads d_chunk_rfi_mask read-only,
+// writes sc.shoulder_mask so no concurrent read/write occurs on d_chunk_rfi_mask).
+__global__ void __launch_bounds__(128, 8) rfi_phase_c1_shoulder_kernel(
+    const float* __restrict__ d_chunk_power, const float* __restrict__ d_channel_gains,
+    const std::uint8_t* __restrict__ d_chunk_rfi_mask, RfiEvalScratchView sc, std::size_t n_chunks,
+    std::size_t n_freq, int freq_shoulder_half_width, float shoulder_sigma_thresh) {
+
     constexpr std::uint8_t kCoreRfiFlags = RFI_SK_IMPULSIVE | RFI_SK_CW_TONE | RFI_TIME_BURST
                                            | RFI_FREQ_MAD | RFI_STATIC_NOTCH | RFI_SATURATION_CLIP;
     constexpr std::uint8_t kBurstRfiFlags =
         RFI_SK_IMPULSIVE | RFI_TIME_BURST | RFI_SATURATION_CLIP;
 
-    for (int f = static_cast<int>(threadIdx.x); f < n_f; f += static_cast<int>(blockDim.x)) {
-        const bool is_exempt = (s_chan_exempt[f] != 0U);
-        const bool is_spatial = (s_chan_spatial[f] != 0U);
-        const float chan_med_p = s_chan_med[f];
-        const float chan_mad_p = s_chan_mad[f];
-        const float local_med = s_chan_local_med[f];
-        const float local_mad = s_chan_local_mad[f];
-        const float ref_med_p = s_chan_ref_med[f];
-        const float burst_eff_sigma = s_chan_burst_sigma[f];
-        const float freq_z = s_chan_freq_z[f];
-        const float ema_norm_f = (s_chan_ema_norm[f] > 0.0f) ? s_chan_ema_norm[f] : 1.0f;
-        const float shoulder_freq_sigma = fmaxf(local_mad, 0.04f * fmaxf(local_med, 1.0e-3f));
-        const float p_med_corr = prewhite_power(chan_med_p, d_channel_gains, f) / ema_norm_f;
-        const float chan_shoulder_freq_z =
-            (local_med > 0.0f) ? ((p_med_corr - local_med) / shoulder_freq_sigma) : 0.0f;
+    const unsigned int warp = threadIdx.x >> 5;
+    const unsigned int lane = threadIdx.x & 31U;
+    const int n_f = static_cast<int>(n_freq);
+    const int f = static_cast<int>(blockIdx.x) * EVAL_WARPS_PER_BLOCK + static_cast<int>(warp);
+    if (f >= n_f) {
+        return;
+    }
 
-        if (!is_exempt && !is_spatial && enable_freq_shoulder && freq_shoulder_half_width > 0) {
-            const int nb_lo = max(0, f - freq_shoulder_half_width);
-            const int nb_hi = min(n_f - 1, f + freq_shoulder_half_width);
-            for (std::size_t c = 0; c < n_chunks; ++c) {
-                const std::size_t idx = c * n_freq + static_cast<std::size_t>(f);
-                if (d_chunk_rfi_mask[idx] != RFI_CLEAN)
+    const std::uint8_t flags = sc.chan_flags[f];
+    const bool skip = ((flags & (CHAN_FLAG_EXEMPT | CHAN_FLAG_SPATIAL)) != 0U);
+    if (skip) {
+        for (std::size_t c = lane; c < n_chunks; c += 32U) {
+            sc.shoulder_mask[c * n_freq + static_cast<std::size_t>(f)] = 0U;
+        }
+        return;
+    }
+
+    const float chan_med_p = sc.chan_med[f];
+    const float local_med = sc.chan_local_med[f];
+    const float local_mad = sc.chan_local_mad[f];
+    const float ref_med_p = sc.chan_ref_med[f];
+    const float burst_eff_sigma = sc.chan_burst_sigma[f];
+    const float ema_norm_f = (sc.chan_ema_norm[f] > 0.0f) ? sc.chan_ema_norm[f] : 1.0f;
+    const float shoulder_freq_sigma = fmaxf(local_mad, 0.04f * fmaxf(local_med, 1.0e-3f));
+    const float p_med_corr = prewhite_power(chan_med_p, d_channel_gains, f) / ema_norm_f;
+    const float chan_shoulder_freq_z =
+        (local_med > 0.0f) ? ((p_med_corr - local_med) / shoulder_freq_sigma) : 0.0f;
+
+    const int nb_lo = max(0, f - freq_shoulder_half_width);
+    const int nb_hi = min(n_f - 1, f + freq_shoulder_half_width);
+
+    for (std::size_t c = lane; c < n_chunks; c += 32U) {
+        const std::size_t idx = c * n_freq + static_cast<std::size_t>(f);
+        std::uint8_t hit = 0U;
+        if (d_chunk_rfi_mask[idx] == RFI_CLEAN) {
+            bool neighbor_core = false;
+            bool neighbor_burst = false;
+            for (int nb = nb_lo; nb <= nb_hi; ++nb) {
+                if (nb == f)
                     continue;
-                bool neighbor_core = false;
-                bool neighbor_burst = false;
-                for (int nb = nb_lo; nb <= nb_hi; ++nb) {
-                    if (nb == f)
-                        continue;
-                    const std::uint8_t nb_mask =
-                        d_chunk_rfi_mask[c * n_freq + static_cast<std::size_t>(nb)];
-                    if ((nb_mask & kCoreRfiFlags) != 0U) {
-                        neighbor_core = true;
-                    }
-                    if ((nb_mask & kBurstRfiFlags) != 0U) {
-                        neighbor_burst = true;
-                    }
+                const std::uint8_t nb_mask =
+                    d_chunk_rfi_mask[c * n_freq + static_cast<std::size_t>(nb)];
+                if ((nb_mask & kCoreRfiFlags) != 0U) {
+                    neighbor_core = true;
                 }
-                if (!neighbor_core)
-                    continue;
-
+                if ((nb_mask & kBurstRfiFlags) != 0U) {
+                    neighbor_burst = true;
+                }
+            }
+            if (neighbor_core) {
                 const float p = d_chunk_power[idx];
                 const float burst_z_chunk =
                     (burst_eff_sigma > 0.0f) ? ((p - ref_med_p) / burst_eff_sigma) : 0.0f;
@@ -1011,44 +1381,90 @@ __global__ void __launch_bounds__(512, 2) evaluate_rfi_flags_v2_kernel(
                 const bool burst_shoulder =
                     neighbor_burst && (burst_z_chunk >= shoulder_sigma_thresh);
                 if (spectral_shoulder || burst_shoulder) {
-                    d_chunk_rfi_mask[idx] |= RFI_FREQ_SHOULDER;
+                    hit = RFI_FREQ_SHOULDER;
                 }
             }
         }
+        sc.shoulder_mask[idx] = hit;
+    }
+}
 
-        // Persistence lock hysteresis (Ravi 2026 §4.3.1-4.3.2) before stats/valid_counts
-        if (!is_exempt && !is_spatial && enable_persistence_lock
-            && state.d_persist_hit_count != nullptr && state.d_persist_hold_rem != nullptr
-            && state.d_persist_reason != nullptr && n_chunks > 0) {
-            std::uint32_t pre_flagged = 0U;
-            std::uint8_t agg_reason = RFI_CLEAN;
-            for (std::size_t c = 0; c < n_chunks; ++c) {
-                const std::uint8_t m = d_chunk_rfi_mask[c * n_freq + static_cast<std::size_t>(f)];
-                if (m != RFI_CLEAN) {
-                    pre_flagged++;
-                    agg_reason |= m;
-                }
+// Pass 2C2: Apply shoulders, Persistence Lock, Valid Counts, EMA Update & Channel Stats
+__global__ void __launch_bounds__(128, 8) rfi_phase_c2_finalize_kernel(
+    const float* __restrict__ d_chunk_power, const float* __restrict__ d_chunk_sk,
+    std::uint8_t* __restrict__ d_chunk_rfi_mask, RfiChannelStats* __restrict__ d_channel_stats,
+    std::uint32_t* __restrict__ d_valid_sample_counts, RfiEvalScratchView sc, std::size_t n_time,
+    std::size_t chunk_size, std::size_t n_chunks, std::size_t n_freq, int nc, bool apply_shoulder,
+    bool enable_burst, float burst_sigma_thresh, bool enable_freq_mad, float mad_sigma_thresh,
+    bool enable_persistent_ema, float ema_alpha, bool enable_persistence_lock,
+    std::uint16_t persist_trigger_frames, std::uint16_t persist_hold_frames,
+    float persist_trigger_frac, RfiPersistentState state) {
+
+    __shared__ float s_sort[EVAL_WARPS_PER_BLOCK][MAX_STACK_CHUNKS];
+
+    const unsigned int warp = threadIdx.x >> 5;
+    const unsigned int lane = threadIdx.x & 31U;
+    const int n_f = static_cast<int>(n_freq);
+    const int f = static_cast<int>(blockIdx.x) * EVAL_WARPS_PER_BLOCK + static_cast<int>(warp);
+    if (f >= n_f) {
+        return;
+    }
+
+    const std::uint8_t flags = sc.chan_flags[f];
+    const bool is_exempt = (flags & CHAN_FLAG_EXEMPT) != 0U;
+    const bool is_spatial = (flags & CHAN_FLAG_SPATIAL) != 0U;
+    const float chan_med_p = sc.chan_med[f];
+    const float chan_mad_p = sc.chan_mad[f];
+    const float local_med = sc.chan_local_med[f];
+    const float ref_med_p = sc.chan_ref_med[f];
+    const float burst_eff_sigma = sc.chan_burst_sigma[f];
+    const float freq_z = sc.chan_freq_z[f];
+    std::uint32_t ext_bits = sc.chan_ext_bits[f];
+
+    // Step 1: Merge shoulder bits and compute pre-lock flagged counts in one warp-parallel sweep.
+    unsigned int l_pre_flagged = 0U;
+    unsigned int l_agg_reason = 0U;
+    for (std::size_t c = lane; c < n_chunks; c += 32U) {
+        const std::size_t idx = c * n_freq + static_cast<std::size_t>(f);
+        std::uint8_t m = d_chunk_rfi_mask[idx];
+        if (apply_shoulder) {
+            const std::uint8_t sh = sc.shoulder_mask[idx];
+            if (sh != 0U) {
+                m |= sh;
+                d_chunk_rfi_mask[idx] = m;
             }
-            const float pre_frac =
-                static_cast<float>(pre_flagged) / static_cast<float>(n_chunks);
+        }
+        if (m != RFI_CLEAN) {
+            l_pre_flagged++;
+            l_agg_reason |= static_cast<unsigned int>(m);
+        }
+    }
+
+    // Step 2: Persistence lock hysteresis
+    std::uint8_t hold_or_bits = 0U;
+    if (!is_exempt && !is_spatial && enable_persistence_lock
+        && state.d_persist_hit_count != nullptr && state.d_persist_hold_rem != nullptr
+        && state.d_persist_reason != nullptr && n_chunks > 0) {
+        const unsigned int pre_flagged = warp_sum_u32(l_pre_flagged);
+        const unsigned int agg_reason = warp_or_u32(l_agg_reason);
+        unsigned int h_bits = 0U;
+        if (lane == 0U) {
+            const float pre_frac = static_cast<float>(pre_flagged) / static_cast<float>(n_chunks);
             if (pre_frac >= persist_trigger_frac) {
                 const std::uint16_t hits = state.d_persist_hit_count[f] + 1U;
                 state.d_persist_hit_count[f] = hits;
-                state.d_persist_reason[f] = agg_reason;
+                state.d_persist_reason[f] = static_cast<std::uint8_t>(agg_reason);
                 if (hits >= persist_trigger_frames) {
                     state.d_persist_hold_rem[f] = persist_hold_frames;
                 }
             } else {
                 const std::uint16_t hold = state.d_persist_hold_rem[f];
                 if (hold > 0U) {
-                    const std::uint8_t hold_reason =
-                        (state.d_persist_reason[f] != RFI_CLEAN) ? state.d_persist_reason[f]
-                                                                 : RFI_FREQ_MAD;
-                    for (std::size_t c = 0; c < n_chunks; ++c) {
-                        d_chunk_rfi_mask[c * n_freq + static_cast<std::size_t>(f)] |= hold_reason;
-                    }
+                    h_bits = (state.d_persist_reason[f] != RFI_CLEAN)
+                                 ? static_cast<unsigned int>(state.d_persist_reason[f])
+                                 : static_cast<unsigned int>(RFI_FREQ_MAD);
                     state.d_persist_hold_rem[f] = hold - 1U;
-                    s_chan_ext_bits[f] |= RFI_EXT_PERSISTENCE_LOCK;
+                    ext_bits |= RFI_EXT_PERSISTENCE_LOCK;
                     if (hold == 1U) {
                         state.d_persist_hit_count[f] = 0U;
                     }
@@ -1057,126 +1473,176 @@ __global__ void __launch_bounds__(512, 2) evaluate_rfi_flags_v2_kernel(
                 }
             }
         }
+        hold_or_bits = static_cast<std::uint8_t>(__shfl_sync(0xFFFFFFFFu, h_bits, 0));
+    }
 
-        float sum_p = 0.0f;
-        float sum_sk = 0.0f;
-        float max_sk = 0.0f;
-        std::uint32_t flagged_chunks = 0U;
-        std::uint32_t chan_flag_bits = s_chan_ext_bits[f];
-        std::uint32_t valid_samples_f = 0U;
+    // Step 3: Apply persistence hold, compute valid sample counts and per-channel summary stats
+    float l_sum_p = 0.0f;
+    float l_sum_sk = 0.0f;
+    float l_max_sk = -__int_as_float(0x7F800000);
+    unsigned int l_flagged = 0U;
+    unsigned int l_flag_bits = 0U;
+    unsigned int l_valid_samples = 0U;
 
-        for (std::size_t c = 0; c < n_chunks; ++c) {
-            const std::size_t idx = c * n_freq + static_cast<std::size_t>(f);
-            const float p = d_chunk_power[idx];
-            const float sk = d_chunk_sk[idx];
-            sum_p += p;
-            sum_sk += sk;
-            if (c == 0 || sk > max_sk)
-                max_sk = sk;
-            const std::uint8_t mask_bits = d_chunk_rfi_mask[idx];
-            if (mask_bits != RFI_CLEAN) {
-                flagged_chunks++;
-                chan_flag_bits |= static_cast<std::uint32_t>(mask_bits);
-            } else {
-                const std::size_t c_start = c * chunk_size;
-                const std::size_t c_end =
-                    (c_start + chunk_size < n_time) ? (c_start + chunk_size) : n_time;
-                if (c_end > c_start) {
-                    valid_samples_f += static_cast<std::uint32_t>(c_end - c_start);
+    for (std::size_t c = lane; c < n_chunks; c += 32U) {
+        const std::size_t idx = c * n_freq + static_cast<std::size_t>(f);
+        const float p = d_chunk_power[idx];
+        const float sk = d_chunk_sk[idx];
+        l_sum_p += p;
+        l_sum_sk += sk;
+        if (sk > l_max_sk) {
+            l_max_sk = sk;
+        }
+        std::uint8_t mask_bits = d_chunk_rfi_mask[idx];
+        if (hold_or_bits != 0U) {
+            mask_bits |= hold_or_bits;
+            d_chunk_rfi_mask[idx] = mask_bits;
+        }
+        if (mask_bits != RFI_CLEAN) {
+            l_flagged++;
+            l_flag_bits |= static_cast<unsigned int>(mask_bits);
+        } else {
+            const std::size_t c_start = c * chunk_size;
+            const std::size_t c_end =
+                (c_start + chunk_size < n_time) ? (c_start + chunk_size) : n_time;
+            if (c_end > c_start) {
+                l_valid_samples += static_cast<unsigned int>(c_end - c_start);
+            }
+            if (is_exempt || is_spatial) {
+                if (enable_burst && n_chunks >= 4
+                    && ((p - ref_med_p) / burst_eff_sigma) >= burst_sigma_thresh) {
+                    l_flag_bits |= static_cast<unsigned int>(RFI_TIME_BURST);
                 }
-                if (is_exempt || is_spatial) {
-                    if (enable_burst && n_chunks >= 4
-                        && ((p - ref_med_p) / burst_eff_sigma) >= burst_sigma_thresh) {
-                        chan_flag_bits |= static_cast<std::uint32_t>(RFI_TIME_BURST);
-                    }
-                    if (enable_freq_mad && freq_z >= mad_sigma_thresh) {
-                        chan_flag_bits |= static_cast<std::uint32_t>(RFI_FREQ_MAD);
-                    }
+                if (enable_freq_mad && freq_z >= mad_sigma_thresh) {
+                    l_flag_bits |= static_cast<unsigned int>(RFI_FREQ_MAD);
                 }
             }
         }
+    }
 
-        if (d_valid_sample_counts != nullptr) {
-            d_valid_sample_counts[f] = valid_samples_f;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        l_sum_p += __shfl_down_sync(0xFFFFFFFFu, l_sum_p, offset);
+        l_sum_sk += __shfl_down_sync(0xFFFFFFFFu, l_sum_sk, offset);
+        const float other_max = __shfl_down_sync(0xFFFFFFFFu, l_max_sk, offset);
+        if (other_max > l_max_sk) {
+            l_max_sk = other_max;
         }
+    }
+    const unsigned int flagged_chunks = warp_sum_u32(l_flagged);
+    const unsigned int valid_samples_f = warp_sum_u32(l_valid_samples);
+    const unsigned int chan_flag_bits =
+        __shfl_sync(0xFFFFFFFFu, ext_bits, 0) | warp_or_u32(l_flag_bits);
 
-        if (enable_persistent_ema && state.d_ema_power != nullptr && !is_exempt && chan_med_p > 0.0f) {
-            const float ema_p = state.d_ema_power[f];
-            const float ema_mad = (state.d_ema_mad != nullptr) ? state.d_ema_mad[f] : 0.0f;
-            const float alpha = fminf(fmaxf(ema_alpha, 1.0e-4f), 1.0f);
-            const bool is_neg_dropout = (local_med > 0.0f) && (freq_z <= -2.5f);
-            constexpr std::uint32_t kNonBurstCoreMask = RFI_SK_IMPULSIVE | RFI_SK_CW_TONE
-                                                        | RFI_FREQ_MAD | RFI_STATIC_NOTCH
-                                                        | RFI_SATURATION_CLIP;
-            const float steady_mad_cap =
-                2.0f * fmaxf(ema_mad, 0.025f * fmaxf(chan_med_p, 1.0e-3f));
-            const bool is_clean_passband_latch =
-                (ema_p > 0.0f) && (local_med > 0.0f) && (flagged_chunks > 0U)
-                && ((chan_flag_bits & kNonBurstCoreMask) == 0U) && (fabsf(freq_z) < 2.5f)
-                && (chan_mad_p <= steady_mad_cap);
-            const std::uint32_t unflagged_chunks =
-                (n_chunks > flagged_chunks) ? (static_cast<std::uint32_t>(n_chunks) - flagged_chunks) : 0U;
-            const bool allow_ema_init =
-                (n_chunks > 0U) && (unflagged_chunks * 2U >= static_cast<std::uint32_t>(n_chunks))
-                && !is_neg_dropout;
-            const bool allow_ema_update =
-                ((flagged_chunks == 0U) && !is_neg_dropout) || is_clean_passband_latch;
-            if (ema_p <= 0.0f) {
-                if (allow_ema_init) {
-                    if (flagged_chunks == 0U) {
+    if (lane == 0U && d_valid_sample_counts != nullptr) {
+        d_valid_sample_counts[f] = valid_samples_f;
+    }
+
+    // Step 4: Persistent EMA update (warp-parallel median for partial-clean initialization)
+    if (enable_persistent_ema && state.d_ema_power != nullptr && !is_exempt && chan_med_p > 0.0f) {
+        const float ema_p = state.d_ema_power[f];
+        const float ema_mad = (state.d_ema_mad != nullptr) ? state.d_ema_mad[f] : 0.0f;
+        const float alpha = fminf(fmaxf(ema_alpha, 1.0e-4f), 1.0f);
+        const bool is_neg_dropout = (local_med > 0.0f) && (freq_z <= -2.5f);
+        constexpr std::uint32_t kNonBurstCoreMask =
+            RFI_SK_IMPULSIVE | RFI_SK_CW_TONE | RFI_FREQ_MAD | RFI_STATIC_NOTCH
+            | RFI_SATURATION_CLIP;
+        const float steady_mad_cap =
+            2.0f * fmaxf(ema_mad, 0.025f * fmaxf(chan_med_p, 1.0e-3f));
+        const bool is_clean_passband_latch =
+            (ema_p > 0.0f) && (local_med > 0.0f) && (flagged_chunks > 0U)
+            && ((chan_flag_bits & kNonBurstCoreMask) == 0U) && (fabsf(freq_z) < 2.5f)
+            && (chan_mad_p <= steady_mad_cap);
+        const std::uint32_t unflagged_chunks =
+            (n_chunks > flagged_chunks)
+                ? (static_cast<std::uint32_t>(n_chunks) - flagged_chunks)
+                : 0U;
+        const bool allow_ema_init =
+            (n_chunks > 0U) && (unflagged_chunks * 2U >= static_cast<std::uint32_t>(n_chunks))
+            && !is_neg_dropout;
+        const bool allow_ema_update =
+            ((flagged_chunks == 0U) && !is_neg_dropout) || is_clean_passband_latch;
+
+        if (ema_p <= 0.0f) {
+            if (allow_ema_init) {
+                if (flagged_chunks == 0U) {
+                    if (lane == 0U) {
                         state.d_ema_power[f] = chan_med_p;
                         if (state.d_ema_mad != nullptr) {
                             state.d_ema_mad[f] = chan_mad_p;
                         }
-                    } else {
-                        float clean_buf[MAX_STACK_CHUNKS];
-                        int clean_cnt = 0;
-                        for (int c = 0; c < nc; ++c) {
+                    }
+                } else {
+                    float* s_buf = s_sort[warp];
+                    float clean_reg[4];
+                    std::uint8_t clean_v[4];
+                    int clean_cnt = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        const int c = i * 32 + static_cast<int>(lane);
+                        clean_v[i] = 0U;
+                        clean_reg[i] = 0.0f;
+                        if (c < nc) {
                             const std::size_t idx = static_cast<std::size_t>(c) * n_freq + f;
                             if (d_chunk_rfi_mask[idx] == RFI_CLEAN) {
-                                clean_buf[clean_cnt++] = d_chunk_power[idx];
+                                clean_reg[i] = d_chunk_power[idx];
+                                clean_v[i] = 1U;
                             }
                         }
-                        if (clean_cnt > 0) {
-                            const float init_med = device_median_small(clean_buf, clean_cnt);
-                            if (init_med > 0.0f) {
+                        const unsigned int vmask = __ballot_sync(0xFFFFFFFFu, clean_v[i] != 0U);
+                        if (clean_v[i] != 0U) {
+                            const int pos = clean_cnt + __popc(vmask & ((1U << lane) - 1U));
+                            s_buf[pos] = clean_reg[i];
+                        }
+                        clean_cnt += __popc(vmask);
+                    }
+                    __syncwarp();
+                    if (clean_cnt > 0) {
+                        const float init_med = warp_bitonic_median(s_buf, clean_cnt, lane);
+                        if (init_med > 0.0f) {
+                            if (lane == 0U) {
                                 state.d_ema_power[f] = init_med;
-                                if (state.d_ema_mad != nullptr) {
-                                    int mad_cnt = 0;
-                                    for (int c = 0; c < nc; ++c) {
-                                        const std::size_t idx =
-                                            static_cast<std::size_t>(c) * n_freq + f;
-                                        if (d_chunk_rfi_mask[idx] == RFI_CLEAN) {
-                                            clean_buf[mad_cnt++] =
-                                                fabsf(d_chunk_power[idx] - init_med);
-                                        }
+                            }
+                            if (state.d_ema_mad != nullptr) {
+                                int pos_base = 0;
+                                for (int i = 0; i < 4; ++i) {
+                                    const unsigned int vmask =
+                                        __ballot_sync(0xFFFFFFFFu, clean_v[i] != 0U);
+                                    if (clean_v[i] != 0U) {
+                                        const int pos =
+                                            pos_base + __popc(vmask & ((1U << lane) - 1U));
+                                        s_buf[pos] = fabsf(clean_reg[i] - init_med);
                                     }
-                                    state.d_ema_mad[f] =
-                                        1.4826f * device_median_small(clean_buf, mad_cnt);
+                                    pos_base += __popc(vmask);
+                                }
+                                __syncwarp();
+                                const float init_mad =
+                                    1.4826f * warp_bitonic_median(s_buf, clean_cnt, lane);
+                                if (lane == 0U) {
+                                    state.d_ema_mad[f] = init_mad;
                                 }
                             }
                         }
                     }
                 }
-            } else if (allow_ema_update) {
-                state.d_ema_power[f] = (1.0f - alpha) * ema_p + alpha * chan_med_p;
-                if (state.d_ema_mad != nullptr) {
-                    state.d_ema_mad[f] = (1.0f - alpha) * ema_mad + alpha * chan_mad_p;
-                }
+            }
+        } else if (allow_ema_update && lane == 0U) {
+            state.d_ema_power[f] = (1.0f - alpha) * ema_p + alpha * chan_med_p;
+            if (state.d_ema_mad != nullptr) {
+                state.d_ema_mad[f] = (1.0f - alpha) * ema_mad + alpha * chan_mad_p;
             }
         }
+    }
 
-        if (d_channel_stats != nullptr) {
-            const float inv_nc = (n_chunks > 0) ? (1.0f / static_cast<float>(n_chunks)) : 0.0f;
-            RfiChannelStats st;
-            st.mean_power = sum_p * inv_nc;
-            st.mean_sk = sum_sk * inv_nc;
-            st.max_sk = max_sk;
-            st.freq_mad_z = freq_z;
-            st.flagged_chunk_fraction = static_cast<float>(flagged_chunks) * inv_nc;
-            st.flag_bits = chan_flag_bits;
-            d_channel_stats[f] = st;
-        }
+    if (lane == 0U && d_channel_stats != nullptr) {
+        const float inv_nc = (n_chunks > 0) ? (1.0f / static_cast<float>(n_chunks)) : 0.0f;
+        RfiChannelStats st;
+        st.mean_power = l_sum_p * inv_nc;
+        st.mean_sk = l_sum_sk * inv_nc;
+        st.max_sk = (n_chunks > 0) ? l_max_sk : 0.0f;
+        st.freq_mad_z = freq_z;
+        st.flagged_chunk_fraction = static_cast<float>(flagged_chunks) * inv_nc;
+        st.flag_bits = chan_flag_bits;
+        d_channel_stats[f] = st;
     }
 }
 
@@ -1367,20 +1833,50 @@ void launch_evaluate_rfi_flags_v2(
         static_cast<float>(std::max<std::size_t>(1, eff_samples_per_chunk)
                            * static_cast<std::size_t>(std::max(1, num_active_antennas)));
     const float sk_sigma_unit = 2.0f / std::sqrt(total_dof);
+    const int nc = static_cast<int>(std::min<std::size_t>(n_chunks, MAX_STACK_CHUNKS));
+    const std::size_t approx_stride =
+        (eff_samples_per_chunk > 0)
+            ? std::max<std::size_t>(1, (chunk_size + eff_samples_per_chunk - 1U)
+                                           / eff_samples_per_chunk)
+            : 1U;
 
-    evaluate_rfi_flags_v2_kernel<<<1, 512, 0, stream>>>(
+    const RfiEvalScratchView sc = get_eval_scratch(stream, n_freq, n_chunks);
+    const unsigned int freq_blocks =
+        static_cast<unsigned int>((n_freq + EVAL_WARPS_PER_BLOCK - 1U) / EVAL_WARPS_PER_BLOCK);
+    const unsigned int block_threads = EVAL_WARPS_PER_BLOCK * 32U;
+
+    rfi_phase_a_kernel<<<freq_blocks, block_threads, 0, stream>>>(
+        d_chunk_power, d_chunk_sk, d_static_notch, d_spatial_managed, d_exempt_channels, sc, n_freq,
+        nc, cfg.edge_channels_to_ignore);
+
+    rfi_phase_b_kernel<<<freq_blocks, block_threads, 0, stream>>>(
         d_chunk_power, d_chunk_sk, d_chunk_sat_fraction, d_chunk_arr_s1, d_chunk_arr_s2,
-        d_chunk_neff, d_static_notch, d_spatial_managed, d_channel_gains, d_chunk_rfi_mask,
-        d_channel_stats, d_valid_sample_counts, n_time, chunk_size, n_chunks, n_freq,
-        eff_samples_per_chunk, sk_sigma_unit, cfg.enable_sk_check, cfg.sk_sigma_threshold,
-        cfg.enable_multidepth_sk, cfg.multidepth_sk_sigma_threshold, cfg.enable_time_burst_check,
-        cfg.burst_sigma_threshold, cfg.enable_array_burst_detector,
-        cfg.array_burst_sigma_threshold, cfg.array_burst_min_occupancy, cfg.array_burst_ema_alpha,
-        cfg.enable_freq_mad_check, cfg.freq_window_half_width, cfg.mad_sigma_threshold,
-        cfg.enable_saturation_check, cfg.saturation_fraction_threshold, cfg.enable_morphology_sir,
-        cfg.enable_freq_shoulder_check, cfg.freq_shoulder_half_width, cfg.shoulder_sigma_threshold,
-        cfg.edge_channels_to_ignore, d_exempt_channels, cfg.enable_persistent_ema,
-        cfg.enable_ema_freq_prewhite, cfg.ema_alpha, cfg.enable_persistence_lock,
+        d_chunk_neff, d_channel_gains, d_chunk_rfi_mask, sc, n_time, chunk_size, n_chunks, n_freq,
+        nc, eff_samples_per_chunk, approx_stride, sk_sigma_unit, cfg.enable_sk_check,
+        cfg.sk_sigma_threshold, cfg.enable_multidepth_sk, cfg.multidepth_sk_sigma_threshold,
+        cfg.enable_time_burst_check, cfg.burst_sigma_threshold, cfg.enable_freq_mad_check,
+        cfg.freq_window_half_width, cfg.mad_sigma_threshold, cfg.enable_saturation_check,
+        cfg.saturation_fraction_threshold, cfg.enable_morphology_sir, cfg.enable_persistent_ema,
+        cfg.enable_ema_freq_prewhite, state);
+
+    if (cfg.enable_array_burst_detector && nc >= 4) {
+        rfi_phase_b5_array_burst_kernel<<<1, 256, 0, stream>>>(
+            d_chunk_rfi_mask, sc, n_freq, nc, cfg.array_burst_sigma_threshold,
+            cfg.array_burst_min_occupancy, cfg.array_burst_ema_alpha, state);
+    }
+
+    const bool run_shoulder = cfg.enable_freq_shoulder_check && cfg.freq_shoulder_half_width > 0;
+    if (run_shoulder) {
+        rfi_phase_c1_shoulder_kernel<<<freq_blocks, block_threads, 0, stream>>>(
+            d_chunk_power, d_channel_gains, d_chunk_rfi_mask, sc, n_chunks, n_freq,
+            cfg.freq_shoulder_half_width, cfg.shoulder_sigma_threshold);
+    }
+
+    rfi_phase_c2_finalize_kernel<<<freq_blocks, block_threads, 0, stream>>>(
+        d_chunk_power, d_chunk_sk, d_chunk_rfi_mask, d_channel_stats, d_valid_sample_counts, sc,
+        n_time, chunk_size, n_chunks, n_freq, nc, run_shoulder, cfg.enable_time_burst_check,
+        cfg.burst_sigma_threshold, cfg.enable_freq_mad_check, cfg.mad_sigma_threshold,
+        cfg.enable_persistent_ema, cfg.ema_alpha, cfg.enable_persistence_lock,
         cfg.persistence_trigger_frames, cfg.persistence_hold_frames,
         cfg.persistence_trigger_fraction, state);
 }
@@ -1404,7 +1900,14 @@ void launch_excise_rfi_chunks(int4x2_t* __restrict__ d_voltages,
 
     const bool use_vec_zero =
         (mode == RfiExcisionMode::ZERO_BLANK) && ((n_elem & 15ULL) == 0ULL);
-    dim3 block(use_vec_zero ? 16U : 64U, use_vec_zero ? 16U : 4U);
+    unsigned int bx = 64U;
+    unsigned int by = 4U;
+    if (use_vec_zero) {
+        const unsigned int vec_elems = static_cast<unsigned int>(n_elem >> 4);
+        bx = std::max(1U, std::min(16U, vec_elems));
+        by = 256U / bx;
+    }
+    dim3 block(bx, by);
     dim3 grid(static_cast<unsigned int>(n_freq), static_cast<unsigned int>(n_chunks));
 
     if (mode == RfiExcisionMode::NOISE_REPLACE) {

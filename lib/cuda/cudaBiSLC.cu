@@ -1,11 +1,12 @@
 #include "cudaBiSLC.hpp"
 #include "cudaUtils.hpp"
 
-#include <cuda_runtime.h>
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cuda_runtime.h>
 #include <stdexcept>
 #include <vector>
 
@@ -44,29 +45,31 @@ void compute_beam_coupling_and_inverses(
     constexpr double TWO_PI = charts::constants::two_pi;
     constexpr double C = charts::constants::speed_of_light_m_per_s;
 
-    std::vector<float2> A_local(B * B);
+    std::vector<double2> A_local(B * B);
     std::vector<float2> M_local(B * B);
 
     for (std::size_t f = 0; f < n_freq; ++f) {
         const double k = TWO_PI * frequencies_hz[f] / C;
 
         for (std::size_t i = 0; i < B; ++i) {
+            A_local[i * B + i] = make_double2(1.0, 0.0);
             const bool cal_i = (i >= 64) || (((beam_calibration_mask >> i) & 1ULL) != 0ULL);
-            for (std::size_t j = 0; j < B; ++j) {
+            for (std::size_t j = i + 1; j < B; ++j) {
                 const bool cal_j = (j >= 64) || (((beam_calibration_mask >> j) & 1ULL) != 0ULL);
-                if (i == j) {
-                    A_local[i * B + j] = make_float2(1.0f, 0.0f);
-                    continue;
-                }
                 if (!cal_i || !cal_j) {
-                    A_local[i * B + j] = make_float2(0.0f, 0.0f);
+                    A_local[i * B + j] = make_double2(0.0, 0.0);
+                    A_local[j * B + i] = make_double2(0.0, 0.0);
                     continue;
                 }
 
-                // Phase sign matching DirectBeamformer response to source j steered at i: s_i - s_j
-                const double dl = static_cast<double>(targets[i].direction.x - targets[j].direction.x);
-                const double dm = static_cast<double>(targets[i].direction.y - targets[j].direction.y);
-                const double dn = static_cast<double>(targets[i].direction.z - targets[j].direction.z);
+                // Phase sign matching DirectBeamformer response to source j steered at i: s_i - s_j.
+                // A is Hermitian: A_{j, i} = conj(A_{i, j}).
+                const double dl =
+                    static_cast<double>(targets[i].direction.x) - static_cast<double>(targets[j].direction.x);
+                const double dm =
+                    static_cast<double>(targets[i].direction.y) - static_cast<double>(targets[j].direction.y);
+                const double dn =
+                    static_cast<double>(targets[i].direction.z) - static_cast<double>(targets[j].direction.z);
 
                 double sum_r = 0.0;
                 double sum_i = 0.0;
@@ -90,9 +93,10 @@ void compute_beam_coupling_and_inverses(
                     sum_i += w_t * std::sin(phase);
                 }
 
-                A_local[i * B + j] = make_float2(
-                    static_cast<float>(sum_r * inv_diag),
-                    static_cast<float>(sum_i * inv_diag));
+                const double ar = sum_r * inv_diag;
+                const double ai = sum_i * inv_diag;
+                A_local[i * B + j] = make_double2(ar, ai);
+                A_local[j * B + i] = make_double2(ar, -ai);
             }
         }
 
@@ -103,7 +107,8 @@ void compute_beam_coupling_and_inverses(
         for (std::size_t idx = 0; idx < B * B; ++idx) {
             M_out[f_offset + idx] = M_local[idx];
             if (A_out != nullptr) {
-                A_out[f_offset + idx] = A_local[idx];
+                A_out[f_offset + idx] =
+                    make_float2(static_cast<float>(A_local[idx].x), static_cast<float>(A_local[idx].y));
             }
         }
     }
@@ -112,7 +117,7 @@ void compute_beam_coupling_and_inverses(
 namespace {
 
 // ============================================================================
-// GPU Kernel 1: Compute A(f) and Invert M(f) = (A(f) + eps*I)^-1 on Device
+// GPU Kernel 1: Hermitian FP64 A(f) Assembly & FP64 Gauss-Jordan Inversion
 // ============================================================================
 template <int MAX_B>
 __global__ void __launch_bounds__(256)
@@ -136,17 +141,17 @@ compute_and_invert_bislc_matrices_kernel(
     const unsigned int tid = threadIdx.x;
     const double k = __ldg(&d_wavenumbers[f]);
 
-    __shared__ float2 s_aug[MAX_B][2 * MAX_B];
-    __shared__ float2 s_factors[MAX_B];
-    __shared__ float s_diag_pow;
+    __shared__ double2 s_aug[MAX_B][2 * MAX_B];
+    __shared__ double2 s_factors[MAX_B];
+    __shared__ double s_diag_pow;
 
     if (tid == 0) {
         if (d_norm_taper != nullptr) {
-            float diag_sum = 0.0f;
+            double diag_sum = 0.0;
             for (std::size_t a = 0; a < n_elem; ++a) {
                 const float t_a = __ldg(&d_norm_taper[a]);
                 if (t_a > 0.0f) {
-                    diag_sum += t_a;
+                    diag_sum += static_cast<double>(t_a);
                 }
             }
             s_diag_pow = diag_sum;
@@ -157,39 +162,52 @@ compute_and_invert_bislc_matrices_kernel(
                     cnt++;
                 }
             }
-            s_diag_pow = static_cast<float>(cnt);
+            s_diag_pow = static_cast<double>(cnt);
         }
     }
     __syncthreads();
 
-    const float inv_diag = (s_diag_pow > 0.0f) ? (1.0f / s_diag_pow) : 0.0f;
+    const double inv_diag = (s_diag_pow > 0.0) ? (1.0 / s_diag_pow) : 0.0;
+    const double eps = static_cast<double>(diag_loading);
     const std::size_t total_pairs = B * B;
 
-    // Step 1: Compute A_{i, j}(f) entries in parallel across threads
+    // Step 1: Compute upper triangle (i <= j) in FP64 and mirror conjugate to lower triangle.
     for (std::size_t idx = tid; idx < total_pairs; idx += blockDim.x) {
         const std::size_t i = idx / B;
         const std::size_t j = idx % B;
+        s_aug[i][B + j] = (i == j) ? make_double2(1.0, 0.0) : make_double2(0.0, 0.0);
+        if (i > j) {
+            continue;
+        }
+
         const bool cal_i = (i >= 64) || (((beam_calibration_mask >> i) & 1ULL) != 0ULL);
         const bool cal_j = (j >= 64) || (((beam_calibration_mask >> j) & 1ULL) != 0ULL);
 
-        float2 a_val = make_float2(0.0f, 0.0f);
         if (i == j) {
-            a_val = make_float2(1.0f, 0.0f);
-        } else if (cal_i && cal_j) {
+            const double2 a_val = make_double2(1.0, 0.0);
+            if (d_A != nullptr) {
+                d_A[f * total_pairs + idx] = make_float2(1.0f, 0.0f);
+            }
+            s_aug[i][i] = cal_i ? make_double2(1.0 + eps, 0.0) : a_val;
+            continue;
+        }
+
+        double2 a_val = make_double2(0.0, 0.0);
+        if (cal_i && cal_j) {
             const DirectDirection3D di = d_dirs[i];
             const DirectDirection3D dj = d_dirs[j];
-            const double dl = static_cast<double>(di.x - dj.x);
-            const double dm = static_cast<double>(di.y - dj.y);
-            const double dn = static_cast<double>(di.z - dj.z);
+            const double dl = static_cast<double>(di.x) - static_cast<double>(dj.x);
+            const double dm = static_cast<double>(di.y) - static_cast<double>(dj.y);
+            const double dn = static_cast<double>(di.z) - static_cast<double>(dj.z);
 
-            float sum_r = 0.0f;
-            float sum_i = 0.0f;
+            double sum_r = 0.0;
+            double sum_i = 0.0;
             for (std::size_t a = 0; a < n_elem; ++a) {
-                float w_t = 1.0f;
+                double w_t = 1.0;
                 if (d_norm_taper != nullptr) {
                     const float t_a = __ldg(&d_norm_taper[a]);
                     if (t_a <= 0.0f) continue;
-                    w_t = t_a;
+                    w_t = static_cast<double>(t_a);
                 } else if (d_mask != nullptr && __ldg(&d_mask[a]) == 0) {
                     continue;
                 }
@@ -197,27 +215,30 @@ compute_and_invert_bislc_matrices_kernel(
                 const double delay_m = static_cast<double>(pos.x) * dl +
                                        static_cast<double>(pos.y) * dm +
                                        static_cast<double>(pos.z) * dn;
-                const float phase = static_cast<float>(k * delay_m);
-                float s, c;
-                __sincosf(phase, &s, &c);
-                sum_r = fmaf(w_t, c, sum_r);
-                sum_i = fmaf(w_t, s, sum_i);
+                const double phase = k * delay_m;
+                double s, c;
+                sincos(phase, &s, &c);
+                sum_r = fma(w_t, c, sum_r);
+                sum_i = fma(w_t, s, sum_i);
             }
-            a_val = make_float2(sum_r * inv_diag, sum_i * inv_diag);
+            a_val = make_double2(sum_r * inv_diag, sum_i * inv_diag);
         }
 
+        const double2 a_conj = make_double2(a_val.x, -a_val.y);
+        s_aug[i][j] = a_val;
+        s_aug[j][i] = a_conj;
         if (d_A != nullptr) {
-            d_A[f * total_pairs + idx] = a_val;
+            d_A[f * total_pairs + i * B + j] =
+                make_float2(static_cast<float>(a_val.x), static_cast<float>(a_val.y));
+            d_A[f * total_pairs + j * B + i] =
+                make_float2(static_cast<float>(a_conj.x), static_cast<float>(a_conj.y));
         }
-
-        s_aug[i][j] = (i == j && cal_i) ? make_float2(a_val.x + diag_loading, a_val.y) : a_val;
-        s_aug[i][B + j] = (i == j) ? make_float2(1.0f, 0.0f) : make_float2(0.0f, 0.0f);
     }
     __syncthreads();
 
-    // Step 2: Parallel Gauss-Jordan elimination in Shared Memory
+    // Step 2: Parallel FP64 Gauss-Jordan elimination with partial pivoting in shared memory.
     __shared__ std::size_t s_pivot_row;
-    __shared__ float2 s_pivot_val;
+    __shared__ double2 s_pivot_val;
     __shared__ bool s_singular;
 
     if (tid == 0) s_singular = false;
@@ -226,18 +247,20 @@ compute_and_invert_bislc_matrices_kernel(
     for (std::size_t col = 0; col < B; ++col) {
         if (tid == 0) {
             std::size_t best_r = col;
-            float max_norm = s_aug[col][col].x * s_aug[col][col].x +
-                             s_aug[col][col].y * s_aug[col][col].y;
+            double max_norm = s_aug[col][col].x * s_aug[col][col].x +
+                              s_aug[col][col].y * s_aug[col][col].y;
             for (std::size_t r = col + 1; r < B; ++r) {
-                const float2 v = s_aug[r][col];
-                const float n_sq = v.x * v.x + v.y * v.y;
+                const double2 v = s_aug[r][col];
+                const double n_sq = v.x * v.x + v.y * v.y;
                 if (n_sq > max_norm) {
                     max_norm = n_sq;
                     best_r = r;
                 }
             }
             s_pivot_row = best_r;
-            if (max_norm < 1.0e-14f) {
+            const double scale = 1.0 + fabs(eps);
+            const double tol = fmax(1.0e-12, static_cast<double>(B) * DBL_EPSILON) * scale;
+            if (!(max_norm > tol * tol)) {
                 s_singular = true;
             }
         }
@@ -245,9 +268,8 @@ compute_and_invert_bislc_matrices_kernel(
 
         if (s_singular) break;
 
-        // Swap pivot row across 2*B columns in parallel
         if (s_pivot_row != col && tid < 2 * B) {
-            const float2 tmp = s_aug[col][tid];
+            const double2 tmp = s_aug[col][tid];
             s_aug[col][tid] = s_aug[s_pivot_row][tid];
             s_aug[s_pivot_row][tid] = tmp;
         }
@@ -258,30 +280,27 @@ compute_and_invert_bislc_matrices_kernel(
         }
         __syncthreads();
 
-        // Normalize pivot row
         if (tid < 2 * B) {
-            const float2 num = s_aug[col][tid];
-            const float den = s_pivot_val.x * s_pivot_val.x + s_pivot_val.y * s_pivot_val.y;
-            const float inv_den = 1.0f / den;
-            s_aug[col][tid] = make_float2(
+            const double2 num = s_aug[col][tid];
+            const double den = s_pivot_val.x * s_pivot_val.x + s_pivot_val.y * s_pivot_val.y;
+            const double inv_den = 1.0 / den;
+            s_aug[col][tid] = make_double2(
                 (num.x * s_pivot_val.x + num.y * s_pivot_val.y) * inv_den,
                 (num.y * s_pivot_val.x - num.x * s_pivot_val.y) * inv_den);
         }
         __syncthreads();
 
-        // Cache elimination factors in shared memory to avoid data race
         if (tid < B) {
             s_factors[tid] = s_aug[tid][col];
         }
         __syncthreads();
 
-        // Eliminate other rows in parallel
         for (std::size_t idx = tid; idx < B * (2 * B); idx += blockDim.x) {
             const std::size_t r = idx / (2 * B);
             const std::size_t c = idx % (2 * B);
             if (r != col && c >= col) {
-                const float2 factor = s_factors[r];
-                const float2 p_row_val = s_aug[col][c];
+                const double2 factor = s_factors[r];
+                const double2 p_row_val = s_aug[col][c];
                 s_aug[r][c].x -= (factor.x * p_row_val.x - factor.y * p_row_val.y);
                 s_aug[r][c].y -= (factor.x * p_row_val.y + factor.y * p_row_val.x);
             }
@@ -289,29 +308,33 @@ compute_and_invert_bislc_matrices_kernel(
         __syncthreads();
     }
 
-    // Step 3: Write inverted matrix M(f) to global memory with stride B * B
+    // Step 3: Write FP32 inverse M(f) to global memory with stride B * B
     for (std::size_t idx = tid; idx < total_pairs; idx += blockDim.x) {
         const std::size_t i = idx / B;
         const std::size_t j = idx % B;
         if (s_singular) {
-            d_M[f * total_pairs + idx] = (i == j) ? make_float2(1.0f, 0.0f) : make_float2(0.0f, 0.0f);
+            d_M[f * total_pairs + idx] =
+                (i == j) ? make_float2(1.0f, 0.0f) : make_float2(0.0f, 0.0f);
         } else {
-            d_M[f * total_pairs + idx] = s_aug[i][B + j];
+            const double2 v = s_aug[i][B + j];
+            d_M[f * total_pairs + idx] =
+                make_float2(static_cast<float>(v.x), static_cast<float>(v.y));
         }
     }
 }
 
 // ============================================================================
-// GPU Kernel 2: Bank-Conflict-Free Blackwell BiSLC Unmixing Kernel
+// GPU Kernel 2: Bank-Conflict-Free Blackwell BiSLC Unmixing Kernels
 // ============================================================================
 constexpr int WARPS_PER_BLOCK = 4;
 constexpr int TIME_CHUNK_SIZE = 256;
 
+// Note: cleaned and formed may alias in in-place mode; do not mark them __restrict__.
 template <int B_MAX, int N_POL, int FREQ_LANES = 32>
 __global__ void __launch_bounds__(FREQ_LANES * WARPS_PER_BLOCK, 4)
 bislc_unmixing_blackwell_kernel(
-    float2* __restrict__ cleaned,
-    const float2* __restrict__ formed,
+    float2* cleaned,
+    const float2* formed,
     const float2* __restrict__ unmix_matrices,
     const std::size_t n_time,
     const std::size_t n_freq,
@@ -319,7 +342,6 @@ bislc_unmixing_blackwell_kernel(
     const std::size_t max_beams_stride) {
 
     // Transposed layout [B_MAX][B_MAX][FREQ_LANES]: lane is innermost!
-    // Guarantees 100% bank-conflict-free shared memory loads across all threads in a warp.
     __shared__ float2 s_M[B_MAX][B_MAX][FREQ_LANES];
 
     const unsigned int lane = threadIdx.x;    // 0..FREQ_LANES - 1
@@ -331,7 +353,6 @@ bislc_unmixing_blackwell_kernel(
     const std::size_t f = f_base + lane;
     const std::size_t t_base = static_cast<std::size_t>(blockIdx.y) * TIME_CHUNK_SIZE;
 
-    // 1. Cooperative load of M(f) using active_beams * active_beams stride
     const std::size_t elems_per_mat = active_beams * active_beams;
     const std::size_t total_mat_elems = FREQ_LANES * elems_per_mat;
 
@@ -371,7 +392,7 @@ bislc_unmixing_blackwell_kernel(
             if (b < active_beams) {
                 #pragma unroll
                 for (int p = 0; p < N_POL; ++p) {
-                    y[b][p] = __ldg(&in_ptr[b * N_POL + p]);
+                    y[b][p] = in_ptr[b * N_POL + p];
                 }
             }
         }
@@ -402,7 +423,6 @@ bislc_unmixing_blackwell_kernel(
             }
         }
 
-        // Explicitly zero inactive beams up to max_beams_stride
         for (std::size_t i = active_beams; i < max_beams_stride; ++i) {
             #pragma unroll
             for (int p = 0; p < N_POL; ++p) {
@@ -412,6 +432,108 @@ bislc_unmixing_blackwell_kernel(
 
         in_ptr += stride_time;
         out_ptr += stride_time;
+    }
+}
+
+// Warp-parallel beam-major kernel for 9 <= active_beams <= 32:
+// Each warp (32 lanes) owns 1 frequency and 1 time sample, with lane i owning beam i.
+// Guarantees 100% coalesced beam loads/stores, bank-conflict-free s_M_T[j][i],
+// and warp-shuffle broadcasts of y[j] (only 2*N_POL registers for y instead of 64*N_POL).
+template <int N_POL>
+__global__ void __launch_bounds__(128, 8)
+bislc_unmixing_warp_beam_kernel(
+    float2* cleaned,
+    const float2* formed,
+    const float2* __restrict__ unmix_matrices,
+    const std::size_t n_time,
+    const std::size_t n_freq,
+    const std::size_t active_beams,
+    const std::size_t max_beams_stride) {
+
+    // Transposed M(f): s_MT[col][row] so at step j, lane i reads s_MT[j][i] contiguously.
+    __shared__ float2 s_MT[32][32];
+
+    const unsigned int lane = threadIdx.x;    // 0..31 -> beam index i
+    const unsigned int warp_id = threadIdx.y; // 0..3
+    const unsigned int tid = warp_id * 32U + lane;
+
+    const std::size_t f = blockIdx.x;
+    if (f >= n_freq) return;
+
+    const std::size_t elems_per_mat = active_beams * active_beams;
+    const float2* M_f = unmix_matrices + f * elems_per_mat;
+    for (std::size_t idx = tid; idx < elems_per_mat; idx += 128U) {
+        const std::size_t row = idx / active_beams;
+        const std::size_t col = idx % active_beams;
+        s_MT[col][row] = __ldg(&M_f[idx]);
+    }
+    __syncthreads();
+
+    const std::size_t t_base = static_cast<std::size_t>(blockIdx.y) * TIME_CHUNK_SIZE;
+    const std::size_t t_end =
+        (t_base + TIME_CHUNK_SIZE < n_time) ? (t_base + TIME_CHUNK_SIZE) : n_time;
+    const std::size_t t_start = t_base + warp_id;
+    if (t_start >= t_end) return;
+
+    const std::size_t beam_pol_stride = max_beams_stride * N_POL;
+    const std::size_t stride_time = n_freq * beam_pol_stride;
+    const std::size_t step_time = 4ULL * stride_time;
+    const std::size_t base_offset = (t_start * n_freq + f) * beam_pol_stride;
+
+    const float2* in_ptr = formed + base_offset;
+    float2* out_ptr = cleaned + base_offset;
+    const int n_b = static_cast<int>(active_beams);
+    const bool active_lane = (static_cast<int>(lane) < n_b);
+
+    for (std::size_t t = t_start; t < t_end; t += 4U) {
+        float2 y_me[N_POL];
+        if (active_lane) {
+            #pragma unroll
+            for (int p = 0; p < N_POL; ++p) {
+                y_me[p] = in_ptr[lane * N_POL + p];
+            }
+        } else {
+            #pragma unroll
+            for (int p = 0; p < N_POL; ++p) {
+                y_me[p] = make_float2(0.0f, 0.0f);
+            }
+        }
+
+        float sr[N_POL] = {0.0f};
+        float si[N_POL] = {0.0f};
+        for (int j = 0; j < n_b; ++j) {
+            const float2 mij = active_lane ? s_MT[j][lane] : make_float2(0.0f, 0.0f);
+            #pragma unroll
+            for (int p = 0; p < N_POL; ++p) {
+                const float yjx = __shfl_sync(0xFFFFFFFFu, y_me[p].x, j);
+                const float yjy = __shfl_sync(0xFFFFFFFFu, y_me[p].y, j);
+                sr[p] = fmaf(mij.x, yjx, fmaf(-mij.y, yjy, sr[p]));
+                si[p] = fmaf(mij.x, yjy, fmaf(mij.y, yjx, si[p]));
+            }
+        }
+
+        if (active_lane) {
+            #pragma unroll
+            for (int p = 0; p < N_POL; ++p) {
+                out_ptr[lane * N_POL + p] = make_float2(sr[p], si[p]);
+            }
+        } else if (lane < max_beams_stride) {
+            #pragma unroll
+            for (int p = 0; p < N_POL; ++p) {
+                out_ptr[lane * N_POL + p] = make_float2(0.0f, 0.0f);
+            }
+        }
+        if (max_beams_stride > 32U) {
+            for (std::size_t i = 32U + lane; i < max_beams_stride; i += 32U) {
+                #pragma unroll
+                for (int p = 0; p < N_POL; ++p) {
+                    out_ptr[i * N_POL + p] = make_float2(0.0f, 0.0f);
+                }
+            }
+        }
+
+        in_ptr += step_time;
+        out_ptr += step_time;
     }
 }
 
@@ -521,43 +643,29 @@ void launch_bislc_unmixing(
 
     const std::size_t active = std::min(num_active_beams, MAX_BISLC_BEAMS);
     const std::size_t stride = std::max(max_beams_stride, active);
+    const unsigned int grid_y =
+        static_cast<unsigned int>((n_time + TIME_CHUNK_SIZE - 1U) / TIME_CHUNK_SIZE);
 
     auto dispatch_b = [&](auto pol_tag) {
         constexpr int NP = decltype(pol_tag)::value;
         if (active <= 2) {
             const unsigned int grid_x = static_cast<unsigned int>((n_freq + 31U) / 32U);
-            const unsigned int grid_y =
-                static_cast<unsigned int>((n_time + TIME_CHUNK_SIZE - 1U) / TIME_CHUNK_SIZE);
             bislc_unmixing_blackwell_kernel<2, NP, 32>
                 <<<dim3(grid_x, grid_y), dim3(32, WARPS_PER_BLOCK), 0, stream>>>(
                     d_cleaned_voltages, d_formed_voltages, d_unmix_matrices, n_time, n_freq, active, stride);
         } else if (active <= 4) {
             const unsigned int grid_x = static_cast<unsigned int>((n_freq + 31U) / 32U);
-            const unsigned int grid_y =
-                static_cast<unsigned int>((n_time + TIME_CHUNK_SIZE - 1U) / TIME_CHUNK_SIZE);
             bislc_unmixing_blackwell_kernel<4, NP, 32>
                 <<<dim3(grid_x, grid_y), dim3(32, WARPS_PER_BLOCK), 0, stream>>>(
                     d_cleaned_voltages, d_formed_voltages, d_unmix_matrices, n_time, n_freq, active, stride);
         } else if (active <= 8) {
             const unsigned int grid_x = static_cast<unsigned int>((n_freq + 31U) / 32U);
-            const unsigned int grid_y =
-                static_cast<unsigned int>((n_time + TIME_CHUNK_SIZE - 1U) / TIME_CHUNK_SIZE);
             bislc_unmixing_blackwell_kernel<8, NP, 32>
                 <<<dim3(grid_x, grid_y), dim3(32, WARPS_PER_BLOCK), 0, stream>>>(
                     d_cleaned_voltages, d_formed_voltages, d_unmix_matrices, n_time, n_freq, active, stride);
-        } else if (active <= 16) {
-            const unsigned int grid_x = static_cast<unsigned int>((n_freq + 15U) / 16U);
-            const unsigned int grid_y =
-                static_cast<unsigned int>((n_time + TIME_CHUNK_SIZE - 1U) / TIME_CHUNK_SIZE);
-            bislc_unmixing_blackwell_kernel<16, NP, 16>
-                <<<dim3(grid_x, grid_y), dim3(16, WARPS_PER_BLOCK), 0, stream>>>(
-                    d_cleaned_voltages, d_formed_voltages, d_unmix_matrices, n_time, n_freq, active, stride);
         } else {
-            const unsigned int grid_x = static_cast<unsigned int>((n_freq + 3U) / 4U);
-            const unsigned int grid_y =
-                static_cast<unsigned int>((n_time + TIME_CHUNK_SIZE - 1U) / TIME_CHUNK_SIZE);
-            bislc_unmixing_blackwell_kernel<32, NP, 4>
-                <<<dim3(grid_x, grid_y), dim3(4, WARPS_PER_BLOCK), 0, stream>>>(
+            bislc_unmixing_warp_beam_kernel<NP>
+                <<<dim3(static_cast<unsigned int>(n_freq), grid_y), dim3(32, 4), 0, stream>>>(
                     d_cleaned_voltages, d_formed_voltages, d_unmix_matrices, n_time, n_freq, active, stride);
         }
     };

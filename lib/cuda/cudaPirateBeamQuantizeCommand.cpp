@@ -88,6 +88,7 @@ cudaPirateBeamQuantizeCommand::cudaPirateBeamQuantizeCommand(Config& config,
     gpu_buffers_used.push_back(std::make_tuple(_gpu_mem_pirate, false, true, true));
     device.register_gpu_memory_name(_gpu_mem_pirate);
 
+    device.set_thread_device();
     const std::size_t n_frb = _cfg.samples_per_data_set / _cfg.seq_per_frb_time_sample;
     const std::size_t int_elems = _cfg.num_beams * _cfg.num_freq * n_frb;
     const std::size_t valid_elems = _cfg.num_freq * n_frb;
@@ -96,6 +97,7 @@ cudaPirateBeamQuantizeCommand::cudaPirateBeamQuantizeCommand(Config& config,
 }
 
 cudaPirateBeamQuantizeCommand::~cudaPirateBeamQuantizeCommand() {
+    device.set_thread_device();
     if (_d_scratch_intensity) {
         cudaFree(_d_scratch_intensity);
         _d_scratch_intensity = nullptr;
@@ -107,7 +109,7 @@ cudaPirateBeamQuantizeCommand::~cudaPirateBeamQuantizeCommand() {
 }
 
 cudaEvent_t cudaPirateBeamQuantizeCommand::execute(cudaPipelineState&,
-                                                   const std::vector<cudaEvent_t>&) {
+                                                   const std::vector<cudaEvent_t>& pre_events) {
     pre_execute();
 
     const std::size_t in_bytes = _cfg.samples_per_data_set * _cfg.num_freq * _cfg.max_beams
@@ -139,6 +141,11 @@ cudaEvent_t cudaPirateBeamQuantizeCommand::execute(cudaPipelineState&,
         device.get_gpu_memory_array_metadata(_gpu_mem_formed_beams, gpu_frame_id);
     if (meta) {
         device.claim_gpu_memory_array_metadata(_gpu_mem_pirate, gpu_frame_id, meta);
+    }
+
+    if (pre_events[cuda_stream_id]) {
+        CHECK_CUDA_ERROR(
+            cudaStreamWaitEvent(device.getStream(cuda_stream_id), pre_events[cuda_stream_id], 0));
     }
 
     record_start_event();
