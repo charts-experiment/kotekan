@@ -15,7 +15,7 @@ Fork of `kotekan` (`charts-experiment/kotekan`) for the CHARTS radio telescope.
 - `charts/` — production YAML configs (`charts/config/`), CI validators (`charts/ci/`), docs (`SIGN_CONVENTION.md`, `CONTRIBUTING.md`), live scripts (`charts/scripts/`).
 - `test_charts/` — CHARTS CUDA test/benchmark binaries (`CMakeLists.txt`, `EXCLUDE_FROM_ALL`), simulation framework (`sim/`), pytest suite (`tests/`).
 - `lib/cuda/` — CHARTS GPU commands/kernels (`cudaDirectBeamTracker*`, `cudaBeamTrackerV5*`, `cudaChartsBeamformer*`, `cudaShuffleAstron*`, `cudaCorrelatorAstron*`, `cudaVisibilityCalibrator*`, `cudaAntennaMask*`, `cudaBiSLC*`, `cudaTransientTrigger*`, `cudaRfiMitigation*`, `cudaPirateBeamQuantize*`, `cudaBeamUpchannelize*`, `charts*.hpp`). See `lib/cuda/AGENTS.md`.
-- `lib/stages/` — CHARTS CPU stages (`charts*`, `pirateNetworkSend.*`, `sengineNetworkSend.*`, `runMetadataWriter.*`, `correlationAVX.*`).
+- `lib/stages/` — CHARTS CPU stages (`charts*`, `pirateNetworkSend.*`, `sengineNetworkSend.*`, `runMetadataWriter.*`).
 - `lib/dpdk/` — RFSoC packet handlers (`rfsocHandler*.hpp`, `dpdkCore.cpp`, `zeroSamples.cpp`).
 - `lib/core/chartsConstants.hpp`, `lib/core/chartsDispersion.hpp`, `lib/metadata/chartsMetadata.*`, `lib/utils/charts*`.
 
