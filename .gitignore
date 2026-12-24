@@ -75,7 +75,8 @@ conversation_log.txt
 data_stream_test.txt
 deployment memory.txt
 local_build_test_output.txt
-.agents/
+.agents/*
+!.agents/skills/
 !.agents/skills/**
 
 
