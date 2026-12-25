@@ -632,6 +632,13 @@ void launch_reduce_beam_power_formatted(
     std::size_t n_pol = 1, const std::uint8_t* d_rfi_mask = nullptr, std::size_t chunk_size = 256,
     DirectOutputFormat output_format = DirectOutputFormat::COMPLEX64, float output_scale = 1.0f);
 
+void launch_reduce_beam_filterbank_formatted(
+    const void* d_voltages, float* d_filterbank, std::size_t n_time, std::size_t n_freq,
+    std::size_t active_beams, std::size_t max_beams_stride, std::size_t presum_samples,
+    cudaStream_t stream = nullptr, std::size_t n_pol = 1, const std::uint8_t* d_rfi_mask = nullptr,
+    std::size_t chunk_size = 256,
+    DirectOutputFormat output_format = DirectOutputFormat::COMPLEX64, float output_scale = 1.0f);
+
 void launch_convert_complex64_to_complex32(const float2* d_in, void* d_out_fp16,
                                            std::size_t n_elements, cudaStream_t stream = nullptr);
 

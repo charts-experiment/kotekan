@@ -1,0 +1,445 @@
+---
+# ==============================================================================
+# CHARTS 24/7 Multi-Beam Direct Tracker, Transient Trigger & Selective Writer
+# ==============================================================================
+# Persistent multi-beam engine designed to run continuously across LST transits:
+#   - 8 concurrent beams (6 science + 1 canary + 1 off-source RFI veto on slot 7)
+#   - Tensor Core WMMA auto-enabled for sidereal celestial targets via
+#     subframe_interp_phase_threshold_rad: 0.02
+#   - Live GPU filterbank reduction + multi-second DispersedSweepDetector
+#     (Vela DM ~ 68 through FRB/magnetar DM > 500 pc cm^-3) with DM=0 & veto-beam
+#     anti-coincidence rejection
+#   - chartsTriggeredRawWrite supporting concurrent named jobs and per-beam
+#     selective column extraction via POST /direct_tracker/record
+#   - Modular per-subband GPU shards (/gpu/gpu_0, /gpu/gpu_1) ready to split
+#     cleanly across half-band nodes when scaling to 256 antennas
+# ==============================================================================
+
+type: config
+log_level: info
+cpu_affinity: [6, 7, 8, 9]
+rest_server_port: 12048
+
+# Array Dimensions & Sampling Parameters
+num_elements: 64
+n_channels_per_packet: 168
+local_subbands_per_packet: 2
+num_local_freq: 336
+
+sample_period_s: 3.333333333333e-6
+samples_per_data_set: 15360
+frame_arrival_period: samples_per_data_set * sample_period_s
+bytes_per_dataset: n_channels_per_packet * local_subbands_per_packet * samples_per_data_set
+capture_n_frames: 0
+
+buffer_depth: 12
+gpu_buffer_depth: 3
+
+spacing_m: 0.6
+max_beams: 8
+initial_active_beams: 8
+sizeof_formed_sample: 1          # int4x2 (1 byte/complex sample); set 2 for int8x2
+
+custom_antenna_positions: &charts_custom_antenna_positions
+  - [0.000000, 0.000000, 0.000000]
+  - [-0.599469, 0.025230, 0.000000]
+  - [-1.198939, 0.050460, 0.000000]
+  - [-1.798408, 0.075690, 0.000000]
+  - [-2.397877, 0.100920, 0.000000]
+  - [-2.997347, 0.126150, 0.000000]
+  - [-3.596816, 0.151380, 0.000000]
+  - [-4.196285, 0.176610, 0.000000]
+  - [0.050460, 1.198939, 0.000000]
+  - [-0.549009, 1.224169, 0.000000]
+  - [-1.173709, 0.649929, 0.000000]
+  - [-1.773178, 0.675159, 0.000000]
+  - [-1.148479, 1.249399, 0.000000]
+  - [-1.747948, 1.274629, 0.000000]
+  - [-3.571586, 0.750849, 0.000000]
+  - [-4.171055, 0.776079, 0.000000]
+  - [0.050460, 1.198939, 0.000000]
+  - [-0.549009, 1.224169, 0.000000]
+  - [-1.148479, 1.249399, 0.000000]
+  - [-1.747948, 1.274629, 0.000000]
+  - [-2.347417, 1.299859, 0.000000]
+  - [-2.946886, 1.325089, 0.000000]
+  - [-3.546356, 1.350319, 0.000000]
+  - [-4.145825, 1.375549, 0.000000]
+  - [0.075690, 1.798408, 0.000000]
+  - [-0.523779, 1.823638, 0.000000]
+  - [-1.123249, 1.848868, 0.000000]
+  - [-1.722718, 1.874098, 0.000000]
+  - [-2.322187, 1.899328, 0.000000]
+  - [-2.921656, 1.924558, 0.000000]
+  - [-3.521126, 1.949788, 0.000000]
+  - [-4.120595, 1.975018, 0.000000]
+  - [0.025230, 0.599469, 0.000000]
+  - [-0.574239, 0.624699, 0.000000]
+  - [-1.173709, 0.649929, 0.000000]
+  - [-1.773178, 0.675159, 0.000000]
+  - [-2.372647, 0.700389, 0.000000]
+  - [-2.972116, 0.725619, 0.000000]
+  - [-3.571586, 0.750849, 0.000000]
+  - [-4.095365, 2.574487, 0.000000]
+  - [0.126150, 2.997347, 0.000000]
+  - [-0.473319, 3.022577, 0.000000]
+  - [-2.347417, 1.299859, 0.000000]
+  - [-2.946886, 1.325089, 0.000000]
+  - [-2.271727, 3.098267, 0.000000]
+  - [-3.546356, 1.350319, 0.000000]
+  - [-4.145825, 1.375549, 0.000000]
+  - [-4.070135, 3.173957, 0.000000]
+  - [0.151380, 3.596816, 0.000000]
+  - [-0.448089, 3.622046, 0.000000]
+  - [-1.047558, 3.647276, 0.000000]
+  - [-1.647028, 3.672506, 0.000000]
+  - [-2.246497, 3.697736, 0.000000]
+  - [-2.845966, 3.722966, 0.000000]
+  - [-3.445436, 3.748196, 0.000000]
+  - [-4.044905, 3.773426, 0.000000]
+  - [0.176610, 4.196285, 0.000000]
+  - [-0.422859, 4.221515, 0.000000]
+  - [-1.022328, 4.246745, 0.000000]
+  - [-1.621798, 4.271975, 0.000000]
+  - [-2.221267, 4.297205, 0.000000]
+  - [-2.820736, 4.322435, 0.000000]
+  - [-3.420206, 4.347665, 0.000000]
+  - [-4.019675, 4.372895, 0.000000]
+
+main_pool:
+    kotekan_metadata_pool: chartsMetadata
+    num_metadata_objects: buffer_depth * 15
+
+network_capture_buf_0:
+    kotekan_buffer: standard
+    num_frames: buffer_depth
+    frame_size: bytes_per_dataset * num_elements
+    numa_node: 0
+    metadata_pool: main_pool
+    zero_new_frames: true
+    mlock_frames: false
+
+mask_buffer_zeros_0:
+    kotekan_buffer: standard
+    num_frames: buffer_depth
+    frame_size: samples_per_data_set
+    numa_node: 0
+    metadata_pool: main_pool
+
+network_capture_buf_1:
+    kotekan_buffer: standard
+    num_frames: buffer_depth
+    frame_size: bytes_per_dataset * num_elements
+    numa_node: 0
+    metadata_pool: main_pool
+    zero_new_frames: true
+    mlock_frames: false
+
+mask_buffer_zeros_1:
+    kotekan_buffer: standard
+    num_frames: buffer_depth
+    frame_size: samples_per_data_set
+    numa_node: 0
+    metadata_pool: main_pool
+
+host_formed_beams_buffer_0:
+    kotekan_buffer: standard
+    num_frames: buffer_depth
+    frame_size: samples_per_data_set * num_local_freq * max_beams * sizeof_formed_sample
+    numa_node: 0
+    metadata_pool: main_pool
+    zero_new_frames: true
+    mlock_frames: false
+
+host_formed_beams_buffer_1:
+    kotekan_buffer: standard
+    num_frames: buffer_depth
+    frame_size: samples_per_data_set * num_local_freq * max_beams * sizeof_formed_sample
+    numa_node: 0
+    metadata_pool: main_pool
+    zero_new_frames: true
+    mlock_frames: false
+
+dpdk:
+    kotekan_stage: dpdkCore
+    lcore_cpu_map: [3, 5]
+    main_lcore_cpu: 4
+    lcore_port_map:
+        - [0]
+        - [1]
+    max_rx_pkt_len: 9000
+    rx_ring_size: 4096
+    num_mbufs: 65536
+    mbuf_data_size: 9216
+    handlers:
+        - dpdk_handler: rfsocHandlerShuffle
+          out_buffer: network_capture_buf_0
+          alignment: 15360
+          mask_buf: mask_buffer_zeros_0
+          first_subband: 0
+          coarse_freq_start: 0
+          num_local_freq: 336
+
+        - dpdk_handler: rfsocHandlerShuffle
+          out_buffer: network_capture_buf_1
+          alignment: 15360
+          mask_buf: mask_buffer_zeros_1
+          first_subband: 2
+          coarse_freq_start: 336
+          num_local_freq: 336
+
+zero_samples_0:
+    kotekan_stage: zeroSamples
+    out_buf: network_capture_buf_0
+    lost_samples_buf: mask_buffer_zeros_0
+    zero_value: 0
+    sample_size: 21504
+
+zero_samples_1:
+    kotekan_stage: zeroSamples
+    out_buf: network_capture_buf_1
+    lost_samples_buf: mask_buffer_zeros_1
+    zero_value: 0
+    sample_size: 21504
+
+gpu:
+    profiling: true
+
+    commands_0: &command_list_0
+        - name: cudaInputData
+          in_buf: host_voltage
+          gpu_mem: voltage_0
+        - name: cudaSyncInput
+        - name: cudaAntennaMaskCommand
+          gpu_mem_voltage: voltage_0
+          num_elements: 64
+          num_local_freq: 336
+          samples_per_data_set: 15360
+          buffer_depth: 3
+          int4x2_real_high_nibble: false
+          sample_stride: 4
+          antenna_order: "descending"
+          active_antennas: [0, 1, 2, 3, 4, 5, 6, 8, 9, 12, 13]
+          auto_detect_enabled: false
+          blank_voltages_enabled: false
+        - name: cudaDirectBeamTrackerCommand
+          gpu_mem_voltage: voltage_0
+          gpu_mem_formed_beams: formed_beams_0
+          num_elements: 64
+          num_local_freq: 336
+          samples_per_data_set: 15360
+          spacing_m: 0.6
+          taper_type: "none"
+          int4x2_real_high_nibble: false
+          antenna_order: "descending"
+          active_antennas: [0, 1, 2, 3, 4, 5, 6, 8, 9, 12, 13]
+          custom_antenna_positions: *charts_custom_antenna_positions
+          max_beams: 8
+          initial_active_beams: 8
+          buffer_depth: 3
+          time_chunk_size: 256
+          time_unroll: 4
+          beam_tile_size: 4
+          enable_tensor_core: true
+          subframe_interp_phase_threshold_rad: 0.02
+          enable_cuda_graph: false
+          output_format: "int4x2"
+          output_scale: 0.6
+          constant_rms_target_lsb: 1.5
+          gains_file: charts/config/gains/gains_sun_20261215_672x64.npy
+          gain_weight_mode: "phase_only"
+          conjugate_gains: false
+          min_gain_amp: 0.1
+          enable_grid_mode: false
+          site_lat_deg: -33.4211146
+          site_lon_deg: -70.8634710
+          site_alt_m: 458.0
+          freq_start_hz: 300000000.0
+          freq_step_hz: 300000.0
+          # Beam 0: Vela (J0835-4510)
+          source_ra_deg: 128.83588
+          source_dec_deg: -45.17635
+          # Beam 1: FRB 20240114A
+          source_ra_deg_1: 321.91598
+          source_dec_deg_1: 4.32934
+          # Beam 2: FRB 20250613A
+          source_ra_deg_2: 69.13750
+          source_dec_deg_2: -44.53294
+          # Beam 3: 1E 1547.0-5408 (Magnetar)
+          source_ra_deg_3: 237.72542
+          source_dec_deg_3: -54.30639
+          # Beam 4: J0437-4715 (Bright MSP)
+          source_ra_deg_4: 69.31687
+          source_dec_deg_4: -47.25278
+          # Beam 5: Crab GP (J0534+2200)
+          source_ra_deg_5: 83.63308
+          source_dec_deg_5: 22.01450
+          # Beam 6: Canary Beam (J1456-6843)
+          source_ra_deg_6: 223.99968
+          source_dec_deg_6: -68.72764
+          # Beam 7: Off-Source RFI Anti-Coincidence Veto Beam
+          source_ra_deg_7: 0.00000
+          source_dec_deg_7: -60.00000
+        - name: cudaTransientTriggerCommand
+          gpu_mem_cleaned_beams: formed_beams_0
+          input_format: "int4x2"
+          input_scale: 0.6
+          num_local_freq: 336
+          samples_per_data_set: 15360
+          max_beams: 8
+          buffer_depth: 3
+          veto_beam_ids: [7]
+          max_veto_beam_ratio: 0.45
+          min_sidelobe_confidence: 6.0
+          auto_dump_enabled: false
+          dump_directory: /dev/shm/charts_campaign/transient_dumps
+          enable_dispersed_search: true
+          dispersion_history_s: 20.0
+          filterbank_presum_samples: 96
+          freq_start_hz: 300000000.0
+          freq_step_hz: 300000.0
+          sample_period_s: 3.333333333333e-6
+          dispersed_snr_threshold: 7.5
+          dm0_veto_ratio: 1.5
+        - name: cudaSyncOutput
+        - name: cudaOutputData
+          in_buf: host_voltage
+          gpu_mem: formed_beams_0
+          out_buf: host_formed_beams
+
+    commands_1: &command_list_1
+        - name: cudaInputData
+          in_buf: host_voltage
+          gpu_mem: voltage_1
+        - name: cudaSyncInput
+        - name: cudaAntennaMaskCommand
+          gpu_mem_voltage: voltage_1
+          num_elements: 64
+          num_local_freq: 336
+          samples_per_data_set: 15360
+          buffer_depth: 3
+          int4x2_real_high_nibble: false
+          sample_stride: 4
+          antenna_order: "descending"
+          active_antennas: [0, 1, 2, 3, 4, 5, 6, 8, 9, 12, 13]
+          auto_detect_enabled: false
+          blank_voltages_enabled: false
+        - name: cudaDirectBeamTrackerCommand
+          gpu_mem_voltage: voltage_1
+          gpu_mem_formed_beams: formed_beams_1
+          num_elements: 64
+          num_local_freq: 336
+          samples_per_data_set: 15360
+          spacing_m: 0.6
+          taper_type: "none"
+          int4x2_real_high_nibble: false
+          antenna_order: "descending"
+          active_antennas: [0, 1, 2, 3, 4, 5, 6, 8, 9, 12, 13]
+          custom_antenna_positions: *charts_custom_antenna_positions
+          max_beams: 8
+          initial_active_beams: 8
+          buffer_depth: 3
+          time_chunk_size: 256
+          time_unroll: 4
+          beam_tile_size: 4
+          enable_tensor_core: true
+          subframe_interp_phase_threshold_rad: 0.02
+          enable_cuda_graph: false
+          output_format: "int4x2"
+          output_scale: 0.6
+          constant_rms_target_lsb: 1.5
+          gains_file: charts/config/gains/gains_sun_20261215_672x64.npy
+          gain_weight_mode: "phase_only"
+          conjugate_gains: false
+          min_gain_amp: 0.1
+          enable_grid_mode: false
+          site_lat_deg: -33.4211146
+          site_lon_deg: -70.8634710
+          site_alt_m: 458.0
+          freq_start_hz: 400800000.0
+          freq_step_hz: 300000.0
+          source_ra_deg: 128.83588
+          source_dec_deg: -45.17635
+          source_ra_deg_1: 321.91598
+          source_dec_deg_1: 4.32934
+          source_ra_deg_2: 69.13750
+          source_dec_deg_2: -44.53294
+          source_ra_deg_3: 237.72542
+          source_dec_deg_3: -54.30639
+          source_ra_deg_4: 69.31687
+          source_dec_deg_4: -47.25278
+          source_ra_deg_5: 83.63308
+          source_dec_deg_5: 22.01450
+          source_ra_deg_6: 223.99968
+          source_dec_deg_6: -68.72764
+          source_ra_deg_7: 0.00000
+          source_dec_deg_7: -60.00000
+        - name: cudaTransientTriggerCommand
+          gpu_mem_cleaned_beams: formed_beams_1
+          input_format: "int4x2"
+          input_scale: 0.6
+          num_local_freq: 336
+          samples_per_data_set: 15360
+          max_beams: 8
+          buffer_depth: 3
+          veto_beam_ids: [7]
+          max_veto_beam_ratio: 0.45
+          min_sidelobe_confidence: 6.0
+          auto_dump_enabled: false
+          dump_directory: /dev/shm/charts_campaign/transient_dumps
+          enable_dispersed_search: true
+          dispersion_history_s: 20.0
+          filterbank_presum_samples: 96
+          freq_start_hz: 400800000.0
+          freq_step_hz: 300000.0
+          sample_period_s: 3.333333333333e-6
+          dispersed_snr_threshold: 7.5
+          dm0_veto_ratio: 1.5
+        - name: cudaSyncOutput
+        - name: cudaOutputData
+          in_buf: host_voltage
+          gpu_mem: formed_beams_1
+          out_buf: host_formed_beams
+
+    gpu_0:
+        kotekan_stage: cudaProcess
+        gpu_id: 0
+        cuda_stream_base: 0
+        num_cuda_streams: 6
+        buffer_depth: 3
+        commands: *command_list_0
+        in_buffers:
+            host_voltage: network_capture_buf_0
+        out_buffers:
+            host_formed_beams: host_formed_beams_buffer_0
+
+    gpu_1:
+        kotekan_stage: cudaProcess
+        gpu_id: 0
+        cuda_stream_base: 1
+        num_cuda_streams: 6
+        buffer_depth: 3
+        commands: *command_list_1
+        in_buffers:
+            host_voltage: network_capture_buf_1
+        out_buffers:
+            host_formed_beams: host_formed_beams_buffer_1
+
+triggered_beam_writer:
+    kotekan_stage: chartsTriggeredRawWrite
+    in_bufs: [host_formed_beams_buffer_0, host_formed_beams_buffer_1]
+    file_names: [formed_beam_chunk0, formed_beam_chunk1]
+    file_ext: bin
+    default_base_dir: /dev/shm/charts_campaign/multibeam
+    num_frames_per_file: 20
+    prefix_hostname: false
+    compact_metadata: [true, true]
+    stream_max_beams: [8, 8]
+    stream_sample_bytes: [1, 1]
+    endpoint: /direct_tracker/record
+
+run_metadata:
+    kotekan_stage: runMetadataWriter
+    base_dir: /dev/shm/charts_campaign/multibeam
+    num_antennas: num_elements
+    signal_antennas: [0, 1, 2, 3, 4, 5, 6, 8, 9, 12, 13]

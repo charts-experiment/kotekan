@@ -238,3 +238,107 @@ BOOST_AUTO_TEST_CASE(validation_and_early_stop) {
     eventually([&]() { return h.stage->status().at("state").get<std::string>() == "idle"; });
     BOOST_CHECK(h.stage->status().at("last_completed").at("stopped").get<bool>());
 }
+
+BOOST_AUTO_TEST_CASE(concurrent_named_jobs_and_beam_slicing) {
+    tmp_dir root;
+    Config cfg;
+    bufferContainer bc;
+    auto pool = metadataPool::create(64, sizeof(chartsMetadata), root.path.string() + "-pool",
+                                     "chartsMetadata");
+    // 16 time-freq rows * 8 beams * 1 byte/sample = 128 bytes per frame
+    constexpr size_t N_ROWS = 16;
+    constexpr uint32_t MAX_BEAMS = 8;
+    constexpr uint32_t SAMPLE_BYTES = 1;
+    constexpr size_t SLICE_FRAME_SIZE = N_ROWS * MAX_BEAMS * SAMPLE_BYTES;
+
+    auto buf0 = std::make_unique<Buffer>(8, SLICE_FRAME_SIZE, pool, "sbuf0", "standard", 0, false,
+                                         false, std::vector<int>{}, true);
+    bc.add_buffer("sbuf0", buf0.get());
+    buf0->register_producer("producer");
+
+    json j = {
+        {"type", "config"},
+        {"log_level", "ERROR"},
+        {"cpu_affinity", std::vector<int>{sched_getcpu()}},
+        {"writer",
+         {
+             {"kotekan_stage", "chartsTriggeredRawWrite"},
+             {"in_bufs", std::vector<std::string>{"sbuf0"}},
+             {"file_names", std::vector<std::string>{"formed_beam_chunk0"}},
+             {"file_ext", "bin"},
+             {"default_base_dir", root.path.string()},
+             {"num_frames_per_file", 1},
+             {"prefix_hostname", false},
+             {"compact_metadata", std::vector<bool>{true}},
+             {"stream_max_beams", std::vector<uint32_t>{MAX_BEAMS}},
+             {"stream_sample_bytes", std::vector<uint32_t>{SAMPLE_BYTES}},
+             {"endpoint", "/direct_tracker/record_test_multijob"},
+         }},
+    };
+    cfg.update_config(j);
+    auto stage = std::make_unique<chartsTriggeredRawWrite>(cfg, "/writer", bc);
+    stage->start();
+
+    const fs::path job_a_dir = root.path / "job_vela";
+    const fs::path job_b_dir = root.path / "job_frb";
+
+    const auto rep_a = stage->trigger({
+        {"job_name", "vela"},
+        {"out_dir", job_a_dir.string()},
+        {"n_files", 1},
+        {"beam_ids", std::vector<uint32_t>{2}},
+    });
+    const auto rep_b = stage->trigger({
+        {"job_name", "frb"},
+        {"out_dir", job_b_dir.string()},
+        {"n_files", 1},
+        {"beam_ids", std::vector<uint32_t>{1, 7}},
+    });
+    BOOST_CHECK_EQUAL(rep_a.at("state").get<std::string>(), "recording");
+    BOOST_CHECK_EQUAL(rep_b.at("state").get<std::string>(), "recording");
+    BOOST_CHECK_EQUAL(stage->status().at("active_jobs").size(), 2U);
+
+    // Push 1 frame with deterministic per-(row, beam) values: val = (row << 3) | beam
+    uint8_t* frame = buf0->wait_for_empty_frame("producer", 0);
+    BOOST_REQUIRE(frame != nullptr);
+    for (size_t r = 0; r < N_ROWS; ++r) {
+        for (uint32_t b = 0; b < MAX_BEAMS; ++b) {
+            frame[r * MAX_BEAMS + b] = static_cast<uint8_t>((r << 3) | b);
+        }
+    }
+    buf0->allocate_new_metadata_object(0);
+    auto meta = get_charts_metadata(buf0.get(), 0);
+    meta->set_fpga_seq_num(15360);
+    meta->set_time0_fpga(2000);
+    buf0->mark_frame_full("producer", 0);
+
+    eventually([&]() { return stage->status().at("state").get<std::string>() == "idle"; });
+
+    // Verify job_a (1 beam: [2]) -> payload size = N_ROWS * 1 = 16 bytes
+    const auto a_bytes = read_all_bytes(job_a_dir / "formed_beam_chunk0_0000000.bin");
+    BOOST_REQUIRE_EQUAL(a_bytes.size(), 4U + 24U + N_ROWS * 1U);
+    for (size_t r = 0; r < N_ROWS; ++r) {
+        BOOST_CHECK_EQUAL(a_bytes[4 + 24 + r], static_cast<uint8_t>((r << 3) | 2U));
+    }
+    BOOST_REQUIRE(fs::exists(job_a_dir / "beam_selection.json"));
+    {
+        std::ifstream sf(job_a_dir / "beam_selection.json");
+        json sel;
+        sf >> sel;
+        BOOST_CHECK_EQUAL(sel.at("num_selected_beams").get<uint32_t>(), 1U);
+        BOOST_CHECK_EQUAL(sel.at("beam_ids").at(0).get<uint32_t>(), 2U);
+    }
+
+    // Verify job_b (2 beams: [1, 7]) -> payload size = N_ROWS * 2 = 32 bytes
+    const auto b_bytes = read_all_bytes(job_b_dir / "formed_beam_chunk0_0000000.bin");
+    BOOST_REQUIRE_EQUAL(b_bytes.size(), 4U + 24U + N_ROWS * 2U);
+    for (size_t r = 0; r < N_ROWS; ++r) {
+        BOOST_CHECK_EQUAL(b_bytes[4 + 24 + r * 2 + 0], static_cast<uint8_t>((r << 3) | 1U));
+        BOOST_CHECK_EQUAL(b_bytes[4 + 24 + r * 2 + 1], static_cast<uint8_t>((r << 3) | 7U));
+    }
+    BOOST_REQUIRE(fs::exists(job_b_dir / "beam_selection.json"));
+
+    stage->stop();
+    buf0->send_shutdown_signal();
+    stage->join();
+}

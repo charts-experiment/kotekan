@@ -172,4 +172,10 @@ if(CUDAToolkit_FOUND)
         ${CMAKE_CURRENT_SOURCE_DIR}/../lib/core/errors.c)
     target_link_libraries(test_tracker_sign_convention PRIVATE CUDA::cudart Threads::Threads)
     target_include_directories(test_tracker_sign_convention PRIVATE ${COMMON_INCLUDE_DIRS})
+
+    # 17. Multi-Beam 256-Ant WMMA, Filterbank, Multi-Format Veto Trigger & Dispersed Sweep Suite
+    add_executable(test_multibeam_256ant_transient_suite test_multibeam_256ant_transient_suite.cpp)
+    target_link_libraries(test_multibeam_256ant_transient_suite PRIVATE kotekan_cuda CUDA::cudart
+                                                                        Threads::Threads)
+    target_include_directories(test_multibeam_256ant_transient_suite PRIVATE ${COMMON_INCLUDE_DIRS})
 endif()
