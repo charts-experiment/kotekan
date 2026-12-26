@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cuda_fp16.h>
 #include <stdexcept>
+#include <type_traits>
 
 namespace kotekan {
 
@@ -32,6 +34,29 @@ const char* beam_upchan_window_to_string(BeamUpchanWindowType w) {
         default:
             return "hann";
     }
+}
+
+BeamUpchanFilterbankFormat parse_beam_upchan_filterbank_format(const std::string& name) {
+    std::string lower;
+    lower.reserve(name.size());
+    for (char ch : name) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    if (lower == "float16" || lower == "fp16" || lower == "half" || lower.empty()) {
+        return BeamUpchanFilterbankFormat::FLOAT16;
+    }
+    if (lower == "float32" || lower == "fp32" || lower == "float") {
+        return BeamUpchanFilterbankFormat::FLOAT32;
+    }
+    throw std::invalid_argument("Unsupported beam upchannelize filterbank_format: " + name);
+}
+
+const char* beam_upchan_filterbank_format_to_string(BeamUpchanFilterbankFormat fmt) {
+    return (fmt == BeamUpchanFilterbankFormat::FLOAT32) ? "float32" : "float16";
+}
+
+std::size_t beam_upchan_filterbank_sample_bytes(BeamUpchanFilterbankFormat fmt) {
+    return (fmt == BeamUpchanFilterbankFormat::FLOAT32) ? sizeof(float) : sizeof(__half);
 }
 
 namespace {
@@ -116,7 +141,7 @@ __device__ __forceinline__ void fft16_forward_in_reg(float2 x[16]) {
     x[15] = r15;
 }
 
-template <bool HANN_WINDOW, bool WRITE_VOLTAGES, bool WRITE_POWER>
+template <bool HANN_WINDOW, bool WRITE_VOLTAGES, bool WRITE_POWER, bool INVERT_FREQ>
 __global__ void __launch_bounds__(128, 4)
 beam_upchannelize_16pt_kernel(const float2* __restrict__ d_formed_beams,
                                               float2* __restrict__ d_upchan_beams,
@@ -173,7 +198,8 @@ beam_upchannelize_16pt_kernel(const float2* __restrict__ d_formed_beams,
             const std::size_t out_base = tb * out_tb_stride + out_fbp_base;
             #pragma unroll
             for (int out_k = 0; out_k < 16; ++out_k) {
-                const float2 val = x[(out_k + 8) & 15];
+                const int dft_k = INVERT_FREQ ? ((7 - out_k) & 15) : ((out_k + 8) & 15);
+                const float2 val = x[dft_k];
                 if constexpr (WRITE_VOLTAGES) {
                     d_upchan_beams[out_base + static_cast<std::size_t>(out_k) * out_k_step] = val;
                 }
@@ -191,6 +217,135 @@ beam_upchannelize_16pt_kernel(const float2* __restrict__ d_formed_beams,
                     atomicAdd(&d_upchan_power[p_base + out_k], p_acc[out_k] * inv_nt_out);
                 }
             }
+        }
+    }
+}
+
+template <DirectOutputFormat IN_FMT>
+__device__ __forceinline__ float2 load_formed_sample(const void* __restrict__ base,
+                                                     std::size_t idx, float scale) {
+    if constexpr (IN_FMT == DirectOutputFormat::INT4X2) {
+        const std::uint8_t byte = __ldg(static_cast<const std::uint8_t*>(base) + idx);
+        int rq = static_cast<int>(byte & 0x0Fu);
+        int iq = static_cast<int>((byte >> 4) & 0x0Fu);
+        if (rq >= 8)
+            rq -= 16;
+        if (iq >= 8)
+            iq -= 16;
+        return make_float2(static_cast<float>(rq) * scale, static_cast<float>(iq) * scale);
+    } else if constexpr (IN_FMT == DirectOutputFormat::INT8X2) {
+        const char2 v = __ldg(static_cast<const char2*>(base) + idx);
+        return make_float2(static_cast<float>(v.x) * scale, static_cast<float>(v.y) * scale);
+    } else if constexpr (IN_FMT == DirectOutputFormat::FP16) {
+        const __half2 h = __ldg(static_cast<const __half2*>(base) + idx);
+        return __half22float2(h);
+    } else {
+        return __ldg(static_cast<const float2*>(base) + idx);
+    }
+}
+
+template <DirectOutputFormat IN_FMT, bool HANN_WINDOW, bool INVERT_FREQ, bool OUT_FP16>
+__global__ void __launch_bounds__(128, 4)
+beam_upchannelize_filterbank_16pt_kernel(const void* __restrict__ d_formed_beams,
+                                         void* __restrict__ d_upchan_filterbank,
+                                         const std::uint8_t* __restrict__ d_rfi_mask,
+                                         const std::size_t n_freq,
+                                         const std::size_t num_beams,
+                                         const std::size_t max_beams_stride,
+                                         const std::size_t n_pol,
+                                         const std::size_t presum_blocks,
+                                         const std::size_t n_bins,
+                                         const std::size_t rfi_chunk_size,
+                                         const std::size_t n_chunks,
+                                         const float input_scale) {
+    const std::size_t bf = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t bin = static_cast<std::size_t>(blockIdx.y);
+    const std::size_t total_bf = n_freq * max_beams_stride;
+    if (bf >= total_bf || bin >= n_bins) {
+        return;
+    }
+
+    const std::size_t b = bf % max_beams_stride;
+    const std::size_t f = bf / max_beams_stride;
+    const std::size_t n_freq_out = n_freq * 16;
+    const std::size_t out_fb_base = (bin * n_freq_out + f * 16) * max_beams_stride + b;
+
+    if (b >= num_beams) {
+        #pragma unroll
+        for (int out_k = 0; out_k < 16; ++out_k) {
+            const std::size_t out_idx = out_fb_base + static_cast<std::size_t>(out_k) * max_beams_stride;
+            if constexpr (OUT_FP16) {
+                static_cast<__half*>(d_upchan_filterbank)[out_idx] = __float2half_rn(0.0f);
+            } else {
+                static_cast<float*>(d_upchan_filterbank)[out_idx] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    const std::size_t in_t_stride = total_bf * n_pol;
+    const std::size_t in_bf_base = bf * n_pol;
+    const bool use_mask = (d_rfi_mask != nullptr && n_chunks > 0 && rfi_chunk_size > 0);
+
+    float p_acc[16];
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        p_acc[k] = 0.0f;
+    }
+
+    std::size_t valid_blocks = 0;
+    const std::size_t tb_base = bin * presum_blocks;
+
+    for (std::size_t blk = 0; blk < presum_blocks; ++blk) {
+        const std::size_t t0 = (tb_base + blk) * 16;
+        if (use_mask) {
+            const std::size_t c = t0 / rfi_chunk_size;
+            if (c < n_chunks && __ldg(&d_rfi_mask[c * n_freq + f]) != 0) {
+                continue;
+            }
+        }
+
+        bool blk_nonzero = false;
+        for (std::size_t pol = 0; pol < n_pol; ++pol) {
+            float2 x[16];
+            bool pol_nonzero = false;
+            const std::size_t in_col = in_bf_base + pol;
+            #pragma unroll
+            for (int n = 0; n < 16; ++n) {
+                const float2 v = load_formed_sample<IN_FMT>(
+                    d_formed_beams, (t0 + static_cast<std::size_t>(n)) * in_t_stride + in_col,
+                    input_scale);
+                if (v.x != 0.0f || v.y != 0.0f) {
+                    pol_nonzero = true;
+                }
+                const float w = HANN_WINDOW ? k_hann16_unitary[n] : 0.25f;
+                x[n] = make_float2(v.x * w, v.y * w);
+            }
+            if (pol_nonzero) {
+                blk_nonzero = true;
+                fft16_forward_in_reg(x);
+                #pragma unroll
+                for (int out_k = 0; out_k < 16; ++out_k) {
+                    const int dft_k = INVERT_FREQ ? ((7 - out_k) & 15) : ((out_k + 8) & 15);
+                    const float2 val = x[dft_k];
+                    p_acc[out_k] = fmaf(val.x, val.x, fmaf(val.y, val.y, p_acc[out_k]));
+                }
+            }
+        }
+        if (blk_nonzero) {
+            ++valid_blocks;
+        }
+    }
+
+    const float inv_valid = (valid_blocks > 0) ? (1.0f / static_cast<float>(valid_blocks)) : 0.0f;
+    #pragma unroll
+    for (int out_k = 0; out_k < 16; ++out_k) {
+        const float p = p_acc[out_k] * inv_valid;
+        const std::size_t out_idx = out_fb_base + static_cast<std::size_t>(out_k) * max_beams_stride;
+        if constexpr (OUT_FP16) {
+            static_cast<__half*>(d_upchan_filterbank)[out_idx] = __float2half_rn(fminf(p, 65504.0f));
+        } else {
+            static_cast<float*>(d_upchan_filterbank)[out_idx] = p;
         }
     }
 }
@@ -247,22 +402,31 @@ void launch_beam_upchannelize_16pt(const float2* d_formed_beams, float2* d_upcha
                         static_cast<unsigned int>((cfg.n_freq + by - 1) / by),
                         static_cast<unsigned int>(num_tb_chunks));
 
-    auto launch = [&](auto hann_tag, auto v_tag, auto p_tag) {
+    auto launch = [&](auto hann_tag, auto v_tag, auto p_tag, auto inv_tag) {
         constexpr bool H = decltype(hann_tag)::value;
         constexpr bool WV = decltype(v_tag)::value;
         constexpr bool WP = decltype(p_tag)::value;
-        beam_upchannelize_16pt_kernel<H, WV, WP><<<grid_dim, block_dim, 0, stream>>>(
+        constexpr bool INV = decltype(inv_tag)::value;
+        beam_upchannelize_16pt_kernel<H, WV, WP, INV><<<grid_dim, block_dim, 0, stream>>>(
             d_formed_beams, d_upchan_beams, d_upchan_power, n_time_out, cfg.n_freq, cfg.num_beams,
             stride_beams, n_pol, TB_CHUNK);
     };
 
+    auto dispatch_inv = [&](auto hann_tag, auto v_tag, auto p_tag) {
+        if (cfg.invert_fine_freq_order) {
+            launch(hann_tag, v_tag, p_tag, std::true_type{});
+        } else {
+            launch(hann_tag, v_tag, p_tag, std::false_type{});
+        }
+    };
+
     auto dispatch_vp = [&](auto hann_tag) {
         if (write_v && write_p) {
-            launch(hann_tag, std::true_type{}, std::true_type{});
+            dispatch_inv(hann_tag, std::true_type{}, std::true_type{});
         } else if (write_v) {
-            launch(hann_tag, std::true_type{}, std::false_type{});
+            dispatch_inv(hann_tag, std::true_type{}, std::false_type{});
         } else {
-            launch(hann_tag, std::false_type{}, std::true_type{});
+            dispatch_inv(hann_tag, std::false_type{}, std::true_type{});
         }
     };
 
@@ -270,6 +434,94 @@ void launch_beam_upchannelize_16pt(const float2* d_formed_beams, float2* d_upcha
         dispatch_vp(std::true_type{});
     } else {
         dispatch_vp(std::false_type{});
+    }
+    CHECK_CUDA_ERROR_NON_OO(cudaGetLastError());
+}
+
+void launch_beam_upchannelize_filterbank_16pt(const void* d_formed_beams, void* d_upchan_filterbank,
+                                              const BeamUpchannelizeConfig& cfg,
+                                              cudaStream_t stream,
+                                              const std::uint8_t* d_rfi_mask) {
+    if (!d_formed_beams || !d_upchan_filterbank || cfg.n_time == 0 || cfg.n_freq == 0
+        || cfg.max_beams_stride == 0) {
+        return;
+    }
+    if (cfg.upchan_factor != 16) {
+        throw std::invalid_argument(
+            "launch_beam_upchannelize_filterbank_16pt: upchan_factor must be 16");
+    }
+    if (cfg.filterbank_presum_blocks == 0) {
+        throw std::invalid_argument(
+            "launch_beam_upchannelize_filterbank_16pt: filterbank_presum_blocks must be > 0");
+    }
+    const std::size_t step_samples = 16U * cfg.filterbank_presum_blocks;
+    if (cfg.n_time % step_samples != 0) {
+        throw std::invalid_argument(
+            "launch_beam_upchannelize_filterbank_16pt: n_time must be divisible by "
+            "16 * filterbank_presum_blocks");
+    }
+
+    const std::size_t stride_beams = std::max(cfg.max_beams_stride, cfg.num_beams);
+    const std::size_t n_pol = std::max<std::size_t>(1, cfg.n_pol);
+    const std::size_t n_bins = cfg.n_time / step_samples;
+    const std::size_t total_bf = cfg.n_freq * stride_beams;
+    const std::size_t n_chunks =
+        (cfg.rfi_chunk_size > 0) ? ((cfg.n_time + cfg.rfi_chunk_size - 1) / cfg.rfi_chunk_size) : 0;
+
+    constexpr unsigned int BLOCK_X = 128;
+    const dim3 grid_dim(static_cast<unsigned int>((total_bf + BLOCK_X - 1) / BLOCK_X),
+                        static_cast<unsigned int>(n_bins));
+
+    auto launch = [&](auto fmt_tag, auto hann_tag, auto inv_tag, auto fp16_tag) {
+        constexpr DirectOutputFormat FMT = decltype(fmt_tag)::value;
+        constexpr bool H = decltype(hann_tag)::value;
+        constexpr bool INV = decltype(inv_tag)::value;
+        constexpr bool OUT16 = decltype(fp16_tag)::value;
+        beam_upchannelize_filterbank_16pt_kernel<FMT, H, INV, OUT16><<<grid_dim, BLOCK_X, 0, stream>>>(
+            d_formed_beams, d_upchan_filterbank, d_rfi_mask, cfg.n_freq, cfg.num_beams,
+            stride_beams, n_pol, cfg.filterbank_presum_blocks, n_bins, cfg.rfi_chunk_size, n_chunks,
+            cfg.input_scale);
+    };
+
+    auto dispatch_out = [&](auto fmt_tag, auto hann_tag, auto inv_tag) {
+        if (cfg.filterbank_format == BeamUpchanFilterbankFormat::FLOAT16) {
+            launch(fmt_tag, hann_tag, inv_tag, std::true_type{});
+        } else {
+            launch(fmt_tag, hann_tag, inv_tag, std::false_type{});
+        }
+    };
+
+    auto dispatch_inv = [&](auto fmt_tag, auto hann_tag) {
+        if (cfg.invert_fine_freq_order) {
+            dispatch_out(fmt_tag, hann_tag, std::true_type{});
+        } else {
+            dispatch_out(fmt_tag, hann_tag, std::false_type{});
+        }
+    };
+
+    auto dispatch_win = [&](auto fmt_tag) {
+        if (cfg.window_type == BeamUpchanWindowType::HANN) {
+            dispatch_inv(fmt_tag, std::true_type{});
+        } else {
+            dispatch_inv(fmt_tag, std::false_type{});
+        }
+    };
+
+    switch (cfg.input_format) {
+        case DirectOutputFormat::INT4X2:
+            dispatch_win(std::integral_constant<DirectOutputFormat, DirectOutputFormat::INT4X2>{});
+            break;
+        case DirectOutputFormat::INT8X2:
+            dispatch_win(std::integral_constant<DirectOutputFormat, DirectOutputFormat::INT8X2>{});
+            break;
+        case DirectOutputFormat::FP16:
+            dispatch_win(std::integral_constant<DirectOutputFormat, DirectOutputFormat::FP16>{});
+            break;
+        case DirectOutputFormat::COMPLEX64:
+        default:
+            dispatch_win(
+                std::integral_constant<DirectOutputFormat, DirectOutputFormat::COMPLEX64>{});
+            break;
     }
     CHECK_CUDA_ERROR_NON_OO(cudaGetLastError());
 }
