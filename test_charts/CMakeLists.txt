@@ -178,4 +178,14 @@ if(CUDAToolkit_FOUND)
     target_link_libraries(test_multibeam_256ant_transient_suite PRIVATE kotekan_cuda CUDA::cudart
                                                                         Threads::Threads)
     target_include_directories(test_multibeam_256ant_transient_suite PRIVATE ${COMMON_INCLUDE_DIRS})
+
+    # 18. Closed-Loop Tier-2 -> Tier-1 Real-Time Fine-Channel Baseband Trigger Suite
+    add_executable(
+        test_closed_loop_baseband_trigger_suite
+        test_closed_loop_baseband_trigger_suite.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/cuda/cudaBeamUpchannelize.cu)
+    target_link_libraries(test_closed_loop_baseband_trigger_suite
+                          PRIVATE kotekan_stages kotekan_core kotekan_metadata kotekan_utils
+                                  CUDA::cudart Threads::Threads)
+    target_include_directories(test_closed_loop_baseband_trigger_suite PRIVATE ${COMMON_INCLUDE_DIRS})
 endif()

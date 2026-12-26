@@ -304,29 +304,6 @@ gpu:
           # Beam 7: Off-Source RFI Anti-Coincidence Veto Beam
           source_ra_deg_7: 0.00000
           source_dec_deg_7: -60.00000
-        - name: cudaTransientTriggerCommand
-          gpu_mem_cleaned_beams: formed_beams_0
-          input_format: "int4x2"
-          input_scale: 0.6
-          num_local_freq: 336
-          samples_per_data_set: 15360
-          max_beams: 8
-          buffer_depth: 3
-          veto_beam_ids: [7]
-          max_veto_beam_ratio: 0.45
-          min_sidelobe_confidence: 6.0
-          auto_dump_enabled: false
-          ring_buffer_depth: 0
-          dump_directory: /dev/shm/charts_campaign/transient_dumps
-          enable_dispersed_search: true
-          dispersion_history_s: 20.0
-          filterbank_presum_samples: 96
-          freq_start_hz: 300000000.0
-          freq_step_hz: 300000.0
-          sample_period_s: 3.333333333333e-6
-          dispersed_snr_threshold: 7.5
-          dm0_ratio_min: 1.5
-          rfi_notch_ranges_mhz: "357.5-380.0,414.0-418.0,450.0-463.0,489.15-502.0"
         - name: cudaBeamUpchannelizeCommand
           gpu_mem_formed_beams: formed_beams_0
           gpu_mem_upchan_beams: ""
@@ -420,29 +397,6 @@ gpu:
           source_dec_deg_6: -68.72764
           source_ra_deg_7: 0.00000
           source_dec_deg_7: -60.00000
-        - name: cudaTransientTriggerCommand
-          gpu_mem_cleaned_beams: formed_beams_1
-          input_format: "int4x2"
-          input_scale: 0.6
-          num_local_freq: 336
-          samples_per_data_set: 15360
-          max_beams: 8
-          buffer_depth: 3
-          veto_beam_ids: [7]
-          max_veto_beam_ratio: 0.45
-          min_sidelobe_confidence: 6.0
-          auto_dump_enabled: false
-          ring_buffer_depth: 0
-          dump_directory: /dev/shm/charts_campaign/transient_dumps
-          enable_dispersed_search: true
-          dispersion_history_s: 20.0
-          filterbank_presum_samples: 96
-          freq_start_hz: 400800000.0
-          freq_step_hz: 300000.0
-          sample_period_s: 3.333333333333e-6
-          dispersed_snr_threshold: 7.5
-          dm0_ratio_min: 1.5
-          rfi_notch_ranges_mhz: "357.5-380.0,414.0-418.0,450.0-463.0,489.15-502.0"
         - name: cudaBeamUpchannelizeCommand
           gpu_mem_formed_beams: formed_beams_1
           gpu_mem_upchan_beams: ""
@@ -519,6 +473,46 @@ triggered_filterbank_writer:
     stream_max_beams: [8, 8]
     stream_sample_bytes: [2, 2]
     endpoint: /direct_tracker/record_filterbank
+
+closed_loop_baseband_trigger:
+    kotekan_stage: chartsBasebandTrigger
+    node_id: node0
+    subbands: [0, 1]
+    formed_beam_bufs: [host_formed_beams_buffer_0, host_formed_beams_buffer_1]
+    fine_filterbank_bufs: [host_fine_filterbank_buffer_0, host_fine_filterbank_buffer_1]
+    num_local_freq: 336
+    samples_per_data_set: 15360
+    sample_period_s: 3.333333333333e-6
+    max_beams: 8
+    sizeof_formed_sample: 1
+    sizeof_filterbank_sample: 2
+    output_format: "int4x2"
+    output_scale: 0.6
+    upchan_factor: 16
+    filterbank_presum_blocks: 20
+    invert_fine_freq_order: true
+    ring_duration_s: 28.0
+    max_ring_gib: 56.0
+    dispersion_history_s: 28.0
+    veto_beam_ids: [7]
+    dispersed_snr_threshold: 7.5
+    dm0_ratio_min: 1.5
+    max_veto_beam_ratio: 0.45
+    veto_snr_max: 5.0
+    rfi_ch_sigma: 5.0
+    cooldown_s: 30.0
+    pre_margin_s: 0.35
+    post_margin_s: 0.35
+    max_dumps_per_hour: 12
+    max_total_dumps: 200
+    min_free_disk_gb: 25.0
+    auto_dump_enabled: true
+    dump_directory: /dev/shm/charts_campaign/transient_dumps
+    fallback_dump_directory: /data/charts_campaign/held_raw/baseband_triggers
+    alerts_jsonl_path: /data/charts_campaign/logs/transient_alerts.jsonl
+    rfi_notch_ranges_mhz: "357.5-380.0,414.0-418.0,450.0-463.0,489.15-502.0"
+    trigger_cpu_affinity: [10, 11, 12, 13]
+    endpoint_prefix: /transient_trigger
 
 run_metadata:
     kotekan_stage: runMetadataWriter
