@@ -55,9 +55,7 @@ static std::vector<float3> generate_positions(std::size_t n_ant, float spacing_m
     return pos;
 }
 
-// ============================================================================
 // INVARIANT 1: Format & Zero-Blanking Invariance
-// ============================================================================
 bool test_format_and_zero_blanking_invariance() {
     std::cout << "\n======================================================\n";
     std::cout << "[Invariant 1/5] Format & Zero-Blanking Invariance\n";
@@ -452,9 +450,7 @@ bool test_format_and_zero_blanking_invariance() {
     return all_passed;
 }
 
-// ============================================================================
 // INVARIANT 2: Spatial Covariance & MVDR / BiSLC Conditioning
-// ============================================================================
 bool test_spatial_covariance_and_mvdr_conditioning() {
     std::cout << "\n======================================================\n";
     std::cout << "[Invariant 2/5] Spatial Covariance & MVDR / BiSLC Conditioning\n";
@@ -632,9 +628,7 @@ bool test_spatial_covariance_and_mvdr_conditioning() {
     return passed;
 }
 
-// ============================================================================
 // INVARIANT 3: Distortionless Target Constraint & Synthetic Dispersed FRB
-// ============================================================================
 bool test_distortionless_constraint_and_frb_recovery() {
     std::cout << "\n======================================================\n";
     std::cout << "[Invariant 3/5] Distortionless Target Constraint & Dispersed FRB Recovery\n";
@@ -794,9 +788,7 @@ bool test_distortionless_constraint_and_frb_recovery() {
     return passed;
 }
 
-// ============================================================================
 // INVARIANT 4: Spatial Null Depth & Sidelobe Suppression
-// ============================================================================
 bool test_spatial_null_depth_and_suppression() {
     std::cout << "\n======================================================\n";
     std::cout << "[Invariant 4/5] Spatial Null Depth & Sidelobe Suppression\n";
@@ -898,9 +890,7 @@ bool test_spatial_null_depth_and_suppression() {
     return all_passed;
 }
 
-// ============================================================================
 // INVARIANT 5: Chained Real-Time Telemetry & Sustained Stress Loop
-// ============================================================================
 bool test_chained_realtime_stress_loop(double stress_duration_sec = 0.0) {
     const bool is_duration_mode = (stress_duration_sec > 0.0);
     std::cout << "\n======================================================\n";
@@ -1142,9 +1132,7 @@ bool test_chained_realtime_stress_loop(double stress_duration_sec = 0.0) {
     return passed;
 }
 
-// ============================================================================
 // MAIN ENTRY
-// ============================================================================
 int main(int argc, char** argv) {
     double stress_seconds = 0.0;
     for (int i = 1; i < argc; ++i) {

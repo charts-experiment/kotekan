@@ -45,9 +45,7 @@ logger = logging.getLogger("kotekan.charts.sim.writer")
 WindowManifest = ReferenceWindowManifest
 
 
-# ---------------------------------------------------------------------------
 # Metadata Container
-# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -111,9 +109,7 @@ class WindowMetadata:
         return res
 
 
-# ---------------------------------------------------------------------------
 # int4x2 Quantization and Packing Functions
-# ---------------------------------------------------------------------------
 
 
 def pack_int4x2(voltages: np.ndarray) -> np.ndarray:
@@ -207,9 +203,7 @@ def unpack_int4x2(
     return r.astype(np.float32) + 1j * i.astype(np.float32)
 
 
-# ---------------------------------------------------------------------------
 # 5D Fiducial Layout Transforms
-# ---------------------------------------------------------------------------
 
 
 def fiducial_5d_to_kotekan(arr_5d: np.ndarray) -> np.ndarray:
@@ -297,9 +291,7 @@ def kotekan_to_fiducial_5d(
         )
 
 
-# ---------------------------------------------------------------------------
 # BasebandWriter Protocol
-# ---------------------------------------------------------------------------
 
 
 @runtime_checkable
@@ -354,9 +346,7 @@ class BasebandWriter(Protocol):
         ...
 
 
-# ---------------------------------------------------------------------------
 # RawBinWriter Implementation
-# ---------------------------------------------------------------------------
 
 
 class RawBinWriter:
@@ -586,9 +576,7 @@ class RawBinWriter:
         return manifest
 
 
-# ---------------------------------------------------------------------------
 # HDF5Writer Implementation
-# ---------------------------------------------------------------------------
 
 
 class HDF5Writer:
@@ -824,9 +812,7 @@ class HDF5Writer:
         return manifest
 
 
-# ---------------------------------------------------------------------------
 # Reading Utility Functions
-# ---------------------------------------------------------------------------
 
 
 def read_raw_bin_frame(
@@ -872,9 +858,7 @@ def read_raw_bin_frame(
     return packed
 
 
-# ---------------------------------------------------------------------------
 # Factory Helper
-# ---------------------------------------------------------------------------
 
 
 def create_writer(

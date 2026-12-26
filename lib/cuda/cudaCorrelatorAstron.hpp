@@ -1,7 +1,7 @@
 /**
  * @file
  * @brief CUDA N^2 correlator kernel.
- *  - cudaCorrelatorRomein : public cudaCommand
+ *  - cudaCorrelatorAstron : public cudaCommand
  */
 
 #ifndef CUDA_CORRELATOR_ASTRON_HPP
@@ -40,8 +40,7 @@ public:
 
 protected:
 private:
-    // Common configuration values (which do not change in a run)
-    /// Number of elements on the telescope (e.g. 2048 - CHIME, 256 - Pathfinder).
+    /// Number of input elements.
     int32_t _num_elements;
     /// Number of frequencies per data stream sent to each node.
     int32_t _num_local_freq;

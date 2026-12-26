@@ -260,9 +260,7 @@ int main(int argc, char** argv) {
     std::vector<std::uint32_t> h_clips(n_ant);
     std::mt19937 rng(1337);
 
-    // ========================================================================
     // MODULE 1: Performance & Real-Time Headroom Benchmark (100 Frames)
-    // ========================================================================
     std::cout << "---------------------------------------------------------------------------------"
                  "-------------------\n";
     std::cout << " MODULE 1: Continuous Pipeline Latency, Throughput & Real-Time Headroom ("
@@ -377,9 +375,7 @@ int main(int argc, char** argv) {
                               : "[FAILED]")
               << "\n\n";
 
-    // ========================================================================
     // MODULE 2: Numerical Accuracy, Coherent Gain & RFI Rejection
-    // ========================================================================
     std::cout << "---------------------------------------------------------------------------------"
                  "-------------------\n";
     std::cout << " MODULE 2: Numerical Validation, Theoretical Coherent Gain & RFI Rejection\n";
@@ -478,9 +474,7 @@ int main(int argc, char** argv) {
                               : "[FAILED]")
               << "\n\n";
 
-    // ========================================================================
     // MODULE 3: Continuous Chaos & Dynamic Fault Injection (200 Frames)
-    // ========================================================================
     std::cout << "---------------------------------------------------------------------------------"
                  "-------------------\n";
     std::cout << " MODULE 3: Continuous Chaos Engineering & Dynamic Fault Injection ("
@@ -649,9 +643,7 @@ int main(int argc, char** argv) {
                               : "[FAILED]")
               << "\n\n";
 
-    // ========================================================================
     // MODULE 4: High-Stress Endurance Run (500-1000 Frames Continuous Streaming)
-    // ========================================================================
     std::cout << "---------------------------------------------------------------------------------"
                  "-------------------\n";
     std::cout << " MODULE 4: Continuous High-Stress Endurance Streaming (" << stress_frames

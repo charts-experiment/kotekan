@@ -29,7 +29,6 @@ chartsBasebandReadout::chartsBasebandReadout(Config& config, const std::string& 
     in_buf(get_buffer("in_buf")), out_buf(get_buffer("out_buf")), out_frame_id(out_buf),
     next_frame(0), oldest_frame(-1), frame_locks(_num_frames_buffer), test_trigger_sent(false) {
 
-    // Assert that the buffers exist and are the right size, and register as consumer/producer
     if (!in_buf || !out_buf) {
         throw std::runtime_error("chartsBasebandReadout: missing in_buf or out_buf");
     }
@@ -48,25 +47,20 @@ chartsBasebandReadout::chartsBasebandReadout(Config& config, const std::string& 
 
     _bytes_per_spec = in_buf->frame_size / _samples_per_data_set;
 
-    // Trigger hardcoded
-    // start_fpga = -1 => use the oldest available spec
-    // length_fpga in units of spec
+    // start_fpga = -1 uses the oldest available spectrum; length_fpga is in spectra.
     test_trigger = {1, -1, _max_dump_samples};
 }
 
 void chartsBasebandReadout::main_thread() {
     int frame_id = 0;
 
-    // Loop until shutdown signal is received.
     while (!stop_thread) {
         int in_buf_frame = frame_id % in_buf->num_frames;
 
-        // Wait for the next frame of input data to be full
         if (in_buf->wait_for_full_frame(unique_name, in_buf_frame) == nullptr) {
             break;
         }
 
-        // Add the frame to the manager and get the ID of any frame that was replaced
         int done_frame = add_replace_frame(frame_id);
         if (done_frame >= 0) {
             in_buf->mark_frame_empty(unique_name, done_frame % in_buf->num_frames);
@@ -133,64 +127,6 @@ void chartsBasebandReadout::unlock_range(int start_frame, int end_frame) {
         frame_locks[frame_index % _num_frames_buffer].unlock();
     }
 }
-
-// Returns true if the trigger could be satisfied, and fills in dump_start_frame and dump_end_frame
-// with the range of frames to dump (end exclusive) bool
-// chartsBasebandReadout::wait_for_data(ChartsTriggerRequest& trigger,
-//                                           int& dump_start_frame,
-//                                           int& dump_end_frame) {
-//     if (trigger.length_fpga <= 0) {
-//         return false;
-//     }
-
-//     if (trigger.length_fpga > _max_dump_samples) {
-//         WARN("chartsBasebandReadout: trigger too long");
-//         return false;
-//     }
-
-//     std::lock_guard<std::mutex> lock(manager_lock);
-
-//     dump_start_frame = (oldest_frame > 0) ? oldest_frame : 0;
-//     dump_end_frame = dump_start_frame;
-
-//     int64_t trigger_start_fpga = trigger.start_fpga;
-//     int64_t trigger_end_fpga = -1;
-
-//     for (int frame_index = dump_start_frame; frame_index < next_frame; frame_index++) {
-//         int in_buf_frame = frame_index % in_buf->num_frames;
-//         auto meta = get_charts_metadata(in_buf, in_buf_frame);
-//         if (!meta || !meta->has_fpga_seq_num()) {
-//             continue;
-//         }
-
-//         int64_t frame_fpga_seq = meta->get_fpga_seq_num();
-
-//         if (trigger_start_fpga < 0) {
-//             trigger_start_fpga = frame_fpga_seq;
-//             trigger_end_fpga = trigger_start_fpga + trigger.length_fpga;
-//         }
-
-//         if (trigger_end_fpga <= frame_fpga_seq) {
-//             continue;
-//         }
-
-//         if (trigger_start_fpga >= frame_fpga_seq + _samples_per_data_set) {
-//             dump_start_frame = frame_index + 1;
-//             continue;
-//         }
-
-//         dump_end_frame = frame_index + 1;
-//     }
-
-//     if (trigger_start_fpga < 0 || dump_start_frame >= dump_end_frame) {
-//         return false;
-//     }
-
-//     trigger.start_fpga = trigger_start_fpga;
-//     lock_range(dump_start_frame, dump_end_frame);
-//     return true;
-// }
-
 
 bool chartsBasebandReadout::wait_for_data(ChartsTriggerRequest& trigger, int& dump_start_frame,
                                           int& dump_end_frame) {
@@ -266,9 +202,7 @@ bool chartsBasebandReadout::extract_data(const ChartsTriggerRequest& trigger, in
         uint8_t* in_frame = in_buf->frames[in_buf_frame];
         int64_t frame_fpga_seq = meta->get_fpga_seq_num();
 
-        int64_t in_start = std::max<int64_t>(
-            data_start_fpga - frame_fpga_seq,
-            0); // maximum of 0 and the offset to the start of the data in this frame
+        int64_t in_start = std::max<int64_t>(data_start_fpga - frame_fpga_seq, 0);
         int64_t in_end = std::min<int64_t>(data_end_fpga - frame_fpga_seq, _samples_per_data_set);
 
         while (in_start < in_end) {

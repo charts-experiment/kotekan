@@ -250,7 +250,6 @@ inline int rfsocHandlerBaseband::handle_packet(struct rte_mbuf* mbuf) {
     const uint8_t* pkt = rte_pktmbuf_mtod(mbuf, const uint8_t*);
     cur_seq = extract_seq_le64(pkt + ETH_IP_UDP_HDR);
     subband = extract_subband_le8(pkt + ETH_IP_UDP_HDR + 8);
-    // DEBUG("rfsocHandlerBaseband: Packet seq: {:d}, subband: {:d}", cur_seq, subband);
 
     // The sequence number is the spectrum ID; all packets for the same spectrum
     // share it across subbands.
@@ -331,24 +330,22 @@ inline bool rfsocHandlerBaseband::advance_frame(uint64_t new_spec, bool first_ti
         DEBUG("advance_frame: closing frame_id {} start_spec {} valid_specs_total {}", out_frame_id,
               frame_start_spec, valid_specs_total);
 
-        // out_buf->allocate_new_metadata_object(out_frame_id);
         out_buf->mark_frame_full(unique_name, out_frame_id);
         out_frame_id = (out_frame_id + 1) % out_buf->num_frames;
 
-        // Mask buffer handling
         mask_buf->mark_frame_full(mask_name.c_str(), mask_frame_id);
         mask_frame_id = (mask_frame_id + 1) % mask_buf->num_frames;
 
         num_frames_captured++;
     }
 
-    std::fill(packets_seen.begin(), packets_seen.end(), 0); // reset tracking
+    std::fill(packets_seen.begin(), packets_seen.end(), 0);
 
     if (capture_n_frames != 0 && num_frames_captured >= capture_n_frames) {
         INFO("rfsocHandlerBaseband: Reached the configured number of frames to capture ({:d}). "
              "Stopping capture.",
              capture_n_frames);
-        return false; // stop capturing
+        return false;
     }
 
     out_frame = out_buf->wait_for_empty_frame(unique_name, out_frame_id);
@@ -386,27 +383,25 @@ inline bool rfsocHandlerBaseband::copy_packet(struct rte_mbuf* mbuf) {
         return true;
     }
 
-    uint64_t spec_loc = spec_id - frame_start_spec; // location in specs
+    uint64_t spec_loc = spec_id - frame_start_spec;
 
-    if (spec_loc >= specs_per_frame) { // need to advance frame
+    if (spec_loc >= specs_per_frame) {
         if (!advance_frame(spec_id))
             return false;
         spec_loc = 0;
     }
 
-    // Track received packets to the mask buffer.
     uint8_t& seen = packets_seen[spec_loc];
     const uint8_t bit = uint8_t(1u << subband);
     if (seen & bit) {
         return true;
     }
 
-    const size_t byte_offset =
-        spec_loc * bytes_per_spec + subband * bytes_per_sb; // location in bytes
+    const size_t byte_offset = spec_loc * bytes_per_spec + subband * bytes_per_sb;
 
     if (unlikely(byte_offset + bytes_per_sb > out_buf->frame_size)) {
         rx_error_total += 1;
-        return true; // fuera de rango
+        return true;
     }
 
     int pkt_offset = payload_offset;
@@ -414,7 +409,7 @@ inline bool rfsocHandlerBaseband::copy_packet(struct rte_mbuf* mbuf) {
 
 
     seen |= bit;
-    if (seen == 0x0F) { // 4 subbands recibidas
+    if (seen == 0x0F) { // All 4 subbands received
         mask_frame[spec_loc] = 0;
         valid_specs_total++;
         rx_samples_total += 1;

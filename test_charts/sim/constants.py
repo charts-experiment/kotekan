@@ -20,9 +20,7 @@ import numpy as np
 
 logger = logging.getLogger("kotekan.charts.sim.constants")
 
-# ---------------------------------------------------------------------------
 # Attempt external package resolution
-# ---------------------------------------------------------------------------
 _external_module = None
 _source_description = "embedded_fallback"
 
@@ -69,17 +67,13 @@ def _get_external(attr_name: str, default: Any) -> Any:
     return default
 
 
-# ---------------------------------------------------------------------------
 # Metadata Flags
-# ---------------------------------------------------------------------------
 USING_CHARTS_CONSTANTS_PACKAGE: bool = _external_module is not None
 USING_FALLBACK_CONSTANTS: bool = not USING_CHARTS_CONSTANTS_PACKAGE
 CONSTANTS_SOURCE: str = _source_description
 
 
-# ---------------------------------------------------------------------------
 # 1. Dispersion Measure & Physical Constants
-# ---------------------------------------------------------------------------
 K_DM: float = float(_get_external("K_DM", 4148.741601))
 C_LIGHT: float = float(_get_external("C_LIGHT", 299_792_458.0))
 SPEED_OF_LIGHT: float = C_LIGHT
@@ -88,9 +82,7 @@ K_BOLTZMANN: float = 1.380649e-23
 EARTH_ROT_RATE_RAD_S: float = 7.292115e-5
 
 
-# ---------------------------------------------------------------------------
 # 2. Instrumental & Sampling Constants
-# ---------------------------------------------------------------------------
 ADC_SAMPLING_FREQ_HZ: float = float(_get_external("ADC_SAMPLING_FREQ", 2457.6e6))
 ADC_SAMPLING_FREQ_MHZ: float = float(_get_external("ADC_SAMPLING_FREQ_MHZ", 2457.6))
 DEFAULT_SAMPLE_RATE: float = ADC_SAMPLING_FREQ_MHZ
@@ -123,9 +115,7 @@ SAMPLE_RATE_HZ: float = CHARTS_CHANNEL_WIDTH_HZ
 DIGITIZER_NOMINAL_SIGMA_LSB: float = 2.0
 
 
-# ---------------------------------------------------------------------------
 # 3. Frequency Grid & Sharding
-# ---------------------------------------------------------------------------
 CHARTS_N_FREQ: int = int(_get_external("CHARTS_N_FREQ", 672))
 FREQUENCY_SHARD_COUNT: int = int(_get_external("NUM_BANDS", 2))
 LOCAL_FREQUENCY_CHANNELS: int = CHARTS_N_FREQ // FREQUENCY_SHARD_COUNT
@@ -138,17 +128,13 @@ DEFAULT_FREQUENCY_START_MHZ: float = float(
 DEFAULT_FREQUENCY_START_HZ: float = DEFAULT_FREQUENCY_START_MHZ * 1e6
 
 
-# ---------------------------------------------------------------------------
 # 4. Array Geometry & Dimensions
-# ---------------------------------------------------------------------------
 DEFAULT_SPACING_M: float = float(_get_external("CHARTS_ANTENNA_SPACING_M", 0.6))
 CHARTS_N_ANTENNAS: int = int(_get_external("CHARTS_N_ANTENNAS", 256))
 DEFAULT_ANTENNAS: int = 64
 
 
-# ---------------------------------------------------------------------------
 # 5. Site Coordinates (Observatorio Carén, Chile)
-# ---------------------------------------------------------------------------
 CHARTS_LATITUDE_DEG: float = float(_get_external("CHARTS_LATITUDE_DEG", -33.4211146))
 CHARTS_LONGITUDE_DEG: float = float(_get_external("CHARTS_LONGITUDE_DEG", -70.8634710))
 CHARTS_ALTITUDE_M: float = float(_get_external("CHARTS_ALTITUDE_M", 458.0))
@@ -184,16 +170,12 @@ CALAN_LONGITUDE_DEG: float = float(_get_external("CALAN_LONGITUDE_DEG", _def_cal
 CALAN_ALTITUDE_M: float = float(_get_external("CALAN_ALTITUDE_M", _def_calan_alt))
 
 
-# ---------------------------------------------------------------------------
 # 6. Networking & CPT Packet Format
-# ---------------------------------------------------------------------------
 CPT_SAMPLE_RATE: float = float(_get_external("INTERLEAVED_SAMPLE_RATE", 4915.2))
 CPT_SPECTRA_PER_PACKET: int = int(_get_external("SPECTRA_PER_PACKET", 4))
 
 
-# ---------------------------------------------------------------------------
 # Helper Functions
-# ---------------------------------------------------------------------------
 def get_antenna_positions(
     num_antennas: int = 64, spacing_m: float = DEFAULT_SPACING_M
 ) -> Tuple[np.ndarray, np.ndarray]:

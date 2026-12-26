@@ -161,9 +161,7 @@ int main() {
         return 1;
     }
 
-    // --------------------------------------------------------------------------
     // Test 1: Wire order (scale, offset), nibble packing & reconstruction fidelity
-    // --------------------------------------------------------------------------
     {
         PirateBeamQuantizeConfig cfg;
         cfg.num_beams = 1;
@@ -225,9 +223,7 @@ int main() {
                     scale, offset, max_abs_err);
     }
 
-    // --------------------------------------------------------------------------
     // Test 2: RFI mask propagation -> -8 sentinel & outlier immunity
-    // --------------------------------------------------------------------------
     {
         PirateBeamQuantizeConfig cfg;
         cfg.num_beams = 1;
@@ -303,9 +299,7 @@ int main() {
                     s0, o0);
     }
 
-    // --------------------------------------------------------------------------
     // Test 3: Incoherent-beam subtraction removes common-mode modulation across 4 beams
-    // --------------------------------------------------------------------------
     {
         PirateBeamQuantizeConfig cfg;
         cfg.num_beams = 4;
@@ -354,9 +348,7 @@ int main() {
                     q_b0[128], q_b1[128], q_b0[10]);
     }
 
-    // --------------------------------------------------------------------------
     // Test 4: High-pass detrending removes slow ramp while keeping narrow FRB pulse
-    // --------------------------------------------------------------------------
     {
         PirateBeamQuantizeConfig cfg;
         cfg.num_beams = 1;
@@ -396,9 +388,7 @@ int main() {
                     o, q[121]);
     }
 
-    // --------------------------------------------------------------------------
     // Test 5: Robust MAD scaling immune to a 50-sigma burst on background RMS
-    // --------------------------------------------------------------------------
     {
         PirateBeamQuantizeConfig cfg;
         cfg.num_beams = 1;
@@ -446,9 +436,7 @@ int main() {
                     s_mad, s_std);
     }
 
-    // --------------------------------------------------------------------------
     // Test 6: Multi-minichunk + beam slice layout matching pirateNetworkSend
-    // --------------------------------------------------------------------------
     {
         PirateBeamQuantizeConfig cfg;
         cfg.num_beams = 4;

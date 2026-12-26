@@ -98,9 +98,7 @@ int main(int /*argc*/, char** /*argv*/) {
     cudaStream_t stream;
     cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
 
-    // ========================================================================
     // TEST 1: GPU Inspection Kernel Execution & Metric Accuracy
-    // ========================================================================
     std::cout << ">>> TEST 1: Real-Time Antenna Health Inspection (GPU Kernel) <<<\n";
     cudaEvent_t t_start, t_stop;
     cudaEventCreate(&t_start);
@@ -160,9 +158,7 @@ int main(int /*argc*/, char** /*argv*/) {
     std::cout << "  Result: " << (test1_passed ? "[PASSED] 100% detection accuracy!" : "[FAILED]")
               << "\n\n";
 
-    // ========================================================================
     // TEST 2: Automatic Health Classification & Mask Synthesis
-    // ========================================================================
     std::cout << ">>> TEST 2: Health Evaluator & Mask Generation <<<\n";
     kotekan::AntennaMaskConfig mask_config;
     std::vector<int> bad_antennas;
@@ -186,9 +182,7 @@ int main(int /*argc*/, char** /*argv*/) {
               << (test2_passed ? "[PASSED] Exact 20/20 bad antenna identification!" : "[FAILED]")
               << "\n\n";
 
-    // ========================================================================
     // TEST 3: Level 1 In-Place Voltage Blanking
-    // ========================================================================
     std::cout << ">>> TEST 3: In-Place Voltage Blanking (Universal Zeroing) <<<\n";
     cudaMemcpy(d_bad_antennas, bad_antennas.data(), bad_antennas.size() * sizeof(int),
                cudaMemcpyHostToDevice);
@@ -230,9 +224,7 @@ int main(int /*argc*/, char** /*argv*/) {
     std::cout << "  Result: "
               << (test3_passed ? "[PASSED] In-place blanking confirmed!" : "[FAILED]") << "\n\n";
 
-    // ========================================================================
     // TEST 4: Direct Beamformer RFI Isolation Verification
-    // ========================================================================
     std::cout << ">>> TEST 4: Direct Beamformer RFI Isolation Check <<<\n";
     // Steer towards zenith
     kotekan::DirectDirection3D zenith{0.0f, 0.0f, 1.0f};
@@ -299,9 +291,7 @@ int main(int /*argc*/, char** /*argv*/) {
                       : "[FAILED]")
               << "\n\n";
 
-    // ========================================================================
     // TEST 5: Offset-Binary Alive Extraction (0x88 pad) & High-Power Coherence
-    // ========================================================================
     std::cout << ">>> TEST 5: Offset-Binary Extraction Pad & q-RMS 3.5 Coherence Ceiling <<<\n";
     const std::size_t n_t5 = 256;
     const std::size_t n_f5 = 4;

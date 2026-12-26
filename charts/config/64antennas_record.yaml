@@ -1,7 +1,5 @@
 ---
-########################
-#### Global options ####
-########################
+# Global options
 type: config
 # Logging level can be one of:
 # OFF, ERROR, WARN, INFO, DEBUG, DEBUG2 (case insensitive)
@@ -102,11 +100,7 @@ baseband_output_buffer_merged:
     frame_size: bytes_per_dataset * num_elements
     metadata_pool: baseband_pool
 
-##########################
-#### Pipeline Stages #####
-##########################
-
-# DPDK Stage to capture network packets
+# Pipeline Stages
 dpdk:
     kotekan_stage: dpdkCore
     alignment: spectra_per_dataset
@@ -188,22 +182,3 @@ baseband_save:
     in_buf: baseband_output_buffer_merged
     root_path: /data/chord_fullspan # Config (flag)
     dump_timeout: 1
-
-
-# raw_file_write_0:
-#   kotekan_stage: rawFileWrite
-#   in_buf: network_capture_buf_0
-#   file_name: network_0
-#   base_dir: /data/32_test
-#   file_ext: bin
-#   num_frames_per_file: 1
-#   exit_after_n_files: 100
-
-# raw_file_write_1:
-#   kotekan_stage: rawFileWrite
-#   in_buf: network_capture_buf_1
-#   file_name: network_1
-#   base_dir: /data/32_test
-#   file_ext: bin
-#   num_frames_per_file: 1
-#   exit_after_n_files: 100

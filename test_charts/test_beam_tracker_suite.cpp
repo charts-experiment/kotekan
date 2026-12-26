@@ -31,9 +31,7 @@ using Clock = std::chrono::high_resolution_clock;
 constexpr double SPEED_OF_LIGHT = kotekan::charts::constants::speed_of_light_m_per_s;
 constexpr double TWO_PI = kotekan::charts::constants::two_pi;
 
-// ============================================================================
 // Data Types & Structures
-// ============================================================================
 
 struct PointSource {
     float l0 = 0.0f;
@@ -55,9 +53,7 @@ struct TestResult {
     double throughput_gb_s = 0.0;
 };
 
-// ============================================================================
 // Physical Geometry Helpers (Matches Kotekan CUDA V5 kernel)
-// ============================================================================
 
 inline void get_antenna_pos(std::size_t n_ant, std::size_t element, float spacing_m, float& x,
                             float& y) {
@@ -78,9 +74,7 @@ inline void populate_antenna_positions(kotekan::MultiBeamTrackerConfig& config, 
     }
 }
 
-// ============================================================================
 // RFSoC Packet Simulation & Shuffling Ingestion
-// ============================================================================
 
 std::vector<kotekan::int4x2_t> simulate_rfsoc_ingest_and_shuffle(
     std::size_t n_time, std::size_t n_freq, std::size_t n_ant, const std::vector<double>& freqs_hz,
@@ -180,13 +174,9 @@ std::vector<kotekan::int4x2_t> simulate_rfsoc_ingest_and_shuffle(
     return shuffled_buffer;
 }
 
-// ============================================================================
 // High-Precision Double CPU Analytical Reference
-// ============================================================================
 
-// ============================================================================
 // High-Precision Double CPU Analytical Reference (Complex Voltages)
-// ============================================================================
 
 void cpu_reference_multibeam(const std::vector<kotekan::int4x2_t>& packed, float2* out_voltages,
                              std::size_t n_time, std::size_t n_freq, std::size_t n_ant,
@@ -246,9 +236,7 @@ void cpu_reference_multibeam(const std::vector<kotekan::int4x2_t>& packed, float
     }
 }
 
-// ============================================================================
 // Statistical & Tolerance Verification
-// ============================================================================
 
 struct ValidationMetrics {
     bool passed = true;
@@ -309,9 +297,7 @@ ValidationMetrics verify_voltages(const float2* ref, const float2* test, std::si
     return m;
 }
 
-// ============================================================================
 // DIRECT BEAM TRACKER (Zero Integration Window) Verification
-// ============================================================================
 
 TestResult test_direct_beam_tracker_accuracy(std::size_t n_ant, std::size_t n_time = 3840,
                                              std::size_t n_freq = 336, std::size_t max_beams = 4,
@@ -484,9 +470,7 @@ TestResult test_direct_beam_tracker_accuracy(std::size_t n_ant, std::size_t n_ti
     return res;
 }
 
-// ============================================================================
 // TEST 1: Numerical Accuracy across 64, 128, 256 Antennas & All Multi-Beams
-// ============================================================================
 
 TestResult test_numerical_accuracy(std::size_t n_ant, std::size_t n_time = 3200,
                                    std::size_t n_freq = 336, std::size_t max_beams = 4,
@@ -588,9 +572,7 @@ TestResult test_numerical_accuracy(std::size_t n_ant, std::size_t n_time = 3200,
     return res;
 }
 
-// ============================================================================
 // TEST 2: Astronomical Validation: Coherent Gain (N_ant^2) & Spatial Beam Profile
-// ============================================================================
 
 TestResult test_astronomical_coherent_gain_and_profile(std::size_t n_ant,
                                                        std::size_t n_time = 15360,
@@ -722,9 +704,7 @@ TestResult test_astronomical_coherent_gain_and_profile(std::size_t n_ant,
     return res;
 }
 
-// ============================================================================
 // TEST 3: Multi-Source Tracking & Spatial Independence
-// ============================================================================
 
 TestResult test_multisource_independence(std::size_t n_ant, std::size_t n_time = 3200,
                                          std::size_t n_freq = 336) {
@@ -857,9 +837,7 @@ TestResult test_multisource_independence(std::size_t n_ant, std::size_t n_time =
     return res;
 }
 
-// ============================================================================
 // TEST 4: Missing Packets & Masking Stability
-// ============================================================================
 
 TestResult test_masking_stability(std::size_t n_ant, std::size_t n_time = 3200,
                                   std::size_t n_freq = 336) {
@@ -927,9 +905,7 @@ TestResult test_masking_stability(std::size_t n_ant, std::size_t n_time = 3200,
     return res;
 }
 
-// ============================================================================
 // TEST 5: Dead Antenna Fault-Tolerance & Masking Verification
-// ============================================================================
 
 TestResult test_dead_antenna_fault_tolerance(std::size_t n_ant,
                                              const std::vector<std::size_t>& dead_antenna_indices,
@@ -1044,9 +1020,7 @@ TestResult test_dead_antenna_fault_tolerance(std::size_t n_ant,
     return res;
 }
 
-// ============================================================================
 // TEST 6: Sustained Continuous Stress Test
-// ============================================================================
 
 TestResult run_sustained_stress_test(std::size_t n_ant, std::size_t n_iterations = 200,
                                      std::size_t n_time = 15360, std::size_t n_freq = 336,
@@ -1208,9 +1182,7 @@ TestResult run_sustained_stress_test(std::size_t n_ant, std::size_t n_iterations
 
 } // namespace
 
-// ============================================================================
 // Main Suite Runner
-// ============================================================================
 
 int main(int /*argc*/, char** /*argv*/) {
     std::cout << "================================================================================="

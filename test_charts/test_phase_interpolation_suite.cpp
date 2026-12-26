@@ -59,9 +59,7 @@ std::vector<float3> compute_positions(std::size_t n_ant, float spacing_m) {
     return pos;
 }
 
-// ============================================================================
 // Test 1: Analytical Phasor Rotation Equivalence
-// ============================================================================
 bool test_analytical_phasor_rotation() {
     std::cout << "\n======================================================\n";
     std::cout << "[Test 1/6] Analytical Phasor Rotation Equivalence across 15,360 Samples\n";
@@ -107,9 +105,7 @@ bool test_analytical_phasor_rotation() {
     return passed;
 }
 
-// ============================================================================
 // Test 2: Chunk Boundary Continuity (C^0 Smoothness)
-// ============================================================================
 bool test_chunk_boundary_continuity() {
     std::cout << "\n======================================================\n";
     std::cout << "[Test 2/6] Chunk Boundary Continuity (C^0 Smoothness across 256-sample chunks)\n";
@@ -156,9 +152,7 @@ bool test_chunk_boundary_continuity() {
     return passed;
 }
 
-// ============================================================================
 // Test 3: Elimination of Frame-Boundary Discontinuity
-// ============================================================================
 bool test_frame_boundary_continuity() {
     std::cout << "\n======================================================\n";
     std::cout << "[Test 3/6] Elimination of Frame-Boundary Periodic Phase Step\n";
@@ -201,9 +195,7 @@ bool test_frame_boundary_continuity() {
     return passed;
 }
 
-// ============================================================================
 // Test 4: Multi-Beam GPU Kernel vs CPU High-Precision Double Analytical Reference
-// ============================================================================
 bool test_multibeam_gpu_vs_cpu() {
     std::cout << "\n======================================================\n";
     std::cout << "[Test 4/6] End-to-End Multi-Beam GPU vs CPU Double Precision Reference\n";
@@ -398,9 +390,7 @@ bool test_multibeam_gpu_vs_cpu() {
     return passed;
 }
 
-// ============================================================================
 // Test 5: Masking & 1/sqrt(N_active) Normalization with Interpolation
-// ============================================================================
 bool test_masked_normalization_with_interpolation() {
     std::cout << "\n======================================================\n";
     std::cout << "[Test 5/6] Antenna Masking & 1/sqrt(N_active) Normalization with Interpolation\n";
@@ -516,9 +506,7 @@ bool test_masked_normalization_with_interpolation() {
     return pass;
 }
 
-// ============================================================================
 // Test 6: Performance Benchmark (Latency & Throughput)
-// ============================================================================
 bool test_performance_benchmark() {
     std::cout << "\n======================================================\n";
     std::cout << "[Test 6/6] GPU Execution Latency Benchmark (15,360 Samples, 4 Beams, 336 "
@@ -623,9 +611,7 @@ bool test_performance_benchmark() {
     return passed;
 }
 
-// ============================================================================
 // Test 7: Weight-Space BiSLC + Sub-Frame Interpolation Null Stability (FIX-1.2)
-// ============================================================================
 bool test_weight_bislc_subframe_interpolation() {
     std::cout << "\n======================================================\n";
     std::cout << "[Test 7/8] Weight-BiSLC + Sub-Frame Interpolation Null Lock\n";
@@ -757,9 +743,7 @@ bool test_weight_bislc_subframe_interpolation() {
     return passed;
 }
 
-// ============================================================================
 // Test 8: O(1) Sky Grid Lookup & Power-Only Kernel Parity (FIX-1.4 & FIX-1.5)
-// ============================================================================
 bool test_sky_grid_o1_and_power_only_parity() {
     std::cout << "\n======================================================\n";
     std::cout << "[Test 8/8] O(1) Sky Grid Lookup & Power-Only Kernel Parity\n";
