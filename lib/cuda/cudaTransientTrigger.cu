@@ -72,7 +72,8 @@ transient_detection_metrics_accum_kernel(
     std::size_t n_freq,
     std::size_t num_beams,
     std::size_t max_beams_stride,
-    std::size_t primary_beam,
+    std::size_t beam_start,
+    std::size_t num_out_beams,
     std::size_t veto_beam,
     float input_scale,
     const std::uint8_t* __restrict__ d_rfi_mask,
@@ -82,177 +83,12 @@ transient_detection_metrics_accum_kernel(
     const unsigned int lane = threadIdx.x; // 0..31 -> frequency offset
     const unsigned int ty = threadIdx.y;   // 0..7  -> time offset
     const std::size_t f = static_cast<std::size_t>(blockIdx.x) * 32U + lane;
-    const bool valid_f = (f < n_freq);
-    const bool use_mask = (d_rfi_mask != nullptr && n_chunks > 0 && chunk_size > 0);
-    const bool has_veto = (num_beams >= 2 && veto_beam < num_beams && veto_beam != primary_beam);
-
-    const std::size_t t_blocks = static_cast<std::size_t>(gridDim.y);
-    const std::size_t t_begin = (n_time * static_cast<std::size_t>(blockIdx.y)) / t_blocks;
-    const std::size_t t_end = (n_time * (static_cast<std::size_t>(blockIdx.y) + 1U)) / t_blocks;
-
-    double acc_s1_0 = 0.0;
-    double acc_s2_0 = 0.0;
-    double acc_s1_1 = 0.0;
-    double acc_cr = 0.0;
-    double acc_ci = 0.0;
-
-    if (valid_f && t_begin < t_end && primary_beam < num_beams) {
-        const std::size_t t_stride = n_freq * max_beams_stride;
-        const std::size_t f_off = f * max_beams_stride;
-
-        auto process_span = [&](std::size_t span_begin, std::size_t span_end) {
-            for (std::size_t t = span_begin + ty; t < span_end; ) {
-                float c_s1_0 = 0.0f;
-                float c_s2_0 = 0.0f;
-                float c_s1_1 = 0.0f;
-                float c_cr = 0.0f;
-                float c_ci = 0.0f;
-                for (int k = 0; k < 32 && t < span_end; ++k, t += 8U) {
-                    const std::size_t row_idx = t * t_stride + f_off;
-                    const float2 y0 = load_beam_sample<FMT>(d_voltages, row_idx + primary_beam, input_scale);
-                    const float p0 = fmaf(y0.x, y0.x, y0.y * y0.y);
-                    c_s1_0 += p0;
-                    c_s2_0 = fmaf(p0, p0, c_s2_0);
-
-                    if (has_veto) {
-                        const float2 y1 = load_beam_sample<FMT>(d_voltages, row_idx + veto_beam, input_scale);
-                        c_s1_1 = fmaf(y1.x, y1.x, fmaf(y1.y, y1.y, c_s1_1));
-                        c_cr = fmaf(y0.x, y1.x, fmaf(y0.y, y1.y, c_cr));
-                        c_ci = fmaf(y0.y, y1.x, fmaf(-y0.x, y1.y, c_ci));
-                    }
-                }
-                acc_s1_0 += static_cast<double>(c_s1_0);
-                acc_s2_0 += static_cast<double>(c_s2_0);
-                if (has_veto) {
-                    acc_s1_1 += static_cast<double>(c_s1_1);
-                    acc_cr += static_cast<double>(c_cr);
-                    acc_ci += static_cast<double>(c_ci);
-                }
-            }
-        };
-
-        if (!use_mask) {
-            process_span(t_begin, t_end);
-        } else {
-            const std::size_t c_begin = t_begin / chunk_size;
-            const std::size_t c_end = (t_end + chunk_size - 1U) / chunk_size;
-            for (std::size_t c = c_begin; c < c_end; ++c) {
-                if (c < n_chunks && __ldg(&d_rfi_mask[c * n_freq + f]) != 0U) {
-                    continue;
-                }
-                const std::size_t ct0 = (c * chunk_size > t_begin) ? (c * chunk_size) : t_begin;
-                const std::size_t ct1 =
-                    ((c + 1U) * chunk_size < t_end) ? ((c + 1U) * chunk_size) : t_end;
-                process_span(ct0, ct1);
-            }
-        }
-    }
-
-    __shared__ double s_red[8][32];
-    auto reduce_and_add = [&](double val, std::size_t slot) {
-        s_red[ty][lane] = val;
-        __syncthreads();
-        if (ty == 0U && valid_f) {
-            double sum = s_red[0][lane];
-            #pragma unroll
-            for (int r = 1; r < 8; ++r) {
-                sum += s_red[r][lane];
-            }
-            if (sum != 0.0) {
-                atomicAdd(&d_accum[slot * n_freq + f], sum);
-            }
-        }
-        __syncthreads();
-    };
-
-    reduce_and_add(acc_s1_0, 0U);
-    reduce_and_add(acc_s2_0, 1U);
-    if (has_veto) {
-        reduce_and_add(acc_s1_1, 2U);
-        reduce_and_add(acc_cr, 3U);
-        reduce_and_add(acc_ci, 4U);
-    }
-}
-
-__global__ void transient_detection_metrics_finalize_kernel(
-    const double* __restrict__ d_accum,
-    float2* __restrict__ d_metrics,
-    std::size_t n_time,
-    std::size_t n_freq,
-    bool has_veto,
-    const std::uint8_t* __restrict__ d_rfi_mask,
-    std::size_t chunk_size,
-    std::size_t n_chunks) {
-
-    const std::size_t f = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (f >= n_freq) {
+    const std::size_t out_b = static_cast<std::size_t>(blockIdx.z);
+    if (out_b >= num_out_beams) {
         return;
     }
-
-    const bool use_mask = (d_rfi_mask != nullptr && n_chunks > 0 && chunk_size > 0);
-    std::size_t valid_samples = n_time;
-    if (use_mask) {
-        valid_samples = 0;
-        for (std::size_t c = 0; c < n_chunks; ++c) {
-            if (d_rfi_mask[c * n_freq + f] == 0U) {
-                const std::size_t cs = c * chunk_size;
-                const std::size_t ce = (cs + chunk_size < n_time) ? (cs + chunk_size) : n_time;
-                valid_samples += (ce > cs) ? (ce - cs) : 0;
-            }
-        }
-    }
-
-    const double s1_0 = d_accum[0U * n_freq + f];
-    const double s2_0 = d_accum[1U * n_freq + f];
-    const double M = static_cast<double>(valid_samples);
-    constexpr double EPS = 1.0e-12;
-
-    double sk = 1.0;
-    double r01 = 0.0;
-    if (valid_samples >= 32 && s1_0 > EPS) {
-        const double factor = (M + 1.0) / (M - 1.0);
-        sk = factor * ((M * s2_0) / (s1_0 * s1_0 + EPS) - 1.0);
-
-        if (has_veto) {
-            const double s1_1 = d_accum[2U * n_freq + f];
-            const double cr = d_accum[3U * n_freq + f];
-            const double ci = d_accum[4U * n_freq + f];
-            if (s1_1 > EPS) {
-                const double cross_mag = sqrt(cr * cr + ci * ci);
-                const double denom = sqrt(s1_0 * s1_1) + EPS;
-                r01 = cross_mag / denom;
-                if (r01 > 1.0)
-                    r01 = 1.0;
-            }
-        }
-    }
-
-    d_metrics[f] = make_float2(static_cast<float>(sk), static_cast<float>(r01));
-}
-
-template <DirectOutputFormat FMT>
-__global__ void __launch_bounds__(256, 4)
-transient_detection_metrics_allbeams_accum_kernel(
-    const void* __restrict__ d_voltages,
-    double* __restrict__ d_accum,
-    std::size_t n_time,
-    std::size_t n_freq,
-    std::size_t num_beams,
-    std::size_t max_beams_stride,
-    std::size_t veto_beam,
-    float input_scale,
-    const std::uint8_t* __restrict__ d_rfi_mask,
-    std::size_t chunk_size,
-    std::size_t n_chunks) {
-
-    const unsigned int lane = threadIdx.x;
-    const unsigned int ty = threadIdx.y;
-    const std::size_t f = static_cast<std::size_t>(blockIdx.x) * 32U + lane;
-    const std::size_t b = static_cast<std::size_t>(blockIdx.z);
-    if (b >= num_beams) {
-        return;
-    }
-    const bool valid_f = (f < n_freq);
+    const std::size_t b = beam_start + out_b;
+    const bool valid_f = (f < n_freq && b < num_beams);
     const bool use_mask = (d_rfi_mask != nullptr && n_chunks > 0 && chunk_size > 0);
     const bool has_veto = (num_beams >= 2 && veto_beam < num_beams && veto_beam != b);
 
@@ -271,7 +107,7 @@ transient_detection_metrics_allbeams_accum_kernel(
         const std::size_t f_off = f * max_beams_stride;
 
         auto process_span = [&](std::size_t span_begin, std::size_t span_end) {
-            for (std::size_t t = span_begin + ty; t < span_end; ) {
+            for (std::size_t t = span_begin + ty; t < span_end;) {
                 float c_s1_0 = 0.0f;
                 float c_s2_0 = 0.0f;
                 float c_s1_1 = 0.0f;
@@ -279,7 +115,8 @@ transient_detection_metrics_allbeams_accum_kernel(
                 float c_ci = 0.0f;
                 for (int k = 0; k < 32 && t < span_end; ++k, t += 8U) {
                     const std::size_t row_idx = t * t_stride + f_off;
-                    const float2 y0 = load_beam_sample<FMT>(d_voltages, row_idx + b, input_scale);
+                    const float2 y0 =
+                        load_beam_sample<FMT>(d_voltages, row_idx + b, input_scale);
                     const float p0 = fmaf(y0.x, y0.x, y0.y * y0.y);
                     c_s1_0 += p0;
                     c_s2_0 = fmaf(p0, p0, c_s2_0);
@@ -320,7 +157,7 @@ transient_detection_metrics_allbeams_accum_kernel(
     }
 
     __shared__ double s_red[8][32];
-    const std::size_t beam_base = b * 5U * n_freq;
+    const std::size_t beam_base = out_b * 5U * n_freq;
     auto reduce_and_add = [&](double val, std::size_t slot) {
         s_red[ty][lane] = val;
         __syncthreads();
@@ -346,22 +183,25 @@ transient_detection_metrics_allbeams_accum_kernel(
     }
 }
 
-__global__ void transient_detection_metrics_allbeams_finalize_kernel(
+__global__ void transient_detection_metrics_finalize_kernel(
     const double* __restrict__ d_accum,
     float2* __restrict__ d_metrics,
     std::size_t n_time,
     std::size_t n_freq,
     std::size_t num_beams,
+    std::size_t beam_start,
+    std::size_t num_out_beams,
     std::size_t veto_beam,
     const std::uint8_t* __restrict__ d_rfi_mask,
     std::size_t chunk_size,
     std::size_t n_chunks) {
 
     const std::size_t f = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::size_t b = static_cast<std::size_t>(blockIdx.y);
-    if (f >= n_freq || b >= num_beams) {
+    const std::size_t out_b = static_cast<std::size_t>(blockIdx.y);
+    if (f >= n_freq || out_b >= num_out_beams) {
         return;
     }
+    const std::size_t b = beam_start + out_b;
 
     const bool use_mask = (d_rfi_mask != nullptr && n_chunks > 0 && chunk_size > 0);
     std::size_t valid_samples = n_time;
@@ -376,7 +216,7 @@ __global__ void transient_detection_metrics_allbeams_finalize_kernel(
         }
     }
 
-    const std::size_t beam_base = b * 5U * n_freq;
+    const std::size_t beam_base = out_b * 5U * n_freq;
     const double s1_0 = d_accum[beam_base + 0U * n_freq + f];
     const double s2_0 = d_accum[beam_base + 1U * n_freq + f];
     const double M = static_cast<double>(valid_samples);
@@ -403,7 +243,59 @@ __global__ void transient_detection_metrics_allbeams_finalize_kernel(
         }
     }
 
-    d_metrics[b * n_freq + f] = make_float2(static_cast<float>(sk), static_cast<float>(r01));
+    d_metrics[out_b * n_freq + f] = make_float2(static_cast<float>(sk), static_cast<float>(r01));
+}
+
+void launch_transient_detection_metrics_range(
+    const void* d_voltages, float2* d_metrics, std::size_t n_time, std::size_t n_freq,
+    std::size_t num_beams, std::size_t max_beams_stride, std::size_t beam_start,
+    std::size_t num_out_beams, cudaStream_t stream, const std::uint8_t* d_rfi_mask,
+    std::size_t chunk_size, DirectOutputFormat input_format, float input_scale,
+    std::size_t veto_beam) {
+
+    if (n_freq == 0 || n_time == 0 || d_voltages == nullptr || d_metrics == nullptr
+        || num_beams == 0 || num_out_beams == 0) {
+        return;
+    }
+
+    const std::size_t n_chunks = (chunk_size > 0) ? ((n_time + chunk_size - 1) / chunk_size) : 0;
+    double* d_accum = get_metrics_scratch(stream, n_freq * num_out_beams);
+    CHECK_CUDA_ERROR_NON_OO(
+        cudaMemsetAsync(d_accum, 0, 5U * num_out_beams * n_freq * sizeof(double), stream));
+
+    const unsigned int f_blocks = static_cast<unsigned int>((n_freq + 31U) / 32U);
+    const unsigned int t_blocks = static_cast<unsigned int>(
+        std::max<std::size_t>(1, std::min<std::size_t>(32, (n_time + 255) / 256)));
+    const unsigned int b_blocks = static_cast<unsigned int>(num_out_beams);
+
+    auto launch = [&](auto fmt_tag) {
+        constexpr DirectOutputFormat FMT = decltype(fmt_tag)::value;
+        transient_detection_metrics_accum_kernel<FMT>
+            <<<dim3(f_blocks, t_blocks, b_blocks), dim3(32, 8), 0, stream>>>(
+                d_voltages, d_accum, n_time, n_freq, num_beams, max_beams_stride, beam_start,
+                num_out_beams, veto_beam, input_scale, d_rfi_mask, chunk_size, n_chunks);
+    };
+    switch (input_format) {
+        case DirectOutputFormat::INT4X2:
+            launch(std::integral_constant<DirectOutputFormat, DirectOutputFormat::INT4X2>{});
+            break;
+        case DirectOutputFormat::INT8X2:
+            launch(std::integral_constant<DirectOutputFormat, DirectOutputFormat::INT8X2>{});
+            break;
+        case DirectOutputFormat::FP16:
+            launch(std::integral_constant<DirectOutputFormat, DirectOutputFormat::FP16>{});
+            break;
+        case DirectOutputFormat::COMPLEX64:
+        default:
+            launch(std::integral_constant<DirectOutputFormat, DirectOutputFormat::COMPLEX64>{});
+            break;
+    }
+
+    const unsigned int fin_blocks = static_cast<unsigned int>((n_freq + 255U) / 256U);
+    transient_detection_metrics_finalize_kernel<<<
+        dim3(fin_blocks, static_cast<unsigned int>(num_out_beams)), 256U, 0, stream>>>(
+        d_accum, d_metrics, n_time, n_freq, num_beams, beam_start, num_out_beams, veto_beam,
+        d_rfi_mask, chunk_size, n_chunks);
 }
 
 } // namespace
@@ -413,47 +305,9 @@ void launch_transient_detection_metrics_formatted(
     std::size_t num_beams, std::size_t max_beams_stride, cudaStream_t stream,
     const std::uint8_t* d_rfi_mask, std::size_t chunk_size, DirectOutputFormat input_format,
     float input_scale, std::size_t primary_beam, std::size_t veto_beam) {
-
-    if (n_freq == 0 || n_time == 0 || d_voltages == nullptr || d_metrics == nullptr
-        || num_beams == 0) {
-        return;
-    }
-
-    const std::size_t n_chunks = (chunk_size > 0) ? ((n_time + chunk_size - 1) / chunk_size) : 0;
-    double* d_accum = get_metrics_scratch(stream, n_freq);
-    CHECK_CUDA_ERROR_NON_OO(cudaMemsetAsync(d_accum, 0, 5U * n_freq * sizeof(double), stream));
-
-    const unsigned int f_blocks = static_cast<unsigned int>((n_freq + 31U) / 32U);
-    const unsigned int t_blocks =
-        static_cast<unsigned int>(std::max<std::size_t>(1, std::min<std::size_t>(32, (n_time + 255) / 256)));
-    const bool has_veto = (num_beams >= 2 && veto_beam < num_beams && veto_beam != primary_beam);
-
-    auto launch = [&](auto fmt_tag) {
-        constexpr DirectOutputFormat FMT = decltype(fmt_tag)::value;
-        transient_detection_metrics_accum_kernel<FMT>
-            <<<dim3(f_blocks, t_blocks), dim3(32, 8), 0, stream>>>(
-                d_voltages, d_accum, n_time, n_freq, num_beams, max_beams_stride, primary_beam,
-                veto_beam, input_scale, d_rfi_mask, chunk_size, n_chunks);
-    };
-    switch (input_format) {
-        case DirectOutputFormat::INT4X2:
-            launch(std::integral_constant<DirectOutputFormat, DirectOutputFormat::INT4X2>{});
-            break;
-        case DirectOutputFormat::INT8X2:
-            launch(std::integral_constant<DirectOutputFormat, DirectOutputFormat::INT8X2>{});
-            break;
-        case DirectOutputFormat::FP16:
-            launch(std::integral_constant<DirectOutputFormat, DirectOutputFormat::FP16>{});
-            break;
-        case DirectOutputFormat::COMPLEX64:
-        default:
-            launch(std::integral_constant<DirectOutputFormat, DirectOutputFormat::COMPLEX64>{});
-            break;
-    }
-
-    const unsigned int fin_blocks = static_cast<unsigned int>((n_freq + 255U) / 256U);
-    transient_detection_metrics_finalize_kernel<<<fin_blocks, 256U, 0, stream>>>(
-        d_accum, d_metrics, n_time, n_freq, has_veto, d_rfi_mask, chunk_size, n_chunks);
+    launch_transient_detection_metrics_range(
+        d_voltages, d_metrics, n_time, n_freq, num_beams, max_beams_stride, primary_beam, 1U,
+        stream, d_rfi_mask, chunk_size, input_format, input_scale, veto_beam);
 }
 
 void launch_transient_detection_metrics_allbeams_formatted(
@@ -461,49 +315,9 @@ void launch_transient_detection_metrics_allbeams_formatted(
     std::size_t num_beams, std::size_t max_beams_stride, cudaStream_t stream,
     const std::uint8_t* d_rfi_mask, std::size_t chunk_size, DirectOutputFormat input_format,
     float input_scale, std::size_t veto_beam) {
-
-    if (n_freq == 0 || n_time == 0 || d_voltages == nullptr || d_metrics == nullptr
-        || num_beams == 0) {
-        return;
-    }
-
-    const std::size_t n_chunks = (chunk_size > 0) ? ((n_time + chunk_size - 1) / chunk_size) : 0;
-    double* d_accum = get_metrics_scratch(stream, n_freq * num_beams);
-    CHECK_CUDA_ERROR_NON_OO(
-        cudaMemsetAsync(d_accum, 0, 5U * num_beams * n_freq * sizeof(double), stream));
-
-    const unsigned int f_blocks = static_cast<unsigned int>((n_freq + 31U) / 32U);
-    const unsigned int t_blocks =
-        static_cast<unsigned int>(std::max<std::size_t>(1, std::min<std::size_t>(32, (n_time + 255) / 256)));
-    const unsigned int b_blocks = static_cast<unsigned int>(num_beams);
-
-    auto launch = [&](auto fmt_tag) {
-        constexpr DirectOutputFormat FMT = decltype(fmt_tag)::value;
-        transient_detection_metrics_allbeams_accum_kernel<FMT>
-            <<<dim3(f_blocks, t_blocks, b_blocks), dim3(32, 8), 0, stream>>>(
-                d_voltages, d_accum, n_time, n_freq, num_beams, max_beams_stride, veto_beam,
-                input_scale, d_rfi_mask, chunk_size, n_chunks);
-    };
-    switch (input_format) {
-        case DirectOutputFormat::INT4X2:
-            launch(std::integral_constant<DirectOutputFormat, DirectOutputFormat::INT4X2>{});
-            break;
-        case DirectOutputFormat::INT8X2:
-            launch(std::integral_constant<DirectOutputFormat, DirectOutputFormat::INT8X2>{});
-            break;
-        case DirectOutputFormat::FP16:
-            launch(std::integral_constant<DirectOutputFormat, DirectOutputFormat::FP16>{});
-            break;
-        case DirectOutputFormat::COMPLEX64:
-        default:
-            launch(std::integral_constant<DirectOutputFormat, DirectOutputFormat::COMPLEX64>{});
-            break;
-    }
-
-    const unsigned int fin_blocks = static_cast<unsigned int>((n_freq + 255U) / 256U);
-    transient_detection_metrics_allbeams_finalize_kernel<<<dim3(fin_blocks, b_blocks), 256U, 0,
-                                                           stream>>>(
-        d_accum, d_metrics, n_time, n_freq, num_beams, veto_beam, d_rfi_mask, chunk_size, n_chunks);
+    launch_transient_detection_metrics_range(
+        d_voltages, d_metrics, n_time, n_freq, num_beams, max_beams_stride, 0U, num_beams, stream,
+        d_rfi_mask, chunk_size, input_format, input_scale, veto_beam);
 }
 
 void launch_transient_detection_metrics(
