@@ -186,7 +186,10 @@ private:
     std::string _gpu_mem_voltage;
     std::string _gpu_mem_formed_beams;
     std::string _gpu_mem_beam_power;
+    std::string _gpu_mem_beam_filterbank;
     std::string _gpu_mem_rfi_mask;
+    std::size_t _filterbank_presum_samples = 96;
+    float _subframe_interp_phase_threshold_rad = 0.02f;
 
     std::vector<double> _frequencies_hz;
     std::vector<double> _h_wavenumbers;

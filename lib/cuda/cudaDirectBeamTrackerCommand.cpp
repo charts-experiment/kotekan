@@ -209,6 +209,18 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
         config.get_default<std::string>(unique_name, "gpu_mem_formed_beams", "formed_beams");
     _gpu_mem_beam_power =
         config.get_default<std::string>(unique_name, "gpu_mem_beam_power", "");
+    _gpu_mem_beam_filterbank =
+        config.get_default<std::string>(unique_name, "gpu_mem_beam_filterbank", "");
+    _filterbank_presum_samples = static_cast<std::size_t>(
+        std::max<int>(1, config.get_default<int>(unique_name, "filterbank_presum_samples", 96)));
+    _subframe_interp_phase_threshold_rad =
+        config.get_default<float>(unique_name, "subframe_interp_phase_threshold_rad", 0.02f);
+    if (!std::isfinite(_subframe_interp_phase_threshold_rad)
+        || _subframe_interp_phase_threshold_rad < 0.0f) {
+        throw std::invalid_argument(fmt::format(
+            "{:s}: subframe_interp_phase_threshold_rad must be finite and >= 0 (got {:g})",
+            unique_name, _subframe_interp_phase_threshold_rad));
+    }
     _gpu_mem_rfi_mask =
         config.get_default<std::string>(unique_name, "gpu_mem_rfi_mask", "");
     _output_fp16 = config.get_default<bool>(unique_name, "output_fp16", false);
@@ -268,8 +280,10 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
         throw std::invalid_argument(fmt::format(
             "{:s}: min_gain_amp must be finite and >= 0 (got {:g})", unique_name, _min_gain_amp));
     }
+    const float default_rms_lsb =
+        (_output_format == DirectOutputFormat::INT8X2) ? 16.0f : 2.05f;
     _constant_rms_target_lsb =
-        config.get_default<float>(unique_name, "constant_rms_target_lsb", 2.05f);
+        config.get_default<float>(unique_name, "constant_rms_target_lsb", default_rms_lsb);
     _constant_rms_min_scale =
         config.get_default<float>(unique_name, "constant_rms_min_scale", 0.25f);
     _constant_rms_max_scale =
@@ -1345,6 +1359,15 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
         gpu_buffers_used.push_back(std::make_tuple(_gpu_mem_beam_power, false, true, true));
         device.register_gpu_memory_name(_gpu_mem_beam_power);
     }
+    if (!_gpu_mem_beam_filterbank.empty()) {
+        if (_samples_per_data_set % static_cast<int32_t>(_filterbank_presum_samples) != 0) {
+            FATAL_ERROR(
+                "{:s}: samples_per_data_set ({:d}) must be divisible by filterbank_presum_samples ({:d})",
+                unique_name, _samples_per_data_set, _filterbank_presum_samples);
+        }
+        gpu_buffers_used.push_back(std::make_tuple(_gpu_mem_beam_filterbank, false, true, true));
+        device.register_gpu_memory_name(_gpu_mem_beam_filterbank);
+    }
     if (!_gpu_mem_rfi_mask.empty()) {
         gpu_buffers_used.push_back(std::make_tuple(_gpu_mem_rfi_mask, true, false, true));
     }
@@ -1447,8 +1470,9 @@ void cudaDirectBeamTrackerCommand::apply_per_channel_weight_normalization(
             corr_work, taper, active_mask, static_cast<int>(n_freq), static_cast<int>(np),
             planar_pol, _gain_weight_mode, cfg.coherent_gain_normalization);
 
-        if (_output_format == DirectOutputFormat::INT4X2 && has_sefd && !_h_elem_sigma2.empty()
-            && _constant_rms_target_lsb > 0.0f) {
+        if ((_output_format == DirectOutputFormat::INT4X2
+             || _output_format == DirectOutputFormat::INT8X2)
+            && has_sefd && !_h_elem_sigma2.empty() && _constant_rms_target_lsb > 0.0f) {
             const double target_rms =
                 static_cast<double>(_constant_rms_target_lsb) * static_cast<double>(_output_scale);
             const auto stats = charts_mvdr::normalize_correctors_constant_rms(
@@ -1457,12 +1481,13 @@ void cudaDirectBeamTrackerCommand::apply_per_channel_weight_normalization(
                 static_cast<double>(_constant_rms_min_scale),
                 static_cast<double>(_constant_rms_max_scale));
             if (stats.channels_scaled > 0) {
-                INFO_NON_OO("Direct Beam Tracker: constant-RMS int4x2 normalization "
+                INFO_NON_OO("Direct Beam Tracker: constant-RMS {:s} normalization "
                             "(target={:.2f} LSB at output_scale={:.3f}, scaled={:d} ch/pol, "
                             "scale min/med/max={:.3f}/{:.3f}/{:.3f}, clamped lo/hi={:d}/{:d})",
-                            _constant_rms_target_lsb, _output_scale, stats.channels_scaled,
-                            stats.min_scale, stats.median_scale, stats.max_scale,
-                            stats.channels_clamped_low, stats.channels_clamped_high);
+                            output_format_to_string(_output_format), _constant_rms_target_lsb,
+                            _output_scale, stats.channels_scaled, stats.min_scale,
+                            stats.median_scale, stats.max_scale, stats.channels_clamped_low,
+                            stats.channels_clamped_high);
             }
         }
     }
@@ -2128,15 +2153,63 @@ void cudaDirectBeamTrackerCommand::update_weights_if_needed(const DirectBeamTrac
             }
         }
 
-        if (out_has_motion != nullptr) {
-            bool moving = false;
+        // Evaluate whether inter-frame beam motion induces a significant aperture phase drift.
+        // Sidereal tracking over 51.2 ms drifts < 4e-4 rad even on a 256-ant (9.6 m) array, so
+        // evaluating stationary midpoint weights unlocks Tensor Core WMMA with >99.99999% coherence
+        // while fast LEO/TLE trajectories automatically retain per-sample phase interpolation.
+        double max_aperture_phase_drift_rad = 0.0;
+        {
+            float min_x = 1e30f, max_x = -1e30f;
+            float min_y = 1e30f, max_y = -1e30f;
+            float min_z = 1e30f, max_z = -1e30f;
+            const std::size_t n_e = std::min(grp_cfg.total_elements(), MAX_DIRECT_ANTENNAS);
+            for (std::size_t r = 0; r < n_e; ++r) {
+                if (grp_cfg.antenna_mask[r] == 0) continue;
+                min_x = std::min(min_x, grp_cfg.antenna_positions[r].x);
+                max_x = std::max(max_x, grp_cfg.antenna_positions[r].x);
+                min_y = std::min(min_y, grp_cfg.antenna_positions[r].y);
+                max_y = std::max(max_y, grp_cfg.antenna_positions[r].y);
+                min_z = std::min(min_z, grp_cfg.antenna_positions[r].z);
+                max_z = std::max(max_z, grp_cfg.antenna_positions[r].z);
+            }
+            const double aperture_m =
+                (max_x >= min_x)
+                    ? std::sqrt(double(max_x - min_x) * double(max_x - min_x)
+                                + double(max_y - min_y) * double(max_y - min_y)
+                                + double(max_z - min_z) * double(max_z - min_z))
+                    : 0.0;
+            const double k_band_max = charts::constants::two_pi
+                                      * charts::constants::charts_frequency_end_hz
+                                      / charts::constants::speed_of_light_m_per_s;
+            const double k_local_max =
+                !_h_wavenumbers.empty()
+                    ? std::max(_h_wavenumbers.front(), _h_wavenumbers.back())
+                    : k_band_max;
+            const double k_max = std::max(k_local_max, k_band_max);
+            double max_dvec = 0.0;
             for (std::size_t b = 0; b < active_beams; ++b) {
                 const auto& d0 = grp_cfg.targets[b].direction;
                 const auto& d1 = grp_cfg.targets[b].direction_end;
-                if (std::abs(d1.x - d0.x) > 1.0e-7f || std::abs(d1.y - d0.y) > 1.0e-7f
-                    || std::abs(d1.z - d0.z) > 1.0e-7f) {
-                    moving = true;
-                    break;
+                const double dv = std::sqrt(double(d1.x - d0.x) * (d1.x - d0.x)
+                                            + double(d1.y - d0.y) * (d1.y - d0.y)
+                                            + double(d1.z - d0.z) * (d1.z - d0.z));
+                max_dvec = std::max(max_dvec, dv);
+            }
+            max_aperture_phase_drift_rad = k_max * aperture_m * max_dvec;
+        }
+        const bool motion_above_threshold =
+            (max_aperture_phase_drift_rad > static_cast<double>(_subframe_interp_phase_threshold_rad));
+        if (out_has_motion != nullptr) {
+            bool moving = false;
+            if (motion_above_threshold) {
+                for (std::size_t b = 0; b < active_beams; ++b) {
+                    const auto& d0 = grp_cfg.targets[b].direction;
+                    const auto& d1 = grp_cfg.targets[b].direction_end;
+                    if (std::abs(d1.x - d0.x) > 1.0e-7f || std::abs(d1.y - d0.y) > 1.0e-7f
+                        || std::abs(d1.z - d0.z) > 1.0e-7f) {
+                        moving = true;
+                        break;
+                    }
                 }
             }
             *out_has_motion = moving;
@@ -2148,6 +2221,19 @@ void cudaDirectBeamTrackerCommand::update_weights_if_needed(const DirectBeamTrac
             _applied_config_generation = grp_cfg.config_generation;
             _applied_mask_generation = grp_cfg.mask_generation;
             cfg = grp_cfg;
+            if (!motion_above_threshold) {
+                // Center stationary frame weights on exact midpoint direction for sub-0.01 deg accuracy
+                for (std::size_t b = 0; b < active_beams; ++b) {
+                    const auto& d0 = cfg.targets[b].direction;
+                    const auto& d1 = cfg.targets[b].direction_end;
+                    const float lx = 0.5f * (d0.x + d1.x);
+                    const float my = 0.5f * (d0.y + d1.y);
+                    const float tsq = lx * lx + my * my;
+                    const float nz = (tsq <= 1.0f) ? std::sqrt(1.0f - tsq) : 0.0f;
+                    cfg.targets[b].direction = DirectDirection3D{lx, my, nz};
+                    cfg.targets[b].direction_end = DirectDirection3D{lx, my, nz};
+                }
+            }
         }
     }
 
@@ -2555,6 +2641,31 @@ cudaEvent_t cudaDirectBeamTrackerCommand::execute(cudaPipelineState& /*pipestate
                 device.get_gpu_memory_array_metadata(_gpu_mem_voltage, gpu_frame_id);
             if (meta) {
                 device.claim_gpu_memory_array_metadata(_gpu_mem_beam_power, gpu_frame_id, meta);
+            }
+        }
+    }
+
+    if (!_gpu_mem_beam_filterbank.empty() && !_compute_power_inline_only) {
+        const std::size_t n_bins =
+            static_cast<std::size_t>(_samples_per_data_set) / _filterbank_presum_samples;
+        const std::size_t fb_bytes = n_bins * static_cast<std::size_t>(_num_local_freq)
+                                     * static_cast<std::size_t>(_max_beams) * sizeof(float);
+        void* fb_memory = device.get_gpu_memory_array(_gpu_mem_beam_filterbank, gpu_frame_id,
+                                                      _gpu_buffer_depth, fb_bytes);
+        if (fb_memory) {
+            launch_reduce_beam_filterbank_formatted(
+                direct_fused_formatted ? output_memory : static_cast<const void*>(beamformer_out_ptr),
+                reinterpret_cast<float*>(fb_memory),
+                static_cast<std::size_t>(_samples_per_data_set),
+                static_cast<std::size_t>(_num_local_freq), active_beams,
+                static_cast<std::size_t>(_max_beams), _filterbank_presum_samples, stream,
+                static_cast<std::size_t>(_num_pols), d_mask_ptr, _time_chunk_size,
+                _output_format, _output_scale);
+            std::shared_ptr<metadataObject> meta =
+                device.get_gpu_memory_array_metadata(_gpu_mem_voltage, gpu_frame_id);
+            if (meta) {
+                device.claim_gpu_memory_array_metadata(_gpu_mem_beam_filterbank, gpu_frame_id,
+                                                       meta);
             }
         }
     }

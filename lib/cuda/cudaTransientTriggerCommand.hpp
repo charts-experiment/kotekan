@@ -22,7 +22,8 @@ namespace kotekan {
 /**
  * @class cudaTransientTriggerState
  * @brief Shared state across all pipeline instances of cudaTransientTriggerCommand in a cudaProcess
- * stage. Owns the single VRAM circular ring buffer and pinned dump staging buffers.
+ * stage. Owns the single VRAM circular ring buffer, pinned dump staging buffer, and optional
+ * multi-second rolling dispersed-sweep detector.
  */
 class cudaTransientTriggerState : public cudaCommandState {
 public:
@@ -41,12 +42,16 @@ public:
     int32_t num_local_freq = 0;
     int32_t samples_per_data_set = 0;
     int32_t max_beams = 2;
+    DirectOutputFormat input_format = DirectOutputFormat::COMPLEX64;
+    float input_scale = 1.0f;
+    double freq_start_hz = 300.0e6;
+    double freq_step_hz = 300.0e3;
 
     // GPU VRAM Buffers (single instance shared across buffer_depth commands)
-    float2* d_ring_buffer = nullptr;
+    std::uint8_t* d_ring_buffer = nullptr;
 
     // Pinned Host Dump Staging Buffer
-    float2* h_dump_pinned = nullptr;
+    std::uint8_t* h_dump_pinned = nullptr;
 
     // Dedicated Stream and joinable worker for non-blocking candidate dumps
     cudaStream_t dump_stream = nullptr;
@@ -55,11 +60,18 @@ public:
     std::thread dump_worker;
 
     // Ring buffer sizing
+    bool auto_dump_enabled = true;
     uint32_t ring_buffer_depth = 16;
     uint32_t pre_trigger_frames = 4;
     uint32_t post_trigger_frames = 4;
     std::size_t frame_elements = 0;
     std::size_t frame_bytes = 0;
+
+    // Rolling multi-second dispersed-sweep detector (host RAM)
+    bool dispersed_enabled = false;
+    std::size_t fb_presum_samples = 480;
+    std::size_t fb_bins_per_frame = 0;
+    DispersedSweepDetector dispersed_detector;
 
     // Runtime state (protected by state_mutex)
     std::mutex state_mutex;
@@ -76,8 +88,8 @@ public:
 /**
  * @class cudaTransientTriggerCommand
  * @brief High-performance CUDA processing and ring buffering stage that continuously monitors
- *        cleaned baseband beams for transient events using Spectral Kurtosis and Inter-Beam
- *        Cross-Correlation, triggering automated candidate disk dumps from GPU VRAM.
+ *        formed beams (complex64, fp16, int8x2, int4x2) for transient events using Spectral
+ *        Kurtosis, multi-beam off-source RFI veto, and multi-second dispersed-sweep detection.
  */
 class cudaTransientTriggerCommand : public cudaCommand {
 public:
@@ -94,7 +106,6 @@ public:
     static TransientTriggerConfig get_shared_config();
     static void trigger_manual();
 
-    // Friend access to static members from cudaTransientTriggerState
     friend class cudaTransientTriggerState;
 
 protected:
@@ -111,13 +122,17 @@ private:
     std::string _gpu_mem_output;
     std::string _gpu_mem_rfi_mask;
 
-    // Per-instance async metrics buffers & deferred evaluation state for finalize_frame()
+    // Per-instance async metrics & filterbank buffers
     float2* _d_metrics = nullptr;
     float2* _h_metrics_pinned = nullptr;
     float* _d_subframe_chunk_power = nullptr;
     TransientSubframeMetrics* _d_subframe_metrics = nullptr;
     TransientSubframeMetrics* _h_subframe_metrics_pinned = nullptr;
+    float* _d_fb_frame = nullptr;
+    float* _h_fb_pinned = nullptr;
+    std::size_t _fb_frame_elems = 0;
     bool _pending_eval = false;
+    bool _pending_fb = false;
     uint32_t _pending_frame_seq = 0;
     TransientTriggerConfig _pending_config;
 
@@ -127,8 +142,10 @@ private:
     static bool _endpoints_registered;
     static std::atomic<uint32_t> _manual_trigger_count;
     static uint32_t _total_triggers_fired;
+    static uint32_t _total_dispersed_alerts;
     static std::atomic<uint32_t> _auto_dumps_written;
     static TransientFrameMetrics _last_trigger_metrics;
+    static DispersedCandidateEvent _last_dispersed_event;
     static std::string _last_dump_path;
 };
 
