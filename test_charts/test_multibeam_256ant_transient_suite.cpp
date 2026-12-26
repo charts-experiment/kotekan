@@ -785,6 +785,95 @@ void test_transient_trigger_h2_regressions() {
     std::printf("  [PASS] Test 4\n");
 }
 
+// ============================================================================
+// Test 5: Overnight Soak Regressions — Single-Channel +500σ RFI Clamping,
+//         w=16 Red-Noise Scaling, LOO Subband Gate, & Cross-Science-Beam Veto
+// ============================================================================
+void test_dispersed_rfi_clamp_rednoise_and_multibeam_veto() {
+    std::printf("\n[TEST 5] Dispersed RFI Clamp, Wide-Boxcar Red-Noise, LOO, & Cross-Beam Veto...\n");
+    const std::size_t n_freq = 64;
+    const double f0 = 400.8;
+    const double df = 1.5; // 400.8 .. 495.3 MHz
+    const double dt_bin_s = 0.00032; // 0.32 ms (matches live filterbank_presum_samples=96)
+    const std::size_t max_beams = 8;
+    const uint32_t veto_beam = 7;
+    const std::size_t bins_per_frame = 160; // 51.2 ms
+
+    DispersedSweepDetector det;
+    det.configure(n_freq, max_beams, f0, df, dt_bin_s, 10.0, {175.0, 527.7}, {veto_beam}, 7.5f,
+                  1.5f, 0.45f, 5.0f, {}, 0U);
+
+    const std::size_t total_frames = 180; // ~9.2 s
+    const std::size_t total_bins = total_frames * bins_per_frame;
+    std::mt19937 rng(20261226);
+    std::normal_distribution<float> noise(10.0f, 1.0f);
+    std::vector<float> dyn(total_bins * n_freq * max_beams);
+    for (std::size_t t = 0; t < total_bins; ++t) {
+        // Add slow correlated 5 ms red-noise ripple on beam 4 across all channels (simulates
+        // live w=16 baseline ripple that previously produced 96% of false alerts).
+        const float ripple_b4 = 0.25f * std::sin(2.0f * 3.14159265f * static_cast<float>(t) / 32.0f);
+        for (std::size_t f = 0; f < n_freq; ++f) {
+            for (std::size_t b = 0; b < max_beams; ++b) {
+                float v = noise(rng) + ((b == 4) ? ripple_b4 : 0.0f);
+                dyn[(t * n_freq + f) * max_beams + b] = std::max(0.1f, v);
+            }
+        }
+    }
+
+    const double f_ref = f0 + static_cast<double>(n_freq - 1) * df;
+    auto inject_dispersed = [&](std::size_t beam, double t0_s, double dm, float amp, int w_bins) {
+        for (std::size_t f = 0; f < n_freq; ++f) {
+            const double fmhz = f0 + static_cast<double>(f) * df;
+            const double delay_s =
+                4148.808 * dm * (1.0 / (fmhz * fmhz) - 1.0 / (f_ref * f_ref));
+            const long bc = static_cast<long>(std::llround((t0_s + delay_s) / dt_bin_s));
+            for (int w = 0; w < w_bins; ++w) {
+                const long bi = bc + w;
+                if (bi >= 0 && bi < static_cast<long>(total_bins)) {
+                    dyn[(static_cast<std::size_t>(bi) * n_freq + f) * max_beams + beam] += amp;
+                }
+            }
+        }
+    };
+
+    // Case A: Single-channel +500 sigma narrowband RFI burst on beam 0 at t=1.5s (16 bins wide)
+    for (int w = 0; w < 16; ++w) {
+        const std::size_t bi = static_cast<std::size_t>(std::llround(1.5 / dt_bin_s)) + w;
+        dyn[(bi * n_freq + 12) * max_beams + 0] += 500.0f;
+    }
+
+    // Case B: Multi-beam RFI hitting science beams 1, 3, 5 simultaneously at t=3.0s while
+    //         falling in a sidelobe null of veto beam 7 (veto beam stays quiet!).
+    inject_dispersed(1, 3.0, 175.0, 2.5f, 4);
+    inject_dispersed(3, 3.0, 175.0, 2.5f, 4);
+    inject_dispersed(5, 3.0, 175.0, 2.5f, 4);
+
+    // Case C: Real broadband dispersed FRB on beam 2 ONLY at t=4.5s (DM=175.0, width=4 bins)
+    inject_dispersed(2, 4.5, 175.0, 2.4f, 4);
+
+    std::vector<DispersedCandidateEvent> hits;
+    for (std::size_t fr = 0; fr < total_frames; ++fr) {
+        auto evs = det.push_frame(dyn.data() + fr * bins_per_frame * n_freq * max_beams,
+                                  bins_per_frame, max_beams, 1798280000ULL * 1000000000ULL);
+        hits.insert(hits.end(), evs.begin(), evs.end());
+    }
+
+    bool got_b2 = false;
+    bool false_b0 = false, false_b135 = false, false_b4 = false;
+    for (const auto& h : hits) {
+        std::printf("  HIT beam=%u dm=%.1f snr=%.2f w=%u\n", h.beam_id, h.dm, h.snr, h.width_bins);
+        if (h.beam_id == 2 && std::abs(h.dm - 175.0) < 1.0) got_b2 = true;
+        if (h.beam_id == 0) false_b0 = true;
+        if (h.beam_id == 1 || h.beam_id == 3 || h.beam_id == 5) false_b135 = true;
+        if (h.beam_id == 4) false_b4 = true;
+    }
+    REQUIRE(got_b2, "Real broadband FRB on beam 2 must be detected");
+    REQUIRE(!false_b0, "Single-channel +500 sigma RFI on beam 0 must be rejected");
+    REQUIRE(!false_b135, "3-beam simultaneous RFI (missed by veto null) must be rejected");
+    REQUIRE(!false_b4, "Slow w=16 red-noise ripple on beam 4 must be suppressed");
+    std::printf("  [PASS] Test 5\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -798,6 +887,7 @@ int main(int argc, char** argv) {
     test_multiformat_trigger_and_veto_beam();
     test_dispersed_sweep_detector();
     test_transient_trigger_h2_regressions();
+    test_dispersed_rfi_clamp_rednoise_and_multibeam_veto();
     if (run_bench) {
         run_roofline_benchmark();
     }
