@@ -285,7 +285,9 @@ __global__ void generate_steering_weights_tapered_kernel(
     const std::size_t n_freq,
     const std::size_t n_elem,
     const std::size_t n_time,
-    const std::uint64_t beam_calibration_mask) {
+    const std::uint64_t beam_calibration_mask,
+    const std::uint8_t* __restrict__ antenna_mask = nullptr,
+    const float fallback_amp = 1.0f) {
 
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::size_t total = num_beams * n_freq * n_elem;
@@ -297,7 +299,10 @@ __global__ void generate_steering_weights_tapered_kernel(
     const std::size_t beam = rest / n_freq;
 
     // norm_taper[elem] is 0.0f if masked, or (t_a / sqrt(sum_{k in pol} t_k^2)) if active
-    const float amp = (norm_taper != nullptr) ? __ldg(&norm_taper[elem]) : 1.0f;
+    float amp = (norm_taper != nullptr) ? __ldg(&norm_taper[elem]) : fallback_amp;
+    if (antenna_mask != nullptr && __ldg(&antenna_mask[elem]) == 0) {
+        amp = 0.0f;
+    }
     if (amp <= 0.0f) {
         weights[idx] = make_float2(0.0f, 0.0f);
         if (step_weights != nullptr) {
@@ -851,78 +856,6 @@ __global__ void precompute_sky_grid_tapered_kernel(
     }
 
     grid_weights[idx] = make_float2(wr, wi);
-}
-
-// Legacy untapered kernels for backwards compatibility
-__global__ void generate_steering_weights_legacy_kernel(
-    float2* __restrict__ weights,
-    float2* __restrict__ step_weights,
-    const DirectDirection3D* __restrict__ directions_start,
-    const DirectDirection3D* __restrict__ directions_end,
-    const double* __restrict__ wavenumbers,
-    const float3* __restrict__ antenna_positions,
-    const std::uint8_t* __restrict__ antenna_mask,
-    const float2* __restrict__ calibration_gains,
-    const std::size_t num_beams,
-    const std::size_t n_freq,
-    const std::size_t n_elem,
-    const std::size_t n_time,
-    const std::size_t n_active_per_pol) {
-
-    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::size_t total = num_beams * n_freq * n_elem;
-    if (idx >= total) return;
-
-    const std::size_t elem = idx % n_elem;
-    const std::size_t rest = idx / n_elem;
-    const std::size_t freq = rest % n_freq;
-    const std::size_t beam = rest / n_freq;
-
-    if (antenna_mask != nullptr && __ldg(&antenna_mask[elem]) == 0) {
-        weights[idx] = make_float2(0.0f, 0.0f);
-        if (step_weights != nullptr) step_weights[idx] = make_float2(1.0f, 0.0f);
-        return;
-    }
-
-    const DirectDirection3D dir0 = directions_start[beam];
-    const float3 pos = antenna_positions[elem];
-    const double wave_num = __ldg(&wavenumbers[freq]);
-
-    const double delay_m0 = static_cast<double>(pos.x) * dir0.x +
-                            static_cast<double>(pos.y) * dir0.y +
-                            static_cast<double>(pos.z) * dir0.z;
-    const float phase0 = wrap_phase_2pi(wave_num * delay_m0);
-    float s0, c0;
-    __sincosf(phase0, &s0, &c0);
-
-    const float norm = (n_active_per_pol > 0) ? rsqrtf(static_cast<float>(n_active_per_pol)) : 0.0f;
-    float wr = c0 * norm;
-    float wi = s0 * norm;
-
-    if (calibration_gains != nullptr) {
-        const float2 g = __ldg(&calibration_gains[freq * n_elem + elem]);
-        const float cal_r = fmaf(-wi, g.y, wr * g.x);
-        const float cal_i = fmaf(wr, g.y, wi * g.x);
-        wr = cal_r;
-        wi = cal_i;
-    }
-    weights[idx] = make_float2(wr, wi);
-
-    if (step_weights != nullptr) {
-        if (directions_end != nullptr && n_time > 0) {
-            const DirectDirection3D dir1 = directions_end[beam];
-            const double delay_m1 = static_cast<double>(pos.x) * dir1.x +
-                                    static_cast<double>(pos.y) * dir1.y +
-                                    static_cast<double>(pos.z) * dir1.z;
-            const float delta_phase =
-                static_cast<float>((wave_num * (delay_m1 - delay_m0)) / static_cast<double>(n_time));
-            float sd, cd;
-            __sincosf(delta_phase, &sd, &cd);
-            step_weights[idx] = make_float2(cd, sd);
-        } else {
-            step_weights[idx] = make_float2(1.0f, 0.0f);
-        }
-    }
 }
 
 // ============================================================================
@@ -2574,10 +2507,12 @@ void launch_generate_steering_weights(
     const unsigned int grid_size =
         static_cast<unsigned int>((total_weights + BLOCK_SIZE - 1) / BLOCK_SIZE);
 
-    generate_steering_weights_legacy_kernel<<<grid_size, BLOCK_SIZE, 0, stream>>>(
+    const float fallback_amp =
+        (n_active_per_pol > 0) ? (1.0f / std::sqrt(static_cast<float>(n_active_per_pol))) : 0.0f;
+    generate_steering_weights_tapered_kernel<<<grid_size, BLOCK_SIZE, 0, stream>>>(
         d_weights, d_step_weights, d_directions_start, d_directions_end,
-        d_wavenumbers, d_antenna_positions, d_antenna_mask, d_calibration_gains,
-        num_beams, n_freq, n_elem, n_time, n_active_per_pol);
+        d_wavenumbers, d_antenna_positions, nullptr, d_calibration_gains,
+        num_beams, n_freq, n_elem, n_time, ~0ULL, d_antenna_mask, fallback_amp);
 }
 
 void launch_precompute_sky_grid_tapered(
@@ -3337,12 +3272,6 @@ __global__ void convert_complex64_to_output_format_kernel(const float2* __restri
         const float2 v = in[idx];
         store_formed_voltage(out, idx, v.x, v.y, output_format, output_inv_scale);
     }
-}
-
-void launch_convert_complex64_to_complex32(const float2* d_in, void* d_out_fp16,
-                                           std::size_t n_elements, cudaStream_t stream) {
-    launch_convert_complex64_to_output_format(d_in, d_out_fp16, n_elements,
-                                              DirectOutputFormat::FP16, 1.0f, stream);
 }
 
 void launch_convert_complex64_to_output_format(const float2* d_in, void* d_out,

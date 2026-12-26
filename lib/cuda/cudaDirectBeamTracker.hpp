@@ -639,9 +639,6 @@ void launch_reduce_beam_filterbank_formatted(
     std::size_t chunk_size = 256,
     DirectOutputFormat output_format = DirectOutputFormat::COMPLEX64, float output_scale = 1.0f);
 
-void launch_convert_complex64_to_complex32(const float2* d_in, void* d_out_fp16,
-                                           std::size_t n_elements, cudaStream_t stream = nullptr);
-
 void launch_convert_complex64_to_output_format(const float2* d_in, void* d_out,
                                                std::size_t n_elements,
                                                DirectOutputFormat output_format, float output_scale,
