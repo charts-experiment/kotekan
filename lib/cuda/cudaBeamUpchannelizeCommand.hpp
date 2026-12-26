@@ -18,11 +18,12 @@ namespace kotekan {
  * @brief GPU 16-point temporal upchannelizer for coherent formed beam voltages.
  *
  * Reads formed complex beam voltages from `gpu_mem_formed_beams`
- * (`[samples_per_data_set, num_local_freq, max_beams, num_pols]`), computes a unitary
- * 16-point windowed FFT along time with FFT-shift (`-BW/2` .. `+BW/2`), writes complex
- * fine spectra into `gpu_mem_upchan_beams` (forwarding metadata), and optionally writes
- * integrated fine-channel power `[num_beams, num_local_freq * 16]` into
- * `gpu_mem_upchan_power`.
+ * (`[samples_per_data_set, num_local_freq, max_beams, num_pols]` in `input_format`),
+ * optionally writes complex fine spectra into `gpu_mem_upchan_beams` (for `complex64`
+ * inputs), optionally writes frame-averaged fine-channel power into `gpu_mem_upchan_power`,
+ * and optionally writes a time-integrated Stokes-I fine filterbank
+ * (`[n_bins, num_local_freq * 16, max_beams]` in `float16` or `float32`) into
+ * `gpu_mem_upchan_filterbank`.
  */
 class cudaBeamUpchannelizeCommand : public cudaCommand {
 public:
@@ -40,6 +41,8 @@ private:
     std::string _gpu_mem_formed_beams;
     std::string _gpu_mem_upchan_beams;
     std::string _gpu_mem_upchan_power;
+    std::string _gpu_mem_upchan_filterbank;
+    std::string _gpu_mem_rfi_mask;
 };
 
 } // namespace kotekan
