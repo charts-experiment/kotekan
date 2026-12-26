@@ -12,7 +12,9 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <deque>
+#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace kotekan {
@@ -54,7 +56,8 @@ struct TransientTriggerConfig {
     float dm0_ratio_min = 1.5f;
     float veto_snr_max = 5.0f;
     std::vector<double> dm_trials = {68.0, 175.0, 292.5, 460.8, 527.7, 830.0};
-    std::string alerts_jsonl_path; ///< Optional JSONL path for dispersed candidate alerts
+    std::string rfi_notch_ranges_mhz; ///< Optional comma-separated MHz notch ranges "lo-hi,lo-hi"
+    std::string alerts_jsonl_path;    ///< Optional JSONL path for dispersed candidate alerts
 
     std::uint64_t veto_beam_mask() const {
         std::uint64_t mask = 0ULL;
@@ -123,6 +126,28 @@ struct DispersedCandidateEvent {
     bool vetoed_subband = false;
 };
 
+/// Parse comma-separated frequency notch ranges (e.g. "357.5-380.0,414-418").
+inline std::vector<std::pair<double, double>> parse_notch_ranges_mhz(const std::string& spec) {
+    std::vector<std::pair<double, double>> out;
+    std::stringstream ss(spec);
+    std::string token;
+    while (std::getline(ss, token, ',')) {
+        const std::size_t dash = token.find('-');
+        if (dash == std::string::npos) {
+            continue;
+        }
+        try {
+            const double lo = std::stod(token.substr(0, dash));
+            const double hi = std::stod(token.substr(dash + 1));
+            if (std::isfinite(lo) && std::isfinite(hi) && hi >= lo) {
+                out.emplace_back(lo, hi);
+            }
+        } catch (...) {
+        }
+    }
+    return out;
+}
+
 /**
  * @class DispersedSweepDetector
  * @brief Host-RAM rolling incoherent dedispersion engine supporting multi-second sweeps
@@ -138,7 +163,9 @@ public:
                    const std::vector<double>& dm_trials,
                    const std::vector<uint32_t>& veto_beam_ids,
                    float snr_threshold = 7.0f, float dm0_ratio_min = 1.5f,
-                   float max_veto_ratio = 0.45f, float veto_snr_max = 5.0f) {
+                   float max_veto_ratio = 0.45f, float veto_snr_max = 5.0f,
+                   const std::vector<std::pair<double, double>>& notch_ranges_mhz = {},
+                   std::size_t cooldown_bins = 0) {
         _n_freq = n_freq;
         _num_beams = num_beams;
         _freq_start_mhz = freq_start_mhz;
@@ -148,15 +175,34 @@ public:
         _dm0_ratio_min = dm0_ratio_min;
         _max_veto_ratio = max_veto_ratio;
         _veto_snr_max = veto_snr_max;
+        _cooldown_bins = cooldown_bins;
 
         _freqs_mhz.resize(n_freq);
+        _channel_mask.assign(n_freq, 1U);
         _f_ref_mhz = 0.0;
+        _n_active_freq = 0;
         for (std::size_t f = 0; f < n_freq; ++f) {
             _freqs_mhz[f] = freq_start_mhz + static_cast<double>(f) * freq_step_mhz;
-            _f_ref_mhz = std::max(_f_ref_mhz, _freqs_mhz[f]);
+            for (const auto& nr : notch_ranges_mhz) {
+                if (_freqs_mhz[f] >= nr.first && _freqs_mhz[f] <= nr.second) {
+                    _channel_mask[f] = 0U;
+                    break;
+                }
+            }
+            if (_channel_mask[f] != 0U) {
+                ++_n_active_freq;
+                _f_ref_mhz = std::max(_f_ref_mhz, _freqs_mhz[f]);
+            }
         }
-        const double f_min_mhz =
-            *std::min_element(_freqs_mhz.begin(), _freqs_mhz.end());
+        if (_n_active_freq == 0 && n_freq > 0) {
+            _f_ref_mhz = *std::max_element(_freqs_mhz.begin(), _freqs_mhz.end());
+        }
+        double f_min_mhz = _f_ref_mhz;
+        for (std::size_t f = 0; f < n_freq; ++f) {
+            if (_channel_mask[f] != 0U) {
+                f_min_mhz = std::min(f_min_mhz, _freqs_mhz[f]);
+            }
+        }
 
         _dm_trials.clear();
         for (double d : dm_trials) {
@@ -167,8 +213,11 @@ public:
         _shifts.resize(_dm_trials.size());
         _max_shift = 0;
         for (std::size_t di = 0; di < _dm_trials.size(); ++di) {
-            _shifts[di].resize(n_freq);
+            _shifts[di].resize(n_freq, 0U);
             for (std::size_t f = 0; f < n_freq; ++f) {
+                if (_channel_mask[f] == 0U || _f_ref_mhz <= 0.0) {
+                    continue;
+                }
                 const double delay_s = charts::constants::k_dm * _dm_trials[di]
                                        * (1.0 / (_freqs_mhz[f] * _freqs_mhz[f])
                                           - 1.0 / (_f_ref_mhz * _f_ref_mhz));
@@ -213,11 +262,21 @@ public:
         _ema_mean.assign(num_beams * n_freq, 0.0f);
         _ema_var.assign(num_beams * n_freq, 1.0f);
         _ema_init.assign(num_beams * n_freq, 0U);
+        _ema_stale_frames.assign(num_beams * n_freq, 0U);
+        _dm_ts_med.assign(num_beams * _dm_trials.size(), 0.0f);
+        _dm_ts_mad.assign(num_beams * _dm_trials.size(), 1.0f);
+        _dm_ts_init.assign(num_beams * _dm_trials.size(), 0U);
+        _dm0_ts_med.assign(num_beams, 0.0f);
+        _dm0_ts_mad.assign(num_beams, 1.0f);
+        _dm0_ts_init.assign(num_beams, 0U);
+        _beam_cooldown_until_bin.assign(num_beams, 0U);
+        _f_min_active_mhz = f_min_mhz;
         _total_bins = 0;
         _next_eval_bin = 0;
         _last_rejected_dm0 = 0;
         _last_rejected_veto = 0;
         _last_rejected_subband = 0;
+        _ema_reseed_count = 0;
     }
 
     /// Push one frame of power filterbank [n_bins_in][n_freq][beam_stride] and return new events.
@@ -225,39 +284,66 @@ public:
                                                     std::size_t beam_stride,
                                                     uint64_t frame_start_unix_ns) {
         std::vector<DispersedCandidateEvent> out;
-        if (!fb_power || n_bins_in == 0 || _n_freq == 0 || _num_beams == 0 || _cap_bins == 0) {
+        if (!fb_power || n_bins_in == 0 || _n_freq == 0 || _n_active_freq == 0 || _num_beams == 0
+            || _cap_bins == 0) {
             return out;
         }
 
-        // 1. Normalize each (beam, freq) using causal running EMA (robust against bursts)
-        //    and append to circular ring.
+        auto robust_med_mad = [](std::vector<float>& vals) -> std::pair<float, float> {
+            if (vals.empty()) {
+                return {0.0f, 1.0f};
+            }
+            const std::size_t mid = vals.size() / 2;
+            std::nth_element(vals.begin(), vals.begin() + mid, vals.end());
+            const float med = vals[mid];
+            for (float& v : vals) {
+                v = std::abs(v - med);
+            }
+            std::nth_element(vals.begin(), vals.begin() + mid, vals.end());
+            return {med, 1.4826f * vals[mid]};
+        };
+
+        std::vector<float> tmp_vals;
+        tmp_vals.reserve(n_bins_in);
+
+        // 1. Normalize each active (beam, freq) using causal running EMA with automatic
+        //    re-seeding after >= 4 consecutive stale frames (prevents lockup after beam slews).
         constexpr float kEmaAlpha = 0.01f;
+        constexpr uint32_t kMaxStaleFrames = 4U;
         for (std::size_t b = 0; b < _num_beams; ++b) {
             for (std::size_t f = 0; f < _n_freq; ++f) {
+                if (_channel_mask[f] == 0U) {
+                    continue;
+                }
                 const std::size_t bf = b * _n_freq + f;
                 double frame_sum = 0.0;
                 double frame_sq = 0.0;
-                std::size_t valid_cnt = 0;
+                tmp_vals.clear();
                 for (std::size_t t = 0; t < n_bins_in; ++t) {
                     const float p = fb_power[(t * _n_freq + f) * beam_stride + b];
                     if (std::isfinite(p) && p > 0.0f) {
                         frame_sum += static_cast<double>(p);
                         frame_sq += static_cast<double>(p) * static_cast<double>(p);
-                        ++valid_cnt;
+                        tmp_vals.push_back(p);
                     }
                 }
+                const std::size_t valid_cnt = tmp_vals.size();
 
                 float mu = _ema_mean[bf];
                 float sig = std::sqrt(std::max(_ema_var[bf], 1.0e-12f));
                 if (_ema_init[bf] == 0U && valid_cnt >= 4) {
+                    auto [med0, mad0] = robust_med_mad(tmp_vals);
                     const double m0 = frame_sum / static_cast<double>(valid_cnt);
-                    const double v0 = std::max(1.0e-12, frame_sq / static_cast<double>(valid_cnt)
-                                                            - m0 * m0);
-                    mu = static_cast<float>(m0);
+                    const double v_fallback =
+                        std::max(1.0e-12, frame_sq / static_cast<double>(valid_cnt) - m0 * m0);
+                    const float s0 =
+                        (mad0 > 1.0e-6f) ? mad0 : static_cast<float>(std::sqrt(v_fallback));
+                    mu = med0;
+                    sig = std::max(s0, 1.0e-6f);
                     _ema_mean[bf] = mu;
-                    _ema_var[bf] = static_cast<float>(v0);
-                    sig = std::sqrt(static_cast<float>(v0));
+                    _ema_var[bf] = std::max(1.0e-12f, sig * sig);
                     _ema_init[bf] = 1U;
+                    _ema_stale_frames[bf] = 0U;
                 }
 
                 float* ring_bf = _ring.data() + bf * _cap_bins;
@@ -279,13 +365,49 @@ public:
                         ring_bf[slot] = 0.0f;
                     }
                 }
-                if (_ema_init[bf] != 0U && clean_cnt >= std::max<std::size_t>(4, n_bins_in / 2)) {
-                    const float cm = static_cast<float>(clean_sum / static_cast<double>(clean_cnt));
-                    const float cv = std::max(
-                        1.0e-12f,
-                        static_cast<float>(clean_sq / static_cast<double>(clean_cnt)) - cm * cm);
-                    _ema_mean[bf] = (1.0f - kEmaAlpha) * _ema_mean[bf] + kEmaAlpha * cm;
-                    _ema_var[bf] = (1.0f - kEmaAlpha) * _ema_var[bf] + kEmaAlpha * cv;
+                if (_ema_init[bf] != 0U) {
+                    if (clean_cnt >= std::max<std::size_t>(4, n_bins_in / 2)) {
+                        const float cm =
+                            static_cast<float>(clean_sum / static_cast<double>(clean_cnt));
+                        const float cv = std::max(
+                            1.0e-12f,
+                            static_cast<float>(clean_sq / static_cast<double>(clean_cnt)) - cm * cm);
+                        _ema_mean[bf] = (1.0f - kEmaAlpha) * _ema_mean[bf] + kEmaAlpha * cm;
+                        _ema_var[bf] = (1.0f - kEmaAlpha) * _ema_var[bf] + kEmaAlpha * cv;
+                        _ema_stale_frames[bf] = 0U;
+                    } else if (valid_cnt >= 4) {
+                        ++_ema_stale_frames[bf];
+                        if (_ema_stale_frames[bf] >= kMaxStaleFrames) {
+                            // Rebuild tmp_vals from unfiltered frame samples and re-seed EMA.
+                            tmp_vals.clear();
+                            for (std::size_t t = 0; t < n_bins_in; ++t) {
+                                const float p = fb_power[(t * _n_freq + f) * beam_stride + b];
+                                if (std::isfinite(p) && p > 0.0f) {
+                                    tmp_vals.push_back(p);
+                                }
+                            }
+                            auto [med_r, mad_r] = robust_med_mad(tmp_vals);
+                            const double m_r = frame_sum / static_cast<double>(valid_cnt);
+                            const double v_r = std::max(
+                                1.0e-12, frame_sq / static_cast<double>(valid_cnt) - m_r * m_r);
+                            const float s_r =
+                                (mad_r > 1.0e-6f) ? mad_r : static_cast<float>(std::sqrt(v_r));
+                            _ema_mean[bf] = med_r;
+                            _ema_var[bf] = std::max(1.0e-12f, s_r * s_r);
+                            _ema_stale_frames[bf] = 0U;
+                            ++_ema_reseed_count;
+                            // Re-normalize current frame slots with updated baseline.
+                            for (std::size_t t = 0; t < n_bins_in; ++t) {
+                                const std::size_t slot = (_total_bins + t) % _cap_bins;
+                                const float p = fb_power[(t * _n_freq + f) * beam_stride + b];
+                                if (std::isfinite(p) && p > 0.0f && s_r > 1.0e-6f) {
+                                    ring_bf[slot] = (p - med_r) / s_r;
+                                } else {
+                                    ring_bf[slot] = 0.0f;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -305,12 +427,15 @@ public:
         const std::size_t eval_start = _next_eval_bin;
         const std::size_t n_eval = eval_end - eval_start;
         const std::size_t n_ext = n_eval + kMaxW;
-        const double inv_sqrt_nf = 1.0 / std::sqrt(static_cast<double>(_n_freq));
+        const double inv_sqrt_nf = 1.0 / std::sqrt(static_cast<double>(_n_active_freq));
 
         auto eval_beam_dm = [&](uint32_t beam, const std::vector<std::size_t>* shifts_ptr,
                                 std::vector<float>& ts_out) {
             ts_out.assign(n_ext, 0.0f);
             for (std::size_t f = 0; f < _n_freq; ++f) {
+                if (_channel_mask[f] == 0U) {
+                    continue;
+                }
                 const float* ring_bf = _ring.data() + (beam * _n_freq + f) * _cap_bins;
                 const std::size_t sh = shifts_ptr ? (*shifts_ptr)[f] : 0U;
                 for (std::size_t i = 0; i < n_ext; ++i) {
@@ -323,6 +448,39 @@ public:
             }
         };
 
+        auto normalize_ts_running = [&](std::vector<float>& ts, float& med_state, float& mad_state,
+                                        std::uint8_t& init_state,
+                                        const float* cap_mad_ptr) -> std::pair<float, float> {
+            constexpr float kTsAlpha = 0.10f;
+            float f_med = 0.0f;
+            float f_mad = 1.0f;
+            if (n_eval >= 8U) {
+                tmp_vals.assign(ts.begin(), ts.begin() + static_cast<std::ptrdiff_t>(n_eval));
+                auto [m, s] = robust_med_mad(tmp_vals);
+                f_med = m;
+                f_mad = std::max(1.0f, s);
+                if (init_state == 0U) {
+                    med_state = f_med;
+                    mad_state = f_mad;
+                    init_state = 1U;
+                } else {
+                    med_state = (1.0f - kTsAlpha) * med_state + kTsAlpha * f_med;
+                    mad_state = (1.0f - kTsAlpha) * mad_state + kTsAlpha * f_mad;
+                }
+            }
+            const float center = (n_eval >= 16U) ? f_med : med_state;
+            float scale = (n_eval >= 16U) ? std::max(1.0f, std::max(mad_state, f_mad))
+                                          : std::max(1.0f, mad_state);
+            if (cap_mad_ptr != nullptr) {
+                scale = std::max(1.0f, std::min(scale, std::max(1.0f, *cap_mad_ptr)));
+            }
+            const float inv_s = 1.0f / scale;
+            for (float& v : ts) {
+                v = (v - center) * inv_s;
+            }
+            return {center, scale};
+        };
+
         auto boxcar_peak = [&](const std::vector<float>& ts, std::size_t i0, std::size_t w) -> float {
             double s = 0.0;
             for (std::size_t k = 0; k < w && (i0 + k) < ts.size(); ++k) {
@@ -332,17 +490,25 @@ public:
         };
 
         std::vector<float> ts_dm0, ts_dm, ts_veto_dm, ts_veto_dm0;
-        const double inv_fmin2 = 1.0 / (_freqs_mhz.front() * _freqs_mhz.front());
-        const double inv_fmax2 = 1.0 / (_f_ref_mhz * _f_ref_mhz);
+        const double inv_fmin2 = (_f_min_active_mhz > 0.0)
+                                     ? (1.0 / (_f_min_active_mhz * _f_min_active_mhz))
+                                     : 0.0;
+        const double inv_fmax2 = (_f_ref_mhz > 0.0) ? (1.0 / (_f_ref_mhz * _f_ref_mhz)) : 0.0;
 
         for (uint32_t b : _science_beams) {
-            eval_beam_dm(b, nullptr, ts_dm0);
-
             DispersedCandidateEvent best_ev;
             bool found = false;
+            float best_ts_med = 0.0f;
+            float best_ts_scale = 1.0f;
+            std::vector<float> dm_scales(_dm_trials.size(), 1.0f);
 
             for (std::size_t di = 0; di < _dm_trials.size(); ++di) {
                 eval_beam_dm(b, &_shifts[di], ts_dm);
+                const std::size_t bdi = b * _dm_trials.size() + di;
+                auto [ts_med, ts_scale] = normalize_ts_running(
+                    ts_dm, _dm_ts_med[bdi], _dm_ts_mad[bdi], _dm_ts_init[bdi], nullptr);
+                dm_scales[di] = ts_scale;
+
                 for (std::size_t wi = 0; wi < 5; ++wi) {
                     const std::size_t w = kWidths[wi];
                     double run_s = 0.0;
@@ -358,6 +524,8 @@ public:
                         const float snr = static_cast<float>(run_s * inv_rtw);
                         if (snr >= _snr_threshold && (!found || snr > best_ev.snr)) {
                             found = true;
+                            best_ts_med = ts_med;
+                            best_ts_scale = ts_scale;
                             best_ev = DispersedCandidateEvent{};
                             best_ev.beam_id = b;
                             best_ev.dm = _dm_trials[di];
@@ -384,7 +552,23 @@ public:
                 }
             }
 
+            // Update DM=0 running statistics each frame (capped by median DM scale so broadband
+            // zero-DM RFI cannot self-mask).
+            eval_beam_dm(b, nullptr, ts_dm0);
+            float dm_med_scale = 1.0f;
+            if (!dm_scales.empty()) {
+                std::nth_element(dm_scales.begin(), dm_scales.begin() + dm_scales.size() / 2,
+                                 dm_scales.end());
+                dm_med_scale = dm_scales[dm_scales.size() / 2];
+            }
+            normalize_ts_running(ts_dm0, _dm0_ts_med[b], _dm0_ts_mad[b], _dm0_ts_init[b],
+                                 &dm_med_scale);
+
             if (!found) {
+                continue;
+            }
+            if (_cooldown_bins > 0U
+                && static_cast<std::size_t>(best_ev.bin_index) < _beam_cooldown_until_bin[b]) {
                 continue;
             }
 
@@ -416,6 +600,23 @@ public:
             for (uint32_t vb : _veto_beams) {
                 eval_beam_dm(vb, &_shifts[best_di], ts_veto_dm);
                 eval_beam_dm(vb, nullptr, ts_veto_dm0);
+                // Center and MAD-scale veto beam series consistently to remove skewness bias.
+                if (n_eval >= 8U) {
+                    tmp_vals.assign(ts_veto_dm.begin(),
+                                    ts_veto_dm.begin() + static_cast<std::ptrdiff_t>(n_eval));
+                    auto [vm, vs] = robust_med_mad(tmp_vals);
+                    const float inv_vs = 1.0f / std::max(1.0f, vs);
+                    for (float& x : ts_veto_dm) {
+                        x = (x - vm) * inv_vs;
+                    }
+                    tmp_vals.assign(ts_veto_dm0.begin(),
+                                    ts_veto_dm0.begin() + static_cast<std::ptrdiff_t>(n_eval));
+                    auto [vm0, vs0] = robust_med_mad(tmp_vals);
+                    const float inv_vs0 = 1.0f / std::max(1.0f, vs0);
+                    for (float& x : ts_veto_dm0) {
+                        x = (x - vm0) * inv_vs0;
+                    }
+                }
                 for (std::size_t j = w0; j < w1; ++j) {
                     max_veto = std::max(max_veto, boxcar_peak(ts_veto_dm, j, best_ev.width_bins));
                     max_veto = std::max(max_veto, boxcar_peak(ts_veto_dm0, j, best_ev.width_bins));
@@ -430,17 +631,26 @@ public:
                 continue;
             }
 
-            // Gate 3: 4-quarter broadband subband occupancy check
-            if (_n_freq >= 8) {
+            // Gate 3: 4-quarter broadband subband occupancy check (respecting channel mask & scale)
+            if (_n_active_freq >= 8U) {
                 std::array<double, 4> q_snr = {0.0, 0.0, 0.0, 0.0};
                 double pos_tot = 0.0;
                 int n_pos = 0;
+                int n_active_q = 0;
+                const double base_tot =
+                    static_cast<double>(best_ts_med) * std::sqrt(static_cast<double>(best_ev.width_bins));
+                const double tot_cnt =
+                    static_cast<double>(_n_active_freq * best_ev.width_bins);
                 for (int q = 0; q < 4; ++q) {
                     const std::size_t f0 = (q * _n_freq) / 4;
                     const std::size_t f1 = ((q + 1) * _n_freq) / 4;
                     double qsum = 0.0;
-                    const std::size_t qcnt = (f1 - f0) * best_ev.width_bins;
+                    std::size_t q_ch = 0;
                     for (std::size_t f = f0; f < f1; ++f) {
+                        if (_channel_mask[f] == 0U) {
+                            continue;
+                        }
+                        ++q_ch;
                         const float* ring_bf = _ring.data() + (b * _n_freq + f) * _cap_bins;
                         const std::size_t sh = _shifts[best_di][f];
                         for (std::size_t k = 0; k < best_ev.width_bins; ++k) {
@@ -449,21 +659,34 @@ public:
                                         % _cap_bins]);
                         }
                     }
-                    q_snr[q] = (qcnt > 0) ? (qsum / std::sqrt(static_cast<double>(qcnt))) : 0.0;
-                    if (q_snr[q] > 0.0) {
-                        pos_tot += q_snr[q];
-                        n_pos++;
+                    const std::size_t qcnt = q_ch * best_ev.width_bins;
+                    if (qcnt > 0U && tot_cnt > 0.0) {
+                        ++n_active_q;
+                        const double q_raw = qsum / std::sqrt(static_cast<double>(qcnt));
+                        const double q_adj =
+                            (q_raw - base_tot * std::sqrt(static_cast<double>(qcnt) / tot_cnt))
+                            / static_cast<double>(best_ts_scale);
+                        q_snr[q] = q_adj;
+                        if (q_snr[q] > 0.0) {
+                            pos_tot += q_snr[q];
+                            n_pos++;
+                        }
                     }
                 }
                 const double max_q = *std::max_element(q_snr.begin(), q_snr.end());
                 const double max_frac = (pos_tot > 0.0) ? (max_q / pos_tot) : 1.0;
-                if (n_pos < 3 || max_frac > 0.55) {
+                const int req_pos = std::min(3, std::max(1, n_active_q));
+                if (n_pos < req_pos || max_frac > 0.55) {
                     best_ev.vetoed_subband = true;
                     _last_rejected_subband++;
                     continue;
                 }
             }
 
+            if (_cooldown_bins > 0U) {
+                _beam_cooldown_until_bin[b] =
+                    static_cast<std::size_t>(best_ev.bin_index) + _cooldown_bins;
+            }
             out.push_back(best_ev);
         }
 
@@ -480,6 +703,12 @@ public:
     uint64_t rejected_subband() const {
         return _last_rejected_subband;
     }
+    uint64_t ema_reseed_count() const {
+        return _ema_reseed_count;
+    }
+    std::size_t active_freq_count() const {
+        return _n_active_freq;
+    }
     std::size_t capacity_bins() const {
         return _cap_bins;
     }
@@ -489,17 +718,21 @@ public:
 
 private:
     std::size_t _n_freq = 0;
+    std::size_t _n_active_freq = 0;
     std::size_t _num_beams = 0;
     double _freq_start_mhz = 300.0;
     double _freq_step_mhz = 0.3;
     double _f_ref_mhz = 400.5;
+    double _f_min_active_mhz = 300.0;
     double _dt_bin_s = 0.0016;
     float _snr_threshold = 7.0f;
     float _dm0_ratio_min = 1.5f;
     float _max_veto_ratio = 0.45f;
     float _veto_snr_max = 5.0f;
+    std::size_t _cooldown_bins = 0;
 
     std::vector<double> _freqs_mhz;
+    std::vector<std::uint8_t> _channel_mask;
     std::vector<double> _dm_trials;
     std::vector<std::vector<std::size_t>> _shifts;
     std::size_t _max_shift = 0;
@@ -513,11 +746,20 @@ private:
     std::vector<float> _ema_mean;
     std::vector<float> _ema_var;
     std::vector<std::uint8_t> _ema_init;
+    std::vector<uint32_t> _ema_stale_frames;
+    std::vector<float> _dm_ts_med;
+    std::vector<float> _dm_ts_mad;
+    std::vector<std::uint8_t> _dm_ts_init;
+    std::vector<float> _dm0_ts_med;
+    std::vector<float> _dm0_ts_mad;
+    std::vector<std::uint8_t> _dm0_ts_init;
+    std::vector<std::size_t> _beam_cooldown_until_bin;
     std::size_t _total_bins = 0;
     std::size_t _next_eval_bin = 0;
     uint64_t _last_rejected_dm0 = 0;
     uint64_t _last_rejected_veto = 0;
     uint64_t _last_rejected_subband = 0;
+    uint64_t _ema_reseed_count = 0;
 };
 
 /**
@@ -530,6 +772,17 @@ void launch_transient_detection_metrics_formatted(
     const std::uint8_t* d_rfi_mask = nullptr, std::size_t chunk_size = 256,
     DirectOutputFormat input_format = DirectOutputFormat::COMPLEX64, float input_scale = 1.0f,
     std::size_t primary_beam = 0, std::size_t veto_beam = 1);
+
+/**
+ * @brief Launch per-beam SK and beam-veto correlation metrics for ALL active beams
+ *        simultaneously. Output layout is d_metrics[beam * n_freq + f].
+ */
+void launch_transient_detection_metrics_allbeams_formatted(
+    const void* d_voltages, float2* d_metrics, std::size_t n_time, std::size_t n_freq,
+    std::size_t num_beams, std::size_t max_beams_stride, cudaStream_t stream = 0,
+    const std::uint8_t* d_rfi_mask = nullptr, std::size_t chunk_size = 256,
+    DirectOutputFormat input_format = DirectOutputFormat::COMPLEX64, float input_scale = 1.0f,
+    std::size_t veto_beam = 1);
 
 /**
  * @brief Legacy float2 overload for transient detection metrics kernel.

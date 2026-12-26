@@ -167,6 +167,8 @@ dpdk:
     lcore_port_map:
         - [0]
         - [1]
+    pcie_block_list:
+        - "0000:70:00.0"
     max_rx_pkt_len: 9000
     rx_ring_size: 4096
     num_mbufs: 65536
@@ -247,6 +249,7 @@ gpu:
           output_scale: 0.6
           constant_rms_target_lsb: 1.5
           gains_file: charts/config/gains/gains_sun_20261215_672x64.npy
+          sefd_weights_file: ""
           gain_weight_mode: "phase_only"
           conjugate_gains: false
           min_gain_amp: 0.1
@@ -292,6 +295,7 @@ gpu:
           max_veto_beam_ratio: 0.45
           min_sidelobe_confidence: 6.0
           auto_dump_enabled: false
+          ring_buffer_depth: 0
           dump_directory: /dev/shm/charts_campaign/transient_dumps
           enable_dispersed_search: true
           dispersion_history_s: 20.0
@@ -300,7 +304,8 @@ gpu:
           freq_step_hz: 300000.0
           sample_period_s: 3.333333333333e-6
           dispersed_snr_threshold: 7.5
-          dm0_veto_ratio: 1.5
+          dm0_ratio_min: 1.5
+          rfi_notch_ranges_mhz: "357.5-380.0,414.0-418.0,450.0-463.0,489.15-502.0"
         - name: cudaSyncOutput
         - name: cudaOutputData
           in_buf: host_voltage
@@ -349,6 +354,7 @@ gpu:
           output_scale: 0.6
           constant_rms_target_lsb: 1.5
           gains_file: charts/config/gains/gains_sun_20261215_672x64.npy
+          sefd_weights_file: ""
           gain_weight_mode: "phase_only"
           conjugate_gains: false
           min_gain_amp: 0.1
@@ -386,6 +392,7 @@ gpu:
           max_veto_beam_ratio: 0.45
           min_sidelobe_confidence: 6.0
           auto_dump_enabled: false
+          ring_buffer_depth: 0
           dump_directory: /dev/shm/charts_campaign/transient_dumps
           enable_dispersed_search: true
           dispersion_history_s: 20.0
@@ -394,7 +401,8 @@ gpu:
           freq_step_hz: 300000.0
           sample_period_s: 3.333333333333e-6
           dispersed_snr_threshold: 7.5
-          dm0_veto_ratio: 1.5
+          dm0_ratio_min: 1.5
+          rfi_notch_ranges_mhz: "357.5-380.0,414.0-418.0,450.0-463.0,489.15-502.0"
         - name: cudaSyncOutput
         - name: cudaOutputData
           in_buf: host_voltage

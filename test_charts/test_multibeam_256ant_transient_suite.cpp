@@ -614,6 +614,177 @@ void run_roofline_benchmark() {
     CHECK_CUDA(cudaStreamDestroy(stream));
 }
 
+// ============================================================================
+// Test 4: H2 Regressions — EMA Slew Recovery, Cooldown, Notch Mask, All-Beam SK,
+//         and Subframe Veto Isolation (clean FRB + unrelated RFI glitch chunk)
+// ============================================================================
+void test_transient_trigger_h2_regressions() {
+    std::printf(
+        "\n[TEST 4] H2 Regressions: EMA Slew Recovery, Cooldown, Notch Mask, All-Beam SK, Subframe Veto...\n");
+
+    // 4a. DispersedSweepDetector: EMA slew recovery after +8 sigma power step,
+    //     frequency-notch masking, empirical MAD RFI suppression, and per-beam cooldown.
+    {
+        const std::size_t n_freq = 64;
+        const double f0 = 340.0;
+        const double df = 1.0; // 340..403 MHz -> notch 357.5-380.0 masks 23 channels
+        const double dt_bin_s = 0.001024;
+        const std::size_t max_beams = 4;
+        const std::size_t veto_beam = 3;
+        const std::size_t bins_per_frame = 50;
+        const std::size_t cooldown_bins = 2000; // ~2 s per-beam cooldown
+
+        auto notches = parse_notch_ranges_mhz("357.5-380.0");
+        DispersedSweepDetector det;
+        det.configure(n_freq, max_beams, f0, df, dt_bin_s, 10.0, {120.0}, {veto_beam}, 7.0f, 1.5f,
+                      0.45f, 5.0f, notches, cooldown_bins);
+        REQUIRE(det.active_freq_count() == n_freq - 23, "Notch range should mask 23 channels");
+
+        std::mt19937 rng(4242);
+        std::normal_distribution<float> noise(10.0f, 1.0f);
+        const std::size_t total_frames = 220; // ~11.2 s
+        const std::size_t total_bins = total_frames * bins_per_frame;
+        std::vector<float> dyn(total_bins * n_freq * max_beams);
+        for (std::size_t t = 0; t < total_bins; ++t) {
+            // Simulate a permanent +10 sigma baseline power step at t = 500 bins (beam slew)
+            // on beam 1, plus massive continuous RFI inside the notched band (358..379 MHz).
+            const float step_b1 = (t >= 500) ? 10.0f : 0.0f;
+            for (std::size_t f = 0; f < n_freq; ++f) {
+                const double fmhz = f0 + static_cast<double>(f) * df;
+                const bool in_notch = (fmhz >= 357.5 && fmhz <= 380.0);
+                for (std::size_t b = 0; b < max_beams; ++b) {
+                    float val = std::max(0.1f, noise(rng) + ((b == 1) ? step_b1 : 0.0f));
+                    if (in_notch) {
+                        val += 200.0f * (1.0f + std::sin(0.3f * static_cast<float>(t)));
+                    }
+                    dyn[(t * n_freq + f) * max_beams + b] = val;
+                }
+            }
+        }
+
+        // Inject TWO real dispersed pulses on beam 1 AFTER the slew step:
+        // Pulse A at t = 3.0 s (after EMA recovers from slew at t ~ 0.7 s),
+        // Pulse B only 0.5 s later at t = 3.5 s (inside 2.0 s cooldown -> suppressed),
+        // Pulse C at t = 6.5 s (outside cooldown -> detected!).
+        const double f_ref = f0 + static_cast<double>(n_freq - 1) * df;
+        auto inject = [&](std::size_t beam, double t0_s, float amp) {
+            for (std::size_t f = 0; f < n_freq; ++f) {
+                const double fmhz = f0 + static_cast<double>(f) * df;
+                const double delay_s =
+                    4148.808 * 120.0 * (1.0 / (fmhz * fmhz) - 1.0 / (f_ref * f_ref));
+                const long bc = static_cast<long>(std::llround((t0_s + delay_s) / dt_bin_s));
+                for (int w = 0; w < 2; ++w) {
+                    const long bi = bc + w;
+                    if (bi >= 0 && bi < static_cast<long>(total_bins)) {
+                        dyn[(static_cast<std::size_t>(bi) * n_freq + f) * max_beams + beam] += amp;
+                    }
+                }
+            }
+        };
+        inject(1, 3.0, 2.5f);
+        inject(1, 3.5, 2.5f);
+        inject(1, 6.5, 2.5f);
+
+        std::vector<DispersedCandidateEvent> hits;
+        for (std::size_t fr = 0; fr < total_frames; ++fr) {
+            auto evs = det.push_frame(dyn.data() + fr * bins_per_frame * n_freq * max_beams,
+                                      bins_per_frame, max_beams, 1700000000ULL * 1000000000ULL);
+            hits.insert(hits.end(), evs.begin(), evs.end());
+        }
+        std::printf("  EMA reseeds=%llu | hits after slew=%zu\n",
+                    static_cast<unsigned long long>(det.ema_reseed_count()), hits.size());
+        REQUIRE(det.ema_reseed_count() > 0, "EMA should re-seed after permanent +10 sigma beam slew");
+        // Expect Pulse A and Pulse C on beam 1, with Pulse B suppressed by per-beam cooldown.
+        std::size_t b1_hits = 0;
+        for (const auto& h : hits) {
+            if (h.beam_id == 1) ++b1_hits;
+        }
+        REQUIRE(b1_hits == 2, "Expected exactly 2 hits on beam 1 (Pulse A & C; Pulse B cooled down)");
+    }
+
+    // 4b. All-beam SK kernel detects a transient on beam 5 (not just beam 0) AND
+    //     subframe coincidence keeps clean FRB on beam 3 un-vetoed despite an unrelated
+    //     bright common-mode RFI glitch in a different chunk of the same frame.
+    {
+        cudaStream_t stream;
+        CHECK_CUDA(cudaStreamCreate(&stream));
+
+        const std::size_t n_time = 2048;
+        const std::size_t n_freq = 32;
+        const std::size_t n_beams = 8;
+        const std::size_t veto_beam = 7;
+        const std::uint64_t veto_mask = (1ULL << veto_beam);
+
+        std::mt19937 rng(9876);
+        std::normal_distribution<float> gauss(0.0f, 1.0f);
+        std::vector<float2> h_v(n_time * n_freq * n_beams);
+        for (std::size_t t = 0; t < n_time; ++t) {
+            const bool in_frb = (t >= 320 && t < 384);   // chunk 5: clean FRB on beam 5 ONLY
+            const bool in_rfi = (t >= 1280 && t < 1344); // chunk 20: huge common-mode RFI on all beams + veto
+            for (std::size_t f = 0; f < n_freq; ++f) {
+                for (std::size_t b = 0; b < n_beams; ++b) {
+                    float amp = 1.0f;
+                    if (in_frb && b == 5) {
+                        amp = 3.5f;
+                    }
+                    if (in_rfi && (b == 1 || b == veto_beam)) {
+                        amp = 10.0f; // Stronger peak SNR than FRB, but common-mode with veto beam!
+                    }
+                    h_v[(t * n_freq + f) * n_beams + b] =
+                        make_float2(gauss(rng) * amp, gauss(rng) * amp);
+                }
+            }
+        }
+
+        float2* d_v = nullptr;
+        float2* d_m_all = nullptr;
+        TransientSubframeMetrics* d_sub = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_v, h_v.size() * sizeof(float2)));
+        CHECK_CUDA(cudaMalloc(&d_m_all, n_beams * n_freq * sizeof(float2)));
+        CHECK_CUDA(cudaMalloc(&d_sub, sizeof(TransientSubframeMetrics)));
+        CHECK_CUDA(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float2), cudaMemcpyHostToDevice));
+
+        launch_transient_detection_metrics_allbeams_formatted(
+            d_v, d_m_all, n_time, n_freq, n_beams, n_beams, stream, nullptr, 256,
+            DirectOutputFormat::COMPLEX64, 1.0f, veto_beam);
+        launch_transient_subframe_coincidence_formatted(
+            d_v, d_sub, n_time, n_freq, n_beams, n_beams, 64, stream, nullptr, 256, nullptr,
+            DirectOutputFormat::COMPLEX64, 1.0f, veto_mask);
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+
+        std::vector<float2> h_m_all(n_beams * n_freq);
+        TransientSubframeMetrics sub{};
+        CHECK_CUDA(cudaMemcpy(h_m_all.data(), d_m_all, h_m_all.size() * sizeof(float2),
+                              cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(&sub, d_sub, sizeof(sub), cudaMemcpyDeviceToHost));
+
+        // Verify beam 5 has elevated SK (mean SK > 1.3) while quiet beam 0 stays near 1.0
+        double mean_sk_b0 = 0.0, mean_sk_b5 = 0.0;
+        for (std::size_t f = 0; f < n_freq; ++f) {
+            mean_sk_b0 += h_m_all[0 * n_freq + f].x;
+            mean_sk_b5 += h_m_all[5 * n_freq + f].x;
+        }
+        mean_sk_b0 /= static_cast<double>(n_freq);
+        mean_sk_b5 /= static_cast<double>(n_freq);
+        std::printf("  All-beam SK: b0=%.3f b5=%.3f | Subframe: peak_beam=%u chunk=%u conf=%.2f veto_ratio=%.3f\n",
+                    mean_sk_b0, mean_sk_b5, sub.peak_beam_id, sub.peak_chunk_id,
+                    sub.max_sidelobe_confidence, sub.veto_excess_ratio);
+        REQUIRE(std::abs(mean_sk_b0 - 1.0) < 0.15, "Quiet beam 0 should have SK ~ 1.0");
+        REQUIRE(mean_sk_b5 > 1.3, "All-beam SK must detect transient on beam 5");
+        REQUIRE(sub.peak_beam_id == 5, "Subframe coincidence must pick clean FRB beam 5");
+        REQUIRE(sub.peak_chunk_id == 5, "Subframe coincidence must pick clean FRB chunk 5");
+        REQUIRE(sub.veto_excess_ratio < 0.25f,
+                "RFI glitch in chunk 20 must NOT overwrite veto_excess_ratio of clean FRB in chunk 5");
+
+        CHECK_CUDA(cudaFree(d_v));
+        CHECK_CUDA(cudaFree(d_m_all));
+        CHECK_CUDA(cudaFree(d_sub));
+        CHECK_CUDA(cudaStreamDestroy(stream));
+    }
+
+    std::printf("  [PASS] Test 4\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -626,6 +797,7 @@ int main(int argc, char** argv) {
     test_wmma_256ant_and_filterbank();
     test_multiformat_trigger_and_veto_beam();
     test_dispersed_sweep_detector();
+    test_transient_trigger_h2_regressions();
     if (run_bench) {
         run_roofline_benchmark();
     }

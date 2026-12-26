@@ -2,6 +2,7 @@
 
 #include "NDArray.hpp"        // for GenericNDArray
 #include "StageFactory.hpp"   // for REGISTER_KOTEKAN_STAGE
+#include "chartsMetadata.hpp" // for get_charts_metadata
 #include "kotekanLogging.hpp" // for INFO, WARN, ERROR, FATAL_ERROR
 #include "metadata.hpp"       // for metadataObject
 #include "restServer.hpp"     // for restServer
@@ -235,7 +236,11 @@ chartsTriggeredRawWrite::chartsTriggeredRawWrite(Config& config, const std::stri
         config, unique_name, "stream_sample_bytes", in_buf_names.size(), 1);
 
     _streams.reserve(in_buf_names.size());
+    _last_seen_seq = std::make_unique<std::atomic<int64_t>[]>(in_buf_names.size());
+    _has_seen_seq = std::make_unique<std::atomic<bool>[]>(in_buf_names.size());
     for (std::size_t i = 0; i < in_buf_names.size(); ++i) {
+        _last_seen_seq[i].store(0, std::memory_order_relaxed);
+        _has_seen_seq[i].store(false, std::memory_order_relaxed);
         if (file_names[i].empty()) {
             throw std::invalid_argument("chartsTriggeredRawWrite: file_names cannot be empty");
         }
@@ -518,20 +523,27 @@ json chartsTriggeredRawWrite::trigger(const json& request) {
         new_job->bytes_written.assign(_streams.size(), 0);
         new_job->stream_done.assign(_streams.size(), false);
 
-        _last_error.clear();
-        _active_jobs.push_back(new_job);
-        _active_job_count.store(static_cast<uint32_t>(_active_jobs.size()),
-                                std::memory_order_release);
-        INFO("{:s}: Started job {:d} ('{:s}') -> {:s} ({:d} files/stream, {:d} frames/file, "
-             "beam_ids={:s})",
-             unique_name, new_job->job_id, new_job->job_name, new_job->out_dir,
-             new_job->target_n_files, new_job->frames_per_file,
-             beam_ids.empty() ? std::string("all") : json(beam_ids).dump());
-    }
+        // Stamp a shared start FPGA sequence across all stream workers so multi-subband
+        // recordings never start skewed by 1 frame across chunk0/chunk1.
+        bool any_seen = false;
+        int64_t max_seen_seq = 0;
+        for (std::size_t i = 0; i < _streams.size(); ++i) {
+            if (_has_seen_seq[i].load(std::memory_order_acquire)) {
+                const int64_t s = _last_seen_seq[i].load(std::memory_order_acquire);
+                if (!any_seen || s > max_seen_seq) {
+                    max_seen_seq = s;
+                    any_seen = true;
+                }
+            }
+        }
+        if (any_seen) {
+            new_job->has_min_start_seq = true;
+            new_job->min_start_seq = max_seen_seq + 1;
+        }
 
-    // Write beam_selection.json manifest when beam_ids are explicitly requested
-    if (!beam_ids.empty()) {
-        try {
+        // Write and verify beam_selection.json before activating the job so readers and
+        // workers never observe a recording without its beam manifest.
+        if (!beam_ids.empty()) {
             json manifest = {
                 {"job_id", new_job->job_id},
                 {"job_name", new_job->job_name},
@@ -546,14 +558,29 @@ json chartsTriggeredRawWrite::trigger(const json& request) {
                 manifest["stream_max_beams"].push_back(s.max_beams);
                 manifest["stream_sample_bytes"].push_back(s.sample_bytes);
             }
-            std::ofstream mf(out_dir + "/beam_selection.json");
-            if (mf.is_open()) {
-                mf << manifest.dump(2) << "\n";
+            const std::string manifest_path = out_dir + "/beam_selection.json";
+            std::ofstream mf(manifest_path, std::ios::out | std::ios::trunc);
+            if (!mf.is_open()) {
+                throw std::runtime_error(fmt::format(
+                    fmt("Failed to open {:s} for writing"), manifest_path));
             }
-        } catch (const std::exception& e) {
-            WARN("{:s}: Failed to write beam_selection.json in {:s}: {:s}", unique_name, out_dir,
-                 e.what());
+            mf << manifest.dump(2) << "\n";
+            mf.flush();
+            if (!mf.good()) {
+                throw std::runtime_error(fmt::format(
+                    fmt("Failed to write {:s}"), manifest_path));
+            }
         }
+
+        _last_error.clear();
+        _active_jobs.push_back(new_job);
+        _active_job_count.store(static_cast<uint32_t>(_active_jobs.size()),
+                                std::memory_order_release);
+        INFO("{:s}: Started job {:d} ('{:s}') -> {:s} ({:d} files/stream, {:d} frames/file, "
+             "beam_ids={:s})",
+             unique_name, new_job->job_id, new_job->job_name, new_job->out_dir,
+             new_job->target_n_files, new_job->frames_per_file,
+             beam_ids.empty() ? std::string("all") : json(beam_ids).dump());
     }
 
     return status();
@@ -609,6 +636,7 @@ void chartsTriggeredRawWrite::stream_worker(std::size_t idx) {
         std::string open_path;
         uint32_t frame_ctr = 0;
         uint32_t local_file_num = 0;
+        off_t last_complete_offset = 0;
     };
 
     std::map<uint64_t, LocalFileState> open_files;
@@ -625,6 +653,7 @@ void chartsTriggeredRawWrite::stream_worker(std::size_t idx) {
             st.is_open = false;
         }
         st.frame_ctr = 0;
+        st.last_complete_offset = 0;
     };
 
     while (!stop_thread) {
@@ -655,6 +684,17 @@ void chartsTriggeredRawWrite::stream_worker(std::size_t idx) {
         if (buf->get_frame_desc<kotekan::GenericNDArray>() && !_allow_ndarray) {
             FATAL_ERROR("chartsTriggeredRawWrite does not support NDArray buffers unless "
                         "allow_ndarray is set to true.");
+        }
+
+        // Always track last-seen FPGA sequence per stream (even while idle) so multi-stream
+        // triggers can align on a shared min_start_seq.
+        bool frame_has_seq = false;
+        int64_t frame_seq = 0;
+        if (auto cm = get_charts_metadata(buf, static_cast<int>(frame_id))) {
+            frame_seq = cm->get_fpga_seq_num();
+            frame_has_seq = true;
+            _last_seen_seq[idx].store(frame_seq, std::memory_order_release);
+            _has_seen_seq[idx].store(true, std::memory_order_release);
         }
 
         if (_active_job_count.load(std::memory_order_acquire) > 0) {
@@ -704,7 +744,9 @@ void chartsTriggeredRawWrite::stream_worker(std::size_t idx) {
                         finish_job_stream_locked(job, idx);
                         continue;
                     }
-                    if (fstate.local_file_num < job->target_n_files && !skip_zero) {
+                    if (fstate.local_file_num < job->target_n_files && !skip_zero
+                        && (!job->has_min_start_seq || !frame_has_seq
+                            || frame_seq >= job->min_start_seq)) {
                         should_write = true;
                     }
                 }
@@ -737,6 +779,7 @@ void chartsTriggeredRawWrite::stream_worker(std::size_t idx) {
                         continue;
                     }
                     fstate.is_open = true;
+                    fstate.last_complete_offset = 0;
                 }
 
                 const uint8_t* payload_ptr = frame;
@@ -766,10 +809,24 @@ void chartsTriggeredRawWrite::stream_worker(std::size_t idx) {
                 const uint64_t bytes_this_frame = serialized_hdr.size() + payload_bytes;
 
                 if (!write_ok) {
+                    const int write_errno = errno;
                     const std::string err = fmt::format(fmt("Write failed for {:s}: {:s}"),
-                                                        fstate.open_path, strerror(errno));
+                                                        fstate.open_path, strerror(write_errno));
                     ERROR("{:s}: {:s}", unique_name, err);
+                    const std::string failed_path = fstate.open_path;
+                    const uint32_t written_frames = fstate.frame_ctr;
+                    const off_t valid_bytes = fstate.last_complete_offset;
+                    if (written_frames > 0 && fstate.is_open) {
+                        if (::ftruncate(fstate.fd, valid_bytes) == -1) {
+                            ERROR("{:s}: Failed to ftruncate {:s} to {:d} bytes: {:s}", unique_name,
+                                  failed_path, static_cast<long long>(valid_bytes),
+                                  strerror(errno));
+                        }
+                    }
                     close_local(fstate);
+                    if (written_frames == 0 && !failed_path.empty()) {
+                        ::unlink(failed_path.c_str());
+                    }
                     std::lock_guard<std::mutex> lock(_mutex);
                     job->error = err;
                     job->stop_requested = true;
@@ -777,6 +834,7 @@ void chartsTriggeredRawWrite::stream_worker(std::size_t idx) {
                     finish_job_stream_locked(job, idx);
                 } else {
                     fstate.frame_ctr++;
+                    fstate.last_complete_offset += static_cast<off_t>(bytes_this_frame);
                     bool completed_file = false;
                     if (fstate.frame_ctr == job->frames_per_file) {
                         if (::close(fstate.fd) == -1) {
@@ -789,6 +847,7 @@ void chartsTriggeredRawWrite::stream_worker(std::size_t idx) {
                         fstate.fd = -1;
                         fstate.is_open = false;
                         fstate.frame_ctr = 0;
+                        fstate.last_complete_offset = 0;
                         fstate.local_file_num++;
                         completed_file = true;
                     }

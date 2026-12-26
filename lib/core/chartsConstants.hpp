@@ -47,6 +47,10 @@ inline constexpr double subband0_freq_start_hz = 300.0e6;
 inline constexpr double subband1_freq_start_hz = 400.8e6;
 inline constexpr float charts_design_frequency_hz = 400'000'000.0F;
 inline constexpr std::size_t charts_full_band_channels = 672;
+inline constexpr double charts_frequency_end_hz =
+    static_cast<double>(charts_frequency_start_hz)
+    + static_cast<double>(charts_full_band_channels - 1U)
+          * static_cast<double>(charts_channel_width_hz);
 inline constexpr std::size_t charts_shard_count = 2;
 inline constexpr std::size_t charts_local_channels =
     charts_full_band_channels / charts_shard_count; // 336

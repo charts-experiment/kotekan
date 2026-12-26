@@ -60,6 +60,7 @@ public:
     std::thread dump_worker;
 
     // Ring buffer sizing
+    bool auto_dump_enabled = true;
     uint32_t ring_buffer_depth = 16;
     uint32_t pre_trigger_frames = 4;
     uint32_t post_trigger_frames = 4;

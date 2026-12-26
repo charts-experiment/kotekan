@@ -2159,7 +2159,9 @@ void cudaDirectBeamTrackerCommand::update_weights_if_needed(const DirectBeamTrac
         // while fast LEO/TLE trajectories automatically retain per-sample phase interpolation.
         double max_aperture_phase_drift_rad = 0.0;
         {
-            float min_x = 1e30f, max_x = -1e30f, min_y = 1e30f, max_y = -1e30f;
+            float min_x = 1e30f, max_x = -1e30f;
+            float min_y = 1e30f, max_y = -1e30f;
+            float min_z = 1e30f, max_z = -1e30f;
             const std::size_t n_e = std::min(grp_cfg.total_elements(), MAX_DIRECT_ANTENNAS);
             for (std::size_t r = 0; r < n_e; ++r) {
                 if (grp_cfg.antenna_mask[r] == 0) continue;
@@ -2167,13 +2169,23 @@ void cudaDirectBeamTrackerCommand::update_weights_if_needed(const DirectBeamTrac
                 max_x = std::max(max_x, grp_cfg.antenna_positions[r].x);
                 min_y = std::min(min_y, grp_cfg.antenna_positions[r].y);
                 max_y = std::max(max_y, grp_cfg.antenna_positions[r].y);
+                min_z = std::min(min_z, grp_cfg.antenna_positions[r].z);
+                max_z = std::max(max_z, grp_cfg.antenna_positions[r].z);
             }
             const double aperture_m =
-                (max_x >= min_x) ? std::hypot(double(max_x - min_x), double(max_y - min_y)) : 0.0;
-            const double k_max = !_h_wavenumbers.empty()
-                                     ? std::max(_h_wavenumbers.front(), _h_wavenumbers.back())
-                                     : (charts::constants::two_pi * 500.0e6
-                                        / charts::constants::speed_of_light_m_per_s);
+                (max_x >= min_x)
+                    ? std::sqrt(double(max_x - min_x) * double(max_x - min_x)
+                                + double(max_y - min_y) * double(max_y - min_y)
+                                + double(max_z - min_z) * double(max_z - min_z))
+                    : 0.0;
+            const double k_band_max = charts::constants::two_pi
+                                      * charts::constants::charts_frequency_end_hz
+                                      / charts::constants::speed_of_light_m_per_s;
+            const double k_local_max =
+                !_h_wavenumbers.empty()
+                    ? std::max(_h_wavenumbers.front(), _h_wavenumbers.back())
+                    : k_band_max;
+            const double k_max = std::max(k_local_max, k_band_max);
             double max_dvec = 0.0;
             for (std::size_t b = 0; b < active_beams; ++b) {
                 const auto& d0 = grp_cfg.targets[b].direction;

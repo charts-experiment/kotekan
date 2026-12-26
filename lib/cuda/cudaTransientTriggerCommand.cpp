@@ -79,9 +79,13 @@ cudaTransientTriggerState::cudaTransientTriggerState(Config& config, const std::
                                             default_output_scale(input_format));
     freq_start_hz = config.get_default<double>(unique_name, "freq_start_hz", 300.0e6);
     freq_step_hz = config.get_default<double>(unique_name, "freq_step_hz", 300.0e3);
+    const double sample_period_s = config.get_default<double>(
+        unique_name, "sample_period_s", charts::constants::fpga_time_resolution_s);
 
-    ring_buffer_depth =
-        static_cast<uint32_t>(config.get_default<int>(unique_name, "ring_buffer_depth", 16));
+    auto_dump_enabled = config.get_default<bool>(unique_name, "auto_dump_enabled", true);
+    const int default_ring_depth = auto_dump_enabled ? 16 : 0;
+    ring_buffer_depth = static_cast<uint32_t>(
+        std::max<int>(0, config.get_default<int>(unique_name, "ring_buffer_depth", default_ring_depth)));
     pre_trigger_frames =
         static_cast<uint32_t>(config.get_default<int>(unique_name, "pre_trigger_frames", 4));
     post_trigger_frames =
@@ -104,9 +108,17 @@ cudaTransientTriggerState::cudaTransientTriggerState(Config& config, const std::
         const float hist_s = config.get_default<float>(unique_name, "dispersion_history_s", 22.0f);
         const float snr_th =
             config.get_default<float>(unique_name, "dispersed_snr_threshold", 7.0f);
-        const float dm0_min = config.get_default<float>(unique_name, "dm0_ratio_min", 1.5f);
+        const float dm0_min =
+            config.exists(unique_name, "dm0_ratio_min")
+                ? config.get<float>(unique_name, "dm0_ratio_min")
+                : config.get_default<float>(unique_name, "dm0_veto_ratio", 1.5f);
         const float max_vr = config.get_default<float>(unique_name, "max_veto_beam_ratio", 0.45f);
         const float veto_snr_max = config.get_default<float>(unique_name, "veto_snr_max", 5.0f);
+        const uint32_t cooldown_frames = static_cast<uint32_t>(
+            std::max<int>(0, config.get_default<int>(unique_name, "cooldown_frames", 200)));
+        const std::string notch_spec =
+            config.get_default<std::string>(unique_name, "rfi_notch_ranges_mhz", "");
+        const auto notch_ranges = parse_notch_ranges_mhz(notch_spec);
         const auto dm_trials = config.get_default<std::vector<double>>(
             unique_name, "dm_trials", {68.0, 175.0, 292.5, 460.8, 527.7, 830.0});
         std::vector<uint32_t> veto_ids;
@@ -115,16 +127,20 @@ cudaTransientTriggerState::cudaTransientTriggerState(Config& config, const std::
                 veto_ids.push_back(static_cast<uint32_t>(b));
             }
         }
-        const double dt_bin_s =
-            static_cast<double>(fb_presum_samples) * charts::constants::fpga_time_resolution_s;
+        const double dt_bin_s = static_cast<double>(fb_presum_samples) * sample_period_s;
+        const std::size_t cooldown_bins =
+            static_cast<std::size_t>(cooldown_frames) * fb_bins_per_frame;
         dispersed_detector.configure(static_cast<std::size_t>(num_local_freq),
                                      static_cast<std::size_t>(max_beams), freq_start_hz * 1.0e-6,
                                      freq_step_hz * 1.0e-6, dt_bin_s, static_cast<double>(hist_s),
-                                     dm_trials, veto_ids, snr_th, dm0_min, max_vr, veto_snr_max);
-        INFO_NON_OO("cudaTransientTriggerState: Armed DispersedSweepDetector ({:d} ch, {:d} beams, "
-                    "dt_bin={:.2f} ms, ring={:d} bins / max_shift={:d} bins) [{:s}]",
-                    num_local_freq, max_beams, dt_bin_s * 1e3, dispersed_detector.capacity_bins(),
-                    dispersed_detector.max_shift_bins(), unique_name.c_str());
+                                     dm_trials, veto_ids, snr_th, dm0_min, max_vr, veto_snr_max,
+                                     notch_ranges, cooldown_bins);
+        INFO_NON_OO("cudaTransientTriggerState: Armed DispersedSweepDetector ({:d}/{:d} active ch, "
+                    "{:d} beams, dt_bin={:.2f} ms, ring={:d} bins / max_shift={:d} bins, "
+                    "cooldown={:d} frames) [{:s}]",
+                    dispersed_detector.active_freq_count(), num_local_freq, max_beams,
+                    dt_bin_s * 1e3, dispersed_detector.capacity_bins(),
+                    dispersed_detector.max_shift_bins(), cooldown_frames, unique_name.c_str());
     }
 
     allocate_device_buffers();
@@ -135,6 +151,13 @@ cudaTransientTriggerState::~cudaTransientTriggerState() {
 }
 
 void cudaTransientTriggerState::allocate_device_buffers() {
+    if (!auto_dump_enabled && ring_buffer_depth == 0U) {
+        INFO_NON_OO("cudaTransientTriggerState: Skipping VRAM ring buffer allocation "
+                    "(auto_dump_enabled=false, ring_buffer_depth=0) [{:s}]",
+                    unique_name.c_str());
+        return;
+    }
+
     device.set_thread_device();
 
     const std::size_t total_ring_bytes = static_cast<std::size_t>(ring_buffer_depth) * frame_bytes;
@@ -182,6 +205,13 @@ void cudaTransientTriggerState::free_device_buffers() {
 
 void cudaTransientTriggerState::dispatch_candidate_dump(uint32_t trigger_frame,
                                                         const TransientFrameMetrics& metrics) {
+
+    if (d_ring_buffer == nullptr || h_dump_pinned == nullptr || dump_stream == nullptr
+        || ring_buffer_depth == 0U) {
+        WARN_NON_OO("TransientTrigger: Ring buffer disabled on [{:s}]; cannot dump frame {:d}",
+                    unique_name.c_str(), trigger_frame);
+        return;
+    }
 
     if (dump_in_flight.exchange(true)) {
         WARN_NON_OO("TransientTrigger: Candidate dump already in flight on [{:s}]; skipping "
@@ -349,7 +379,9 @@ cudaTransientTriggerCommand::cudaTransientTriggerCommand(Config& config,
     }
 
     device.set_thread_device();
-    const std::size_t metrics_bytes = static_cast<std::size_t>(_num_local_freq) * sizeof(float2);
+    const std::size_t metrics_bytes =
+        static_cast<std::size_t>(_max_beams) * static_cast<std::size_t>(_num_local_freq)
+        * sizeof(float2);
     CHECK_CUDA_ERROR_NON_OO(cudaMalloc(reinterpret_cast<void**>(&_d_metrics), metrics_bytes));
     CHECK_CUDA_ERROR_NON_OO(cudaHostAlloc(reinterpret_cast<void**>(&_h_metrics_pinned),
                                           metrics_bytes, cudaHostAllocDefault));
@@ -383,16 +415,17 @@ cudaTransientTriggerCommand::cudaTransientTriggerCommand(Config& config,
             config.get_default<float>(unique_name, "rfi_threshold", 0.30f);
         _shared_config.min_flagged_channels =
             static_cast<uint32_t>(config.get_default<int>(unique_name, "min_flagged_channels", 8));
-        _shared_config.ring_buffer_depth =
-            static_cast<uint32_t>(config.get_default<int>(unique_name, "ring_buffer_depth", 16));
+        _shared_config.auto_dump_enabled =
+            config.get_default<bool>(unique_name, "auto_dump_enabled", true);
+        _shared_config.ring_buffer_depth = static_cast<uint32_t>(std::max<int>(
+            0, config.get_default<int>(unique_name, "ring_buffer_depth",
+                                       _shared_config.auto_dump_enabled ? 16 : 0)));
         _shared_config.pre_trigger_frames =
             static_cast<uint32_t>(config.get_default<int>(unique_name, "pre_trigger_frames", 4));
         _shared_config.post_trigger_frames =
             static_cast<uint32_t>(config.get_default<int>(unique_name, "post_trigger_frames", 4));
         _shared_config.dump_directory =
             config.get_default<std::string>(unique_name, "dump_directory", "./transient_dumps");
-        _shared_config.auto_dump_enabled =
-            config.get_default<bool>(unique_name, "auto_dump_enabled", true);
         _shared_config.cooldown_frames =
             static_cast<uint32_t>(config.get_default<int>(unique_name, "cooldown_frames", 200));
         _shared_config.min_free_disk_gb =
@@ -423,6 +456,12 @@ cudaTransientTriggerCommand::cudaTransientTriggerCommand(Config& config,
             config.get_default<float>(unique_name, "max_veto_beam_ratio", 0.45f);
         _shared_config.enable_dispersed_search =
             config.get_default<bool>(unique_name, "enable_dispersed_search", false);
+        _shared_config.dm0_ratio_min =
+            config.exists(unique_name, "dm0_ratio_min")
+                ? config.get<float>(unique_name, "dm0_ratio_min")
+                : config.get_default<float>(unique_name, "dm0_veto_ratio", 1.5f);
+        _shared_config.rfi_notch_ranges_mhz =
+            config.get_default<std::string>(unique_name, "rfi_notch_ranges_mhz", "");
         _shared_config.alerts_jsonl_path =
             config.get_default<std::string>(unique_name, "alerts_jsonl_path", "");
 
@@ -671,10 +710,12 @@ cudaEvent_t cudaTransientTriggerCommand::execute(cudaPipelineState& /*pipestate*
     {
         std::lock_guard<std::mutex> lock(state->state_mutex);
         frame_seq = state->frames_processed++;
-        const uint32_t current_slot = frame_seq % state->ring_buffer_depth;
-        std::uint8_t* ring_dest = state->d_ring_buffer + current_slot * state->frame_bytes;
-        CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(ring_dest, input_memory, state->frame_bytes,
-                                                cudaMemcpyDeviceToDevice, stream));
+        if (state->d_ring_buffer != nullptr && state->ring_buffer_depth > 0U) {
+            const uint32_t current_slot = frame_seq % state->ring_buffer_depth;
+            std::uint8_t* ring_dest = state->d_ring_buffer + current_slot * state->frame_bytes;
+            CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(ring_dest, input_memory, state->frame_bytes,
+                                                    cudaMemcpyDeviceToDevice, stream));
+        }
     }
 
     TransientTriggerConfig current_config = get_shared_config();
@@ -684,17 +725,16 @@ cudaEvent_t cudaTransientTriggerCommand::execute(cudaPipelineState& /*pipestate*
             !current_config.veto_beam_ids.empty()
                 ? static_cast<std::size_t>(current_config.veto_beam_ids.front())
                 : ((state->max_beams >= 2) ? static_cast<std::size_t>(state->max_beams - 1) : 1U);
-        const std::size_t primary_b = (veto_b == 0U && state->max_beams >= 2) ? 1U : 0U;
 
-        launch_transient_detection_metrics_formatted(
+        launch_transient_detection_metrics_allbeams_formatted(
             input_memory, _d_metrics, static_cast<std::size_t>(state->samples_per_data_set),
             static_cast<std::size_t>(state->num_local_freq),
             static_cast<std::size_t>(state->max_beams), static_cast<std::size_t>(state->max_beams),
-            stream, d_mask_ptr, _rfi_chunk_size, state->input_format, state->input_scale,
-            primary_b, veto_b);
+            stream, d_mask_ptr, _rfi_chunk_size, state->input_format, state->input_scale, veto_b);
 
-        const std::size_t metrics_bytes =
-            static_cast<std::size_t>(state->num_local_freq) * sizeof(float2);
+        const std::size_t metrics_bytes = static_cast<std::size_t>(state->max_beams)
+                                          * static_cast<std::size_t>(state->num_local_freq)
+                                          * sizeof(float2);
         CHECK_CUDA_ERROR_NON_OO(cudaMemcpyAsync(_h_metrics_pinned, _d_metrics, metrics_bytes,
                                                 cudaMemcpyDeviceToHost, stream));
         if (state->max_beams >= 2 && _d_subframe_metrics && _h_subframe_metrics_pinned) {
@@ -755,9 +795,40 @@ void cudaTransientTriggerCommand::finalize_frame() {
     const TransientSubframeMetrics* sub_ptr =
         (state->max_beams >= 2 && _h_subframe_metrics_pinned) ? _h_subframe_metrics_pinned
                                                               : nullptr;
-    TransientFrameMetrics frame_metrics = evaluate_transient_decision(
-        _h_metrics_pinned, static_cast<std::size_t>(state->num_local_freq), current_config,
-        frame_seq, now_ns, sub_ptr);
+    const std::uint64_t veto_mask = current_config.veto_beam_mask();
+    TransientFrameMetrics frame_metrics;
+    bool have_best = false;
+    for (int b = 0; b < state->max_beams; ++b) {
+        if (b < 64 && ((veto_mask >> b) & 1ULL) != 0ULL) {
+            continue;
+        }
+        const float2* beam_metrics =
+            _h_metrics_pinned + static_cast<std::size_t>(b) * state->num_local_freq;
+        TransientFrameMetrics cand = evaluate_transient_decision(
+            beam_metrics, static_cast<std::size_t>(state->num_local_freq), current_config,
+            frame_seq, now_ns, sub_ptr);
+        if (sub_ptr == nullptr || sub_ptr->valid_chunks == 0U) {
+            cand.peak_beam_id = static_cast<uint32_t>(b);
+        }
+        const bool cand_matches_sub =
+            (sub_ptr != nullptr && sub_ptr->valid_chunks > 0U
+             && sub_ptr->peak_beam_id == static_cast<uint32_t>(b));
+        const bool best_matches_sub =
+            have_best && (sub_ptr != nullptr && sub_ptr->valid_chunks > 0U
+                          && sub_ptr->peak_beam_id == frame_metrics.peak_beam_id);
+        if (!have_best
+            || (cand.trigger_fired && !frame_metrics.trigger_fired)
+            || (cand.trigger_fired == frame_metrics.trigger_fired
+                && ((cand_matches_sub && !best_matches_sub)
+                    || (cand_matches_sub == best_matches_sub
+                        && cand.flagged_channels > frame_metrics.flagged_channels)))) {
+            frame_metrics = cand;
+            if (!cand_matches_sub && cand.trigger_fired) {
+                frame_metrics.peak_beam_id = static_cast<uint32_t>(b);
+            }
+            have_best = true;
+        }
+    }
 
     std::lock_guard<std::mutex> lock(state->state_mutex);
 
@@ -771,33 +842,33 @@ void cudaTransientTriggerCommand::finalize_frame() {
                 std::lock_guard<std::mutex> lk(_global_mutex);
                 _total_dispersed_alerts++;
                 _last_dispersed_event = ev;
+                if (!current_config.alerts_jsonl_path.empty()) {
+                    try {
+                        nlohmann::json rec = {
+                            {"stage", state->unique_name},
+                            {"beam_id", ev.beam_id},
+                            {"dm", ev.dm},
+                            {"snr", ev.snr},
+                            {"snr_dm0", ev.snr_dm0},
+                            {"dm0_ratio", ev.dm0_ratio},
+                            {"veto_snr", ev.veto_snr},
+                            {"veto_ratio", ev.veto_ratio},
+                            {"width_ms", ev.width_ms},
+                            {"toa_unix_ns", ev.toa_unix_ns},
+                            {"sweep_s", ev.sweep_s},
+                        };
+                        std::ofstream af(current_config.alerts_jsonl_path, std::ios::app);
+                        if (af.is_open()) {
+                            af << rec.dump() << "\n";
+                        }
+                    } catch (...) {
+                    }
+                }
             }
             INFO_NON_OO("DISPERSED TRANSIENT ALERT! [{:s}] beam={:d} DM={:.2f} S/N={:.2f} "
                         "dm0_ratio={:.2f} veto_snr={:.2f} width={:.2f}ms sweep={:.2f}s",
                         state->unique_name.c_str(), ev.beam_id, ev.dm, ev.snr, ev.dm0_ratio,
                         ev.veto_snr, ev.width_ms, ev.sweep_s);
-            if (!current_config.alerts_jsonl_path.empty()) {
-                try {
-                    nlohmann::json rec = {
-                        {"stage", state->unique_name},
-                        {"beam_id", ev.beam_id},
-                        {"dm", ev.dm},
-                        {"snr", ev.snr},
-                        {"snr_dm0", ev.snr_dm0},
-                        {"dm0_ratio", ev.dm0_ratio},
-                        {"veto_snr", ev.veto_snr},
-                        {"veto_ratio", ev.veto_ratio},
-                        {"width_ms", ev.width_ms},
-                        {"toa_unix_ns", ev.toa_unix_ns},
-                        {"sweep_s", ev.sweep_s},
-                    };
-                    std::ofstream af(current_config.alerts_jsonl_path, std::ios::app);
-                    if (af.is_open()) {
-                        af << rec.dump() << "\n";
-                    }
-                } catch (...) {
-                }
-            }
             if (frame_seq >= state->cooldown_until_frame) {
                 frame_metrics.trigger_fired = true;
                 frame_metrics.peak_beam_id = ev.beam_id;
@@ -832,12 +903,20 @@ void cudaTransientTriggerCommand::finalize_frame() {
                     frame_metrics.flagged_channels, state->num_local_freq, frame_metrics.mean_sk,
                     frame_metrics.mean_r01, frame_metrics.veto_excess_ratio);
 
+        // Always apply refractory cooldown even when auto_dump_enabled == false so alert
+        // telemetry cannot storm every frame.
+        if (!is_manual_trigger) {
+            state->cooldown_until_frame =
+                std::max(state->cooldown_until_frame, frame_seq + current_config.cooldown_frames);
+        }
+
         if (!is_manual_trigger && _auto_dumps_written.load() >= current_config.max_auto_dumps) {
             WARN_NON_OO("TransientTrigger: Auto-dump quota reached ({:d}/{:d}) on [{:s}]. Dump "
                         "skipped! Reset quota or increase max_auto_dumps via REST.",
                         _auto_dumps_written.load(), current_config.max_auto_dumps,
                         state->unique_name.c_str());
-        } else if (current_config.auto_dump_enabled && !state->dump_pending) {
+        } else if (current_config.auto_dump_enabled && !state->dump_pending
+                   && state->d_ring_buffer != nullptr && state->ring_buffer_depth > 0U) {
             state->dump_pending = true;
             state->dump_trigger_frame = frame_seq;
             state->dump_target_frame =

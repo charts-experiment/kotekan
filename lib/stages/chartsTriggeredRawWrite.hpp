@@ -78,6 +78,8 @@ private:
         uint32_t frames_per_file = 20;
         double start_time = 0.0;
         std::vector<uint32_t> beam_ids; // empty -> write full frame
+        bool has_min_start_seq = false;
+        int64_t min_start_seq = 0;
         bool stop_requested = false;
         std::string error;
         std::vector<uint32_t> files_written;
@@ -91,6 +93,8 @@ private:
     nlohmann::json job_to_json_locked(const RecordingJob& job, bool completed) const;
 
     std::vector<StreamInfo> _streams;
+    std::unique_ptr<std::atomic<int64_t>[]> _last_seen_seq;
+    std::unique_ptr<std::atomic<bool>[]> _has_seen_seq;
     std::string _file_ext = "bin";
     std::string _default_base_dir = "/dev/shm";
     uint32_t _default_frames_per_file = 20;

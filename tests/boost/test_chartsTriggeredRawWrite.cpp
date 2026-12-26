@@ -342,3 +342,56 @@ BOOST_AUTO_TEST_CASE(concurrent_named_jobs_and_beam_slicing) {
     buf0->send_shutdown_signal();
     stage->join();
 }
+
+BOOST_AUTO_TEST_CASE(shared_min_start_seq_aligns_skewed_streams_and_manifest_atomic) {
+    TestHarness h("/direct_tracker/record_test_sync_seq");
+
+    // Advance stream 0 one frame ahead of stream 1 while idle:
+    // stream 0 sees seq=0 and seq=15360; stream 1 only sees seq=0.
+    push_frame(h.buf0.get(), h.next_id0, 0x10, 0, 1000);
+    h.next_id0 = (h.next_id0 + 1) % static_cast<uint32_t>(h.buf0->num_frames);
+    push_frame(h.buf1.get(), h.next_id1, 0x20, 0, 1000);
+    h.next_id1 = (h.next_id1 + 1) % static_cast<uint32_t>(h.buf1->num_frames);
+    push_frame(h.buf0.get(), h.next_id0, 0x11, 15360, 1051);
+    h.next_id0 = (h.next_id0 + 1) % static_cast<uint32_t>(h.buf0->num_frames);
+
+    // Wait for stream 0 worker to consume seq=15360 (buffer drains back to empty)
+    BOOST_REQUIRE(h.buf0->wait_for_empty_frame("producer", static_cast<int>(h.next_id0))
+                  != nullptr);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    // Trigger now: min_start_seq should be 15360 + 1 = 15361, so stream 1's lagging
+    // seq=15360 frame is skipped and BOTH streams begin recording at seq=30720.
+    const fs::path sync_dir = h.root.path / "sync_run";
+    h.stage->trigger({{"job_name", "sync"},
+                      {"out_dir", sync_dir.string()},
+                      {"n_files", 1},
+                      {"num_frames_per_file", 2}});
+
+    // Push lagging seq=15360 on stream 1 only (must be skipped), then aligned pairs seq=30720, 46080.
+    push_frame(h.buf1.get(), h.next_id1, 0x21, 15360, 1051);
+    h.next_id1 = (h.next_id1 + 1) % static_cast<uint32_t>(h.buf1->num_frames);
+    h.push_pair(0xA0, 0xB0, 30720);
+    h.push_pair(0xA1, 0xB1, 46080);
+
+    eventually([&]() { return h.stage->status().at("state").get<std::string>() == "idle"; });
+
+    const auto fb_bytes = read_all_bytes(sync_dir / "formed_beam_chunk0_0000000.bin");
+    const auto bp_bytes = read_all_bytes(sync_dir / "beam_power_chunk0_0000000.bin");
+    int64_t fb_seq0 = 0, bp_seq0 = 0;
+    std::memcpy(&fb_seq0, fb_bytes.data() + 4 + 8, sizeof(fb_seq0));
+    std::memcpy(&bp_seq0, bp_bytes.data() + 4 + 8, sizeof(bp_seq0));
+    BOOST_CHECK_EQUAL(fb_seq0, 30720);
+    BOOST_CHECK_EQUAL(bp_seq0, 30720);
+
+    // Verify beam_selection.json failure prevents job activation (dir occupies manifest path).
+    const fs::path bad_dir = h.root.path / "bad_manifest";
+    fs::create_directories(bad_dir / "beam_selection.json");
+    BOOST_CHECK_THROW(h.stage->trigger({{"job_name", "bad_sel"},
+                                        {"out_dir", bad_dir.string()},
+                                        {"n_files", 1},
+                                        {"beam_ids", std::vector<uint32_t>{0}}}),
+                      std::runtime_error);
+    BOOST_CHECK_EQUAL(h.stage->status().at("state").get<std::string>(), "idle");
+    BOOST_CHECK(h.stage->status().at("active_jobs").empty());
+}
