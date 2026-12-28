@@ -47,6 +47,25 @@ inline double compute_celestial_elevation_deg(double ra_deg, double dec_deg, dou
     return std::asin(sin_alt) * RAD_TO_DEG;
 }
 
+/// Compute astronomical azimuth (degrees, 0=North, 90=East, 180=South, 270=West) for (RA, Dec)
+/// at LST and site latitude, matching `compute_celestial_direction` ENU axes (l=East, m=North).
+inline double compute_celestial_azimuth_deg(double ra_deg, double dec_deg, double lst_hours,
+                                            double lat_deg) {
+    constexpr double DEG_TO_RAD = M_PI / 180.0;
+    constexpr double RAD_TO_DEG = 180.0 / M_PI;
+    constexpr double HOURS_TO_RAD = M_PI / 12.0;
+
+    const double ha_rad = lst_hours * HOURS_TO_RAD - ra_deg * DEG_TO_RAD;
+    const double dec_rad = dec_deg * DEG_TO_RAD;
+    const double lat_rad = lat_deg * DEG_TO_RAD;
+
+    const double east = -std::cos(dec_rad) * std::sin(ha_rad);
+    const double north = std::cos(lat_rad) * std::sin(dec_rad)
+                         - std::sin(lat_rad) * std::cos(dec_rad) * std::cos(ha_rad);
+    const double az = std::fmod(std::atan2(east, north) * RAD_TO_DEG + 360.0, 360.0);
+    return (az >= 360.0) ? 0.0 : az;
+}
+
 /// Resolve canonical 0-based CHARTS subband index from start frequency and channel span.
 inline int resolve_subband_index(double freq_start_hz, int32_t num_local_freq,
                                  double freq_step_hz) {
@@ -90,6 +109,7 @@ struct DirectTrackerPromMetrics {
     kotekan::prometheus::MetricFamily<kotekan::prometheus::Gauge>& beam_ra_degrees;
     kotekan::prometheus::MetricFamily<kotekan::prometheus::Gauge>& beam_dec_degrees;
     kotekan::prometheus::MetricFamily<kotekan::prometheus::Gauge>& beam_elevation_degrees;
+    kotekan::prometheus::MetricFamily<kotekan::prometheus::Gauge>& beam_azimuth_degrees;
     kotekan::prometheus::MetricFamily<kotekan::prometheus::Gauge>& beam_calibrated;
     kotekan::prometheus::Gauge& gains_generation;
     kotekan::prometheus::Gauge& gains_reload_timestamp_seconds;
@@ -120,6 +140,8 @@ private:
             "kotekan_direct_tracker_beam_dec_degrees", "/direct_tracker", {"beam"})),
         beam_elevation_degrees(kotekan::prometheus::Metrics::instance().add_gauge(
             "kotekan_direct_tracker_beam_elevation_degrees", "/direct_tracker", {"beam"})),
+        beam_azimuth_degrees(kotekan::prometheus::Metrics::instance().add_gauge(
+            "kotekan_direct_tracker_beam_azimuth_degrees", "/direct_tracker", {"beam"})),
         beam_calibrated(kotekan::prometheus::Metrics::instance().add_gauge(
             "kotekan_direct_tracker_beam_calibrated", "/direct_tracker", {"beam"})),
         gains_generation(kotekan::prometheus::Metrics::instance().add_gauge(
@@ -163,6 +185,7 @@ inline void publish_direct_tracker_group_metrics(const DirectBeamTrackerConfig& 
             pm.beam_ra_degrees.labels({beam_lbl}).set(nan_v);
             pm.beam_dec_degrees.labels({beam_lbl}).set(nan_v);
             pm.beam_elevation_degrees.labels({beam_lbl}).set(nan_v);
+            pm.beam_azimuth_degrees.labels({beam_lbl}).set(nan_v);
             pm.beam_calibrated.labels({beam_lbl}).set(0.0);
             continue;
         }
@@ -175,17 +198,21 @@ inline void publish_direct_tracker_group_metrics(const DirectBeamTrackerConfig& 
             const double el_deg = compute_celestial_elevation_deg(
                 tgt.celestial.ra_deg, tgt.celestial.dec_deg, lst_hours, cfg.site.lat_deg);
             if (el_deg > 0.0) {
+                const double az_deg = compute_celestial_azimuth_deg(
+                    tgt.celestial.ra_deg, tgt.celestial.dec_deg, lst_hours, cfg.site.lat_deg);
                 pm.beam_tracking_state.labels({beam_lbl})
                     .set(static_cast<double>(BeamTrackingState::CELESTIAL));
                 pm.beam_ra_degrees.labels({beam_lbl}).set(tgt.celestial.ra_deg);
                 pm.beam_dec_degrees.labels({beam_lbl}).set(tgt.celestial.dec_deg);
                 pm.beam_elevation_degrees.labels({beam_lbl}).set(el_deg);
+                pm.beam_azimuth_degrees.labels({beam_lbl}).set(az_deg);
             } else {
                 pm.beam_tracking_state.labels({beam_lbl})
                     .set(static_cast<double>(BeamTrackingState::BELOW_HORIZON));
                 pm.beam_ra_degrees.labels({beam_lbl}).set(nan_v);
                 pm.beam_dec_degrees.labels({beam_lbl}).set(nan_v);
                 pm.beam_elevation_degrees.labels({beam_lbl}).set(nan_v);
+                pm.beam_azimuth_degrees.labels({beam_lbl}).set(nan_v);
             }
         } else if (!tgt.tle_name.empty() || tgt.norad_id > 0) {
             pm.beam_tracking_state.labels({beam_lbl})
@@ -193,12 +220,14 @@ inline void publish_direct_tracker_group_metrics(const DirectBeamTrackerConfig& 
             pm.beam_ra_degrees.labels({beam_lbl}).set(nan_v);
             pm.beam_dec_degrees.labels({beam_lbl}).set(nan_v);
             pm.beam_elevation_degrees.labels({beam_lbl}).set(nan_v);
+            pm.beam_azimuth_degrees.labels({beam_lbl}).set(nan_v);
         } else {
             pm.beam_tracking_state.labels({beam_lbl})
                 .set(static_cast<double>(BeamTrackingState::STATIONARY_LM));
             pm.beam_ra_degrees.labels({beam_lbl}).set(nan_v);
             pm.beam_dec_degrees.labels({beam_lbl}).set(nan_v);
             pm.beam_elevation_degrees.labels({beam_lbl}).set(nan_v);
+            pm.beam_azimuth_degrees.labels({beam_lbl}).set(nan_v);
         }
     }
 }

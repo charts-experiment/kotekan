@@ -226,19 +226,32 @@ int main() {
     require(s_act && std::stod(s_act->value_str) == 12.0, "active_antennas mismatch");
     require(s_msk && std::stod(s_msk->value_str) == 52.0, "masked_antennas mismatch");
 
-    // Beam 0 (celestial above horizon): finite RA/Dec/El, state=1, calibrated=1
+    // Verify cardinal azimuth angles (0=N, 90=E, 180=S, 270=W) at CAREN (-33.421 deg lat)
+    require(std::abs(compute_celestial_azimuth_deg(180.0, 0.0, 12.0, -33.4211146) - 0.0) < 1e-6,
+            "Due north transit azimuth should be 0 deg");
+    require(std::abs(compute_celestial_azimuth_deg(180.0, -60.0, 12.0, -33.4211146) - 180.0) < 1e-6,
+            "Due south transit azimuth should be 180 deg");
+    require(std::abs(compute_celestial_azimuth_deg(270.0, 0.0, 12.0, -33.4211146) - 90.0) < 1e-6,
+            "Due east horizon azimuth should be 90 deg");
+    require(std::abs(compute_celestial_azimuth_deg(90.0, 0.0, 12.0, -33.4211146) - 270.0) < 1e-6,
+            "Due west horizon azimuth should be 270 deg");
+
+    // Beam 0 (celestial above horizon): finite RA/Dec/El/Az, state=1, calibrated=1
     const auto* b0_st = find_sample(exp1, "kotekan_direct_tracker_beam_tracking_state", "beam=\"0\"");
     const auto* b0_ra = find_sample(exp1, "kotekan_direct_tracker_beam_ra_degrees", "beam=\"0\"");
     const auto* b0_dec = find_sample(exp1, "kotekan_direct_tracker_beam_dec_degrees", "beam=\"0\"");
     const auto* b0_el = find_sample(exp1, "kotekan_direct_tracker_beam_elevation_degrees", "beam=\"0\"");
+    const auto* b0_az = find_sample(exp1, "kotekan_direct_tracker_beam_azimuth_degrees", "beam=\"0\"");
     const auto* b0_cal = find_sample(exp1, "kotekan_direct_tracker_beam_calibrated", "beam=\"0\"");
     require(b0_st && std::stod(b0_st->value_str) == 1.0, "beam 0 state != 1");
     require(b0_ra && std::abs(std::stod(b0_ra->value_str) - 128.83588) < 1e-4, "beam 0 RA mismatch");
     require(b0_dec && std::abs(std::stod(b0_dec->value_str) - (-45.17635)) < 1e-4, "beam 0 Dec mismatch");
     require(b0_el && std::stod(b0_el->value_str) > 65.0, "beam 0 elevation mismatch");
+    require(b0_az && std::stod(b0_az->value_str) >= 0.0 && std::stod(b0_az->value_str) < 360.0,
+            "beam 0 azimuth out of [0, 360)");
     require(b0_cal && std::stod(b0_cal->value_str) == 1.0, "beam 0 calibrated != 1");
 
-    // Beams 1 (below horizon=2), 2 (stationary=3), 3 (tle=4), 4 (idle=0): ALL emit NaN for RA/Dec/El
+    // Beams 1 (below horizon=2), 2 (stationary=3), 3 (tle=4), 4 (idle=0): ALL emit NaN for RA/Dec/El/Az
     const std::vector<std::pair<std::string, double>> nan_beams = {
         {"1", 2.0},
         {"2", 3.0},
@@ -251,11 +264,13 @@ int main() {
         const auto* ra = find_sample(exp1, "kotekan_direct_tracker_beam_ra_degrees", filt);
         const auto* dec = find_sample(exp1, "kotekan_direct_tracker_beam_dec_degrees", filt);
         const auto* el = find_sample(exp1, "kotekan_direct_tracker_beam_elevation_degrees", filt);
+        const auto* az = find_sample(exp1, "kotekan_direct_tracker_beam_azimuth_degrees", filt);
         require(st && std::stod(st->value_str) == expected_state,
                 "Unexpected tracking_state for beam " + blbl);
         require(ra && ra->value_str == "NaN", "Expected NaN RA for beam " + blbl);
         require(dec && dec->value_str == "NaN", "Expected NaN Dec for beam " + blbl);
         require(el && el->value_str == "NaN", "Expected NaN elevation for beam " + blbl);
+        require(az && az->value_str == "NaN", "Expected NaN azimuth for beam " + blbl);
     }
 
     // 4. Verify multi-subband metrics exist for both subband="0" and subband="1"
