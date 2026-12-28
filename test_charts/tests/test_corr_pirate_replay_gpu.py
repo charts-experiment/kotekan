@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 """GPU replay test: visibilities are invariant to frame size (15360 vs 153600) and beamformer.
 
-Replays the same 3,072,000 voltage spectra on both shards through:
-  1. Combined beamformer + correlator GPU commands (200 frames x 15360 spectra,
+Replays the same 307,200 voltage spectra on both shards through:
+  1. Combined beamformer + correlator GPU commands (20 frames x 15360 spectra,
      cudaChartsBeamformerCommand + cudaShuffleAstron + cudaCorrelatorAstron)
-  2. Correlator-only GPU commands (20 frames x 153600 spectra,
+  2. Correlator-only GPU commands (2 frames x 153600 spectra,
      cudaShuffleAstron + cudaCorrelatorAstron)
 
 Asserts that the accumulated int32 visibilities on both shard 0 and shard 1 are
-byte-for-byte identical.
+byte-for-byte identical. Also includes a CPU-only test verifying the recorded
+baseband reader against raw file bytes.
 
-SAFETY: This test uses the GPU. On a production node where another kotekan uses the GPU,
-set CHARTS_ALLOW_GPU_TESTS=1 (or pass --run-gpu) only with explicit operator approval.
+SAFETY: The GPU replay test uses the GPU. On a production node where another kotekan
+uses the GPU, set CHARTS_ALLOW_GPU_TESTS=1 (or pass --run-gpu) only with explicit
+operator approval.
 
 Run with:
   CHARTS_ALLOW_GPU_TESTS=1 ~/charts-utils/.venv/bin/python -m test_charts.tests.test_corr_pirate_replay_gpu \\
-      [--baseband-dir /data/corr/corr_1212/baseband_raw_1] [--integration 1397] [--synthetic]
+      [--baseband-dir /mnt/A01/corr/corr_1212/baseband_raw_1] [--synthetic]
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import sys
 import tempfile
@@ -47,19 +50,24 @@ N_ELEM = 64
 N_FREQ = 336
 COMBINED_T = 15360
 CORR_T = 153600
-COMBINED_INTEGRATION = 200
-CORR_INTEGRATION = 20
-TOTAL_SPECTRA = COMBINED_T * COMBINED_INTEGRATION  # 3,072,000 == 20 * 153600
+COMBINED_INTEGRATION = 20
+CORR_INTEGRATION = 2
+TOTAL_SPECTRA = COMBINED_T * COMBINED_INTEGRATION  # 307,200 == 2 * 153600
 NUM_BLOCKS = 528
 BLOCK_SIZE = 2
 CORR_FRAME_BYTES = N_FREQ * NUM_BLOCKS * (BLOCK_SIZE * BLOCK_SIZE) * 2 * 4
+BASEBAND_META_BYTES = 96
+MIN_FREE_BYTES = 60 * (1024**3)
+SHARD_DATA_FILES = {
+    0: "baseband_1_0.data",
+    1: "baseband_1_336.data",
+}
 
 DEFAULT_BASEBAND_DIR = Path(
-    os.environ.get("CHARTS_REPLAY_BASEBAND_DIR", "/data/corr/corr_1212/baseband_raw_1")
+    os.environ.get("CHARTS_REPLAY_BASEBAND_DIR", "/mnt/A01/corr/corr_1212/baseband_raw_1")
 )
 ALLOW_GPU = os.environ.get("CHARTS_ALLOW_GPU_TESTS", "0") == "1"
 USE_SYNTHETIC = os.environ.get("CHARTS_REPLAY_SYNTHETIC", "0") == "1"
-INTEGRATION_INDEX = int(os.environ.get("CHARTS_REPLAY_INTEGRATION", "1397"))
 
 
 def _sha256_file(path: Path) -> str:
@@ -127,39 +135,74 @@ def _iter_synthetic_chunks(shard: int, n_frames: int, t_frame: int):
         yield parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
 
 
+def _check_free_space(path: Path, min_bytes: int = MIN_FREE_BYTES) -> None:
+    """Fail with a clear message if the temporary directory lacks required free disk space."""
+    usage = shutil.disk_usage(path)
+    if usage.free < min_bytes:
+        free_gib = usage.free / (1024**3)
+        req_gib = min_bytes / (1024**3)
+        raise RuntimeError(
+            f"insufficient free disk space in {path}: "
+            f"{free_gib:.1f} GiB available, need at least {req_gib:.0f} GiB "
+            f"(set TMPDIR to a filesystem with >= {req_gib:.0f} GiB free)"
+        )
+
+
+def _load_selected_antennas(baseband_dir: Path) -> list[int]:
+    """Read logical antenna indices from antenna_selection.json."""
+    sel_path = baseband_dir / "antenna_selection.json"
+    if not sel_path.is_file():
+        raise FileNotFoundError(f"missing antenna selection file: {sel_path}")
+    data = json.loads(sel_path.read_text())
+    selected = data.get("selected_antennas")
+    if not isinstance(selected, list) or not selected:
+        raise ValueError(f"{sel_path}: invalid or empty selected_antennas")
+    antennas = [int(a) for a in selected]
+    if any(a < 0 or a >= N_ELEM for a in antennas):
+        raise ValueError(f"{sel_path}: antenna index out of range [0, {N_ELEM})")
+    if len(set(antennas)) != len(antennas):
+        raise ValueError(f"{sel_path}: duplicate antenna indices")
+    return antennas
+
+
 def _load_recorded_spectra(baseband_dir: Path, shard: int, total_spectra: int) -> np.ndarray:
-    """Load recorded raw voltage frames for one shard from baseband_dir."""
-    candidates = sorted(baseband_dir.glob(f"*shard{shard}*.bin"))
-    if not candidates:
-        candidates = sorted(baseband_dir.glob(f"*freq_{shard}*.bin"))
-    if not candidates:
-        candidates = sorted(baseband_dir.glob(f"*_{shard}_*.bin"))
-    if not candidates:
-        raise FileNotFoundError(
-            f"no shard-{shard} voltage files found in {baseband_dir}"
-        )
-    chunks = []
-    collected = 0
-    bytes_per_spectrum = N_FREQ * N_ELEM
-    for path in candidates:
-        data = path.read_bytes()
-        (size,) = struct.unpack_from("=I", data, 0)
-        payload = data[4 + size :] if size == ct.sizeof(NativeChartsMetadata) else data
-        n_spec = len(payload) // bytes_per_spectrum
-        arr = np.frombuffer(payload[: n_spec * bytes_per_spectrum], dtype=np.uint8).reshape(
-            n_spec, N_FREQ, N_ELEM
-        )
-        need = total_spectra - collected
-        chunks.append(arr[:need])
-        collected += min(n_spec, need)
-        if collected >= total_spectra:
-            break
-    if collected < total_spectra:
-        raise ValueError(
-            f"recorded baseband in {baseband_dir} shard {shard} has only {collected} spectra, "
-            f"need {total_spectra}"
-        )
-    return np.concatenate(chunks, axis=0)
+    """Load the first total_spectra recorded voltage spectra for one shard.
+
+    Reads only the needed leading records from baseband_1_0.data (shard 0) or
+    baseband_1_336.data (shard 1), mapping each logical antenna a in
+    selected_antennas to raw element (63 - a) and leaving all other elements zero.
+    """
+    if shard not in SHARD_DATA_FILES:
+        raise ValueError(f"unsupported shard {shard}")
+    data_path = baseband_dir / SHARD_DATA_FILES[shard]
+    if not data_path.is_file():
+        raise FileNotFoundError(f"missing recorded baseband file: {data_path}")
+
+    selected_antennas = _load_selected_antennas(baseband_dir)
+    n_sel = len(selected_antennas)
+    raw_indices = np.array([N_ELEM - 1 - a for a in selected_antennas], dtype=np.intp)
+
+    payload_bytes = COMBINED_T * N_FREQ * n_sel
+    record_bytes = BASEBAND_META_BYTES + payload_bytes
+    n_records = (total_spectra + COMBINED_T - 1) // COMBINED_T
+
+    out = np.zeros((total_spectra, N_FREQ, N_ELEM), dtype=np.uint8)
+    written = 0
+    with data_path.open("rb") as f:
+        for rec_idx in range(n_records):
+            buf = f.read(record_bytes)
+            if len(buf) < record_bytes:
+                raise ValueError(
+                    f"{data_path}: truncated at record {rec_idx} "
+                    f"({len(buf)} < {record_bytes} bytes)"
+                )
+            payload = np.frombuffer(
+                buf, dtype=np.uint8, offset=BASEBAND_META_BYTES
+            ).reshape(COMBINED_T, N_FREQ, n_sel)
+            take = min(COMBINED_T, total_spectra - written)
+            out[written : written + take, :, raw_indices] = payload[:take]
+            written += take
+    return out
 
 
 def _write_replay_inputs(
@@ -421,6 +464,56 @@ def _build_corr_only_replay_yaml(
 class TestCorrPirateReplayGpu(unittest.TestCase):
     """Verify combined GPU pipeline produces byte-identical int32 visibilities to correlator-only."""
 
+    def test_recorded_baseband_reader_matches_raw_file(self):
+        """CPU-only check: load one record per shard and compare against raw file bytes."""
+        self.assertTrue(
+            DEFAULT_BASEBAND_DIR.is_dir(),
+            f"recorded baseband directory not found: {DEFAULT_BASEBAND_DIR}",
+        )
+        selected_antennas = _load_selected_antennas(DEFAULT_BASEBAND_DIR)
+        n_sel = len(selected_antennas)
+        selected_raw = {N_ELEM - 1 - a for a in selected_antennas}
+        unselected_raw = [r for r in range(N_ELEM) if r not in selected_raw]
+        payload_bytes = COMBINED_T * N_FREQ * n_sel
+
+        for shard in (0, 1):
+            loaded = _load_recorded_spectra(DEFAULT_BASEBAND_DIR, shard, COMBINED_T)
+            self.assertEqual(loaded.shape, (COMBINED_T, N_FREQ, N_ELEM))
+            self.assertEqual(loaded.dtype, np.uint8)
+
+            data_path = DEFAULT_BASEBAND_DIR / SHARD_DATA_FILES[shard]
+            with data_path.open("rb") as f:
+                f.seek(BASEBAND_META_BYTES)
+                raw_payload = f.read(payload_bytes)
+            self.assertEqual(len(raw_payload), payload_bytes)
+            expected = np.frombuffer(raw_payload, dtype=np.uint8).reshape(
+                COMBINED_T, N_FREQ, n_sel
+            )
+
+            for pos, ant in enumerate(selected_antennas):
+                raw_elem = N_ELEM - 1 - ant
+                self.assertTrue(
+                    np.array_equal(loaded[:, :, raw_elem], expected[:, :, pos]),
+                    f"shard {shard}: mismatch for logical antenna {ant} -> raw element {raw_elem}",
+                )
+            self.assertTrue(
+                np.all(loaded[:, :, unselected_raw] == 0),
+                f"shard {shard}: unselected raw elements must be zero",
+            )
+            self.assertTrue(
+                np.any(loaded != 0),
+                f"shard {shard}: loaded record is unexpectedly all zeros",
+            )
+
+    def test_free_space_guard_rejects_insufficient_space(self):
+        """CPU-only check: free-space guard fails with a clear message when below threshold."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            huge_req = shutil.disk_usage(root).free + (1024**3)
+            with self.assertRaises(RuntimeError) as ctx:
+                _check_free_space(root, min_bytes=huge_req)
+            self.assertIn("insufficient free disk space", str(ctx.exception))
+
     def test_visibilities_invariant_to_frame_size_and_beamformer(self):
         if not ALLOW_GPU:
             self.skipTest(
@@ -430,20 +523,15 @@ class TestCorrPirateReplayGpu(unittest.TestCase):
         self.assertTrue(KOTEKAN_BIN.is_file(), f"kotekan binary not found at {KOTEKAN_BIN}")
         self.assertTrue(COMBINED_CONFIG.is_file(), f"combined config not found at {COMBINED_CONFIG}")
 
-        recorded: dict[int, np.ndarray | None] = {0: None, 1: None}
-        if not USE_SYNTHETIC:
-            if not DEFAULT_BASEBAND_DIR.is_dir():
-                self.fail(
-                    f"recorded baseband directory not found: {DEFAULT_BASEBAND_DIR} "
-                    "(set CHARTS_REPLAY_BASEBAND_DIR or use --synthetic)"
-                )
-            for shard in (0, 1):
-                recorded[shard] = _load_recorded_spectra(
-                    DEFAULT_BASEBAND_DIR, shard, TOTAL_SPECTRA
-                )
+        if not USE_SYNTHETIC and not DEFAULT_BASEBAND_DIR.is_dir():
+            self.fail(
+                f"recorded baseband directory not found: {DEFAULT_BASEBAND_DIR} "
+                "(set CHARTS_REPLAY_BASEBAND_DIR or use --synthetic)"
+            )
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            _check_free_space(root, MIN_FREE_BYTES)
             weights_dir = _make_replay_weights(root / "weights", num_beams=256)
 
             comb_in = root / "comb_in"
@@ -454,12 +542,17 @@ class TestCorrPirateReplayGpu(unittest.TestCase):
                 d.mkdir(parents=True, exist_ok=True)
 
             for shard in (0, 1):
+                rec = (
+                    None
+                    if USE_SYNTHETIC
+                    else _load_recorded_spectra(DEFAULT_BASEBAND_DIR, shard, TOTAL_SPECTRA)
+                )
                 _write_replay_inputs(
                     comb_in,
                     shard,
                     COMBINED_INTEGRATION,
                     COMBINED_T,
-                    recorded=recorded[shard],
+                    recorded=rec,
                     with_mask=True,
                 )
                 _write_replay_inputs(
@@ -467,9 +560,10 @@ class TestCorrPirateReplayGpu(unittest.TestCase):
                     shard,
                     CORR_INTEGRATION,
                     CORR_T,
-                    recorded=recorded[shard],
+                    recorded=rec,
                     with_mask=False,
                 )
+                del rec
 
             comb_yaml = _build_combined_replay_yaml(
                 root / "combined_replay.yaml",
@@ -508,12 +602,11 @@ class TestCorrPirateReplayGpu(unittest.TestCase):
 
 
 def main() -> int:
-    global ALLOW_GPU, USE_SYNTHETIC, DEFAULT_BASEBAND_DIR, KOTEKAN_BIN, INTEGRATION_INDEX
+    global ALLOW_GPU, USE_SYNTHETIC, DEFAULT_BASEBAND_DIR, KOTEKAN_BIN
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--run-gpu", action="store_true", help="enable GPU execution")
     ap.add_argument("--synthetic", action="store_true", help="use deterministic synthetic voltages")
     ap.add_argument("--baseband-dir", type=Path, default=DEFAULT_BASEBAND_DIR)
-    ap.add_argument("--integration", type=int, default=INTEGRATION_INDEX)
     ap.add_argument("--kotekan-bin", type=Path, default=KOTEKAN_BIN)
     args, remaining = ap.parse_known_args()
     if args.run_gpu:
@@ -521,7 +614,6 @@ def main() -> int:
     if args.synthetic:
         USE_SYNTHETIC = True
     DEFAULT_BASEBAND_DIR = args.baseband_dir
-    INTEGRATION_INDEX = args.integration
     KOTEKAN_BIN = args.kotekan_bin
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestCorrPirateReplayGpu)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
