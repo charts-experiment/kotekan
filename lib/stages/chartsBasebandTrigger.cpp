@@ -137,6 +137,27 @@ uint64_t now_unix_ns() {
             .count());
 }
 
+uint64_t directory_bytes_used(const std::string& dir) {
+    uint64_t total = 0;
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec) || ec) {
+        return 0;
+    }
+    for (std::filesystem::recursive_directory_iterator it(
+             dir, std::filesystem::directory_options::skip_permission_denied, ec),
+         end;
+         !ec && it != end; it.increment(ec)) {
+        std::error_code st_ec;
+        if (it->is_regular_file(st_ec) && !st_ec) {
+            const uint64_t sz = it->file_size(st_ec);
+            if (!st_ec) {
+                total += sz;
+            }
+        }
+    }
+    return total;
+}
+
 } // namespace
 
 // =============================================================================
@@ -411,77 +432,9 @@ BasebandHostRingBuffer::dump_selected_window(const std::string& out_dir,
         return res;
     }
 
-    // Phase 2: Extract selected beams into host staging memory INTERLEAVED ACROSS SUBBANDS
-    // OLDEST-FRAME-FIRST before any disk I/O so subband 1 can never be overwritten while
-    // subband 0 writes to disk!
-    struct StagedFrame {
-        FrameMeta meta;
-        std::vector<uint8_t> payload;
-    };
-    std::vector<std::vector<StagedFrame>> staged(n_sb);
-    for (std::size_t sb = 0; sb < n_sb; ++sb) {
-        staged[sb].reserve(common_seqs.size());
-    }
-
-    std::vector<StagedFrame> per_seq_frames(n_sb);
-    for (int64_t seq : common_seqs) {
-        bool all_copied = true;
-        for (std::size_t sb = 0; sb < n_sb; ++sb) {
-            const auto& sr = *_subbands[sb];
-            const std::size_t sidx = sb_seq_to_slot[sb][seq];
-            const Slot& slot = sr.slots[sidx];
-            const uint8_t* src = sr.storage.data() + sidx * _frame_bytes;
-
-            FrameMeta copied_meta{};
-            bool copied_ok = false;
-            for (int attempt = 0; attempt < 2; ++attempt) {
-                const uint64_t g1 = slot.gen.load(std::memory_order_acquire);
-                if ((g1 & 1ULL) != 0ULL || g1 == 0ULL) {
-                    res.torn_retries++;
-                    continue;
-                }
-                copied_meta = slot.meta;
-                extract_beam_columns(src, _frame_bytes, _max_beams, _sample_bytes, beam_ids,
-                                     per_seq_frames[sb].payload);
-                std::atomic_thread_fence(std::memory_order_acquire);
-                const uint64_t g2 = slot.gen.load(std::memory_order_acquire);
-                if (g1 == g2 && copied_meta.fpga_seq_num == seq) {
-                    per_seq_frames[sb].meta = copied_meta;
-                    copied_ok = true;
-                    break;
-                }
-                res.torn_retries++;
-            }
-            if (!copied_ok) {
-                all_copied = false;
-                break;
-            }
-        }
-        if (all_copied) {
-            for (std::size_t sb = 0; sb < n_sb; ++sb) {
-                staged[sb].push_back(std::move(per_seq_frames[sb]));
-            }
-        }
-    }
-
-    if (staged[0].empty()) {
-        res.error = "All candidate ring buffer frames were overwritten during seqlock staging";
-        return res;
-    }
-
-    // Record exact actual sequence/time coverage (end of last frame!) and truncation flag
-    const FrameMeta& first_meta = staged[0].front().meta;
-    const FrameMeta& last_meta = staged[0].back().meta;
-    res.actual_seq_start = first_meta.fpga_seq_num;
-    res.actual_seq_end = last_meta.fpga_seq_num + _samples_per_data_set;
-    res.actual_time_start_us = first_meta.time0_fpga_us;
-    res.actual_time_end_us =
-        last_meta.time0_fpga_us
-        + static_cast<uint64_t>(
-            std::llround(static_cast<double>(_samples_per_data_set) * _sample_period_s * 1.0e6));
-    res.truncated = (res.actual_seq_start > seq_start);
-
-    // Phase 3: Write staged frames to disk with fsync and full cleanup on any I/O error
+    // Phase 2 & 3 (bounded-memory streaming): extract and write selected beams in oldest-first
+    // chunks interleaved across all subbands so peak heap stays < ~0.5 GiB (instead of buffering
+    // multi-GiB high-DM sweeps in RAM) while advancing all subbands together ahead of overwrite.
     std::error_code ec;
     std::filesystem::create_directories(out_dir, ec);
     if (ec) {
@@ -489,10 +442,17 @@ BasebandHostRingBuffer::dump_selected_window(const std::string& out_dir,
         return res;
     }
 
-    auto cleanup_on_failure = [&](int& open_fd) {
-        if (open_fd >= 0) {
-            ::close(open_fd);
-            open_fd = -1;
+    std::vector<int> open_fds(n_sb, -1);
+    std::vector<uint32_t> file_nums(n_sb, 0);
+    std::vector<uint32_t> frames_in_file(n_sb, 0);
+    std::vector<std::string> cur_paths(n_sb);
+
+    auto cleanup_on_failure = [&]() {
+        for (int& fd : open_fds) {
+            if (fd >= 0) {
+                ::close(fd);
+                fd = -1;
+            }
         }
         std::error_code rm_ec;
         std::filesystem::remove_all(out_dir, rm_ec);
@@ -501,6 +461,22 @@ BasebandHostRingBuffer::dump_selected_window(const std::string& out_dir,
         res.total_bytes = 0;
         res.frames_written_per_subband.assign(n_sb, 0);
         res.files_written_per_subband.assign(n_sb, 0);
+    };
+
+    auto sync_and_close_sb = [&](std::size_t sb) -> bool {
+        if (open_fds[sb] < 0) {
+            return true;
+        }
+        const int sync_rc = ::fsync(open_fds[sb]);
+        const int saved_errno = errno;
+        ::close(open_fds[sb]);
+        open_fds[sb] = -1;
+        if (sync_rc != 0) {
+            res.error =
+                fmt::format("fsync error on {:s}: {:s}", cur_paths[sb], strerror(saved_errno));
+            return false;
+        }
+        return true;
     };
 
     json sel_manifest = {
@@ -515,77 +491,148 @@ BasebandHostRingBuffer::dump_selected_window(const std::string& out_dir,
         sel_manifest["stream_max_beams"].push_back(_max_beams);
         sel_manifest["stream_sample_bytes"].push_back(_sample_bytes);
     }
-    int dummy_fd = -1;
     if (!write_json_atomic(std::filesystem::path(out_dir) / "beam_selection.json", sel_manifest)) {
         res.error = "Failed to write beam_selection.json";
-        cleanup_on_failure(dummy_fd);
+        cleanup_on_failure();
         return res;
     }
 
     const uint32_t fpf = std::max<uint32_t>(1, frames_per_file);
+    const std::size_t chunk_cap = std::max<std::size_t>(1, std::min<std::size_t>(fpf, 32U));
     res.frames_written_per_subband.assign(n_sb, 0);
     res.files_written_per_subband.assign(n_sb, 0);
 
+    struct StagedFrame {
+        FrameMeta meta;
+        std::vector<uint8_t> payload;
+    };
+    std::vector<std::vector<StagedFrame>> chunk_staged(n_sb);
     for (std::size_t sb = 0; sb < n_sb; ++sb) {
-        int fd = -1;
-        uint32_t file_num = 0;
-        uint32_t frames_in_file = 0;
-        std::string cur_path;
+        chunk_staged[sb].reserve(chunk_cap);
+    }
+    std::vector<StagedFrame> per_seq_frames(n_sb);
 
-        auto sync_and_close_cur = [&]() -> bool {
-            if (fd < 0) {
-                return true;
-            }
-            const int sync_rc = ::fsync(fd);
-            const int saved_errno = errno;
-            ::close(fd);
-            fd = -1;
-            if (sync_rc != 0) {
-                res.error = fmt::format("fsync error on {:s}: {:s}", cur_path, strerror(saved_errno));
-                return false;
-            }
-            return true;
-        };
+    bool have_written = false;
+    FrameMeta first_meta{};
+    FrameMeta last_meta{};
 
-        for (const auto& sf : staged[sb]) {
-            if (fd < 0) {
-                cur_path = fmt::format("{:s}/formed_beam_chunk{:d}_{:07d}.bin", out_dir,
-                                       subband_ids[sb], file_num);
-                fd = ::open(cur_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0664);
-                if (fd < 0) {
-                    res.error = fmt::format("Failed to open {:s}: {:s}", cur_path, strerror(errno));
-                    cleanup_on_failure(fd);
-                    return res;
+    for (std::size_t offset = 0; offset < common_seqs.size(); offset += chunk_cap) {
+        const std::size_t end_idx = std::min(common_seqs.size(), offset + chunk_cap);
+        for (std::size_t sb = 0; sb < n_sb; ++sb) {
+            chunk_staged[sb].clear();
+        }
+
+        // Stage one bounded chunk interleaved across subbands (oldest-frame-first)
+        for (std::size_t ci = offset; ci < end_idx; ++ci) {
+            const int64_t seq = common_seqs[ci];
+            bool all_copied = true;
+            for (std::size_t sb = 0; sb < n_sb; ++sb) {
+                const auto& sr = *_subbands[sb];
+                const std::size_t sidx = sb_seq_to_slot[sb][seq];
+                const Slot& slot = sr.slots[sidx];
+                const uint8_t* src = sr.storage.data() + sidx * _frame_bytes;
+
+                FrameMeta copied_meta{};
+                bool copied_ok = false;
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    const uint64_t g1 = slot.gen.load(std::memory_order_acquire);
+                    if ((g1 & 1ULL) != 0ULL || g1 == 0ULL) {
+                        res.torn_retries++;
+                        continue;
+                    }
+                    copied_meta = slot.meta;
+                    extract_beam_columns(src, _frame_bytes, _max_beams, _sample_bytes, beam_ids,
+                                         per_seq_frames[sb].payload);
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    const uint64_t g2 = slot.gen.load(std::memory_order_acquire);
+                    if (g1 == g2 && copied_meta.fpga_seq_num == seq) {
+                        per_seq_frames[sb].meta = copied_meta;
+                        copied_ok = true;
+                        break;
+                    }
+                    res.torn_retries++;
                 }
-                frames_in_file = 0;
-                res.files.push_back(std::filesystem::path(cur_path).filename().string());
-                res.files_written_per_subband[sb]++;
-            }
-
-            const auto hdr = pack_compact_header(sf.meta);
-            if (!write_all_fd(fd, hdr.data(), hdr.size())
-                || !write_all_fd(fd, sf.payload.data(), sf.payload.size())) {
-                res.error = fmt::format("Write error on {:s}: {:s}", cur_path, strerror(errno));
-                cleanup_on_failure(fd);
-                return res;
-            }
-            res.total_bytes += hdr.size() + sf.payload.size();
-            res.frames_written_per_subband[sb]++;
-            frames_in_file++;
-
-            if (frames_in_file >= fpf) {
-                if (!sync_and_close_cur()) {
-                    cleanup_on_failure(fd);
-                    return res;
+                if (!copied_ok) {
+                    all_copied = false;
+                    break;
                 }
-                file_num++;
+            }
+            if (all_copied) {
+                if (!have_written) {
+                    first_meta = per_seq_frames[0].meta;
+                    have_written = true;
+                }
+                last_meta = per_seq_frames[0].meta;
+                for (std::size_t sb = 0; sb < n_sb; ++sb) {
+                    chunk_staged[sb].push_back(std::move(per_seq_frames[sb]));
+                }
             }
         }
-        if (!sync_and_close_cur()) {
-            cleanup_on_failure(fd);
+
+        // Flush this bounded chunk to disk before staging the next chunk
+        for (std::size_t sb = 0; sb < n_sb; ++sb) {
+            for (const auto& sf : chunk_staged[sb]) {
+                if (open_fds[sb] < 0) {
+                    cur_paths[sb] = fmt::format("{:s}/formed_beam_chunk{:d}_{:07d}.bin", out_dir,
+                                                subband_ids[sb], file_nums[sb]);
+                    open_fds[sb] =
+                        ::open(cur_paths[sb].c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0664);
+                    if (open_fds[sb] < 0) {
+                        res.error = fmt::format("Failed to open {:s}: {:s}", cur_paths[sb],
+                                                strerror(errno));
+                        cleanup_on_failure();
+                        return res;
+                    }
+                    frames_in_file[sb] = 0;
+                    res.files.push_back(std::filesystem::path(cur_paths[sb]).filename().string());
+                    res.files_written_per_subband[sb]++;
+                }
+
+                const auto hdr = pack_compact_header(sf.meta);
+                if (!write_all_fd(open_fds[sb], hdr.data(), hdr.size())
+                    || !write_all_fd(open_fds[sb], sf.payload.data(), sf.payload.size())) {
+                    res.error = fmt::format("Write error on {:s}: {:s}", cur_paths[sb],
+                                            strerror(errno));
+                    cleanup_on_failure();
+                    return res;
+                }
+                res.total_bytes += hdr.size() + sf.payload.size();
+                res.frames_written_per_subband[sb]++;
+                frames_in_file[sb]++;
+
+                if (frames_in_file[sb] >= fpf) {
+                    if (!sync_and_close_sb(sb)) {
+                        cleanup_on_failure();
+                        return res;
+                    }
+                    file_nums[sb]++;
+                }
+            }
+        }
+    }
+
+    for (std::size_t sb = 0; sb < n_sb; ++sb) {
+        if (!sync_and_close_sb(sb)) {
+            cleanup_on_failure();
             return res;
         }
     }
+
+    if (!have_written) {
+        res.error = "All candidate ring buffer frames were overwritten during seqlock staging";
+        cleanup_on_failure();
+        return res;
+    }
+
+    // Record exact actual sequence/time coverage (end of last frame!) and truncation flag
+    res.actual_seq_start = first_meta.fpga_seq_num;
+    res.actual_seq_end = last_meta.fpga_seq_num + _samples_per_data_set;
+    res.actual_time_start_us = first_meta.time0_fpga_us;
+    res.actual_time_end_us =
+        last_meta.time0_fpga_us
+        + static_cast<uint64_t>(
+            std::llround(static_cast<double>(_samples_per_data_set) * _sample_period_s * 1.0e6));
+    res.truncated = (res.actual_seq_start > seq_start);
 
     uint32_t total_frames = 0;
     for (uint32_t c : res.frames_written_per_subband) {
@@ -657,6 +704,7 @@ chartsBasebandTrigger::chartsBasebandTrigger(Config& config, const std::string& 
     _pre_margin_s = std::max(0.05, config.get_default<double>(unique_name, "pre_margin_s", 0.35));
     _post_margin_s = std::max(0.05, config.get_default<double>(unique_name, "post_margin_s", 0.35));
     _min_free_disk_gb = std::max(1.0, config.get_default<double>(unique_name, "min_free_disk_gb", 25.0));
+    _max_dump_dir_gib = std::max(0.0, config.get_default<double>(unique_name, "max_dump_dir_gib", 40.0));
     _max_dumps_per_hour = static_cast<uint32_t>(
         std::max(1, config.get_default<int>(unique_name, "max_dumps_per_hour", 12)));
     _max_total_dumps = static_cast<uint32_t>(
@@ -1189,7 +1237,7 @@ void chartsBasebandTrigger::dump_worker_loop() {
 
 std::string chartsBasebandTrigger::resolve_dump_root(uint64_t est_bytes,
                                                      std::string& chosen_tier) const {
-    auto has_space = [&](const std::string& dir) -> bool {
+    auto has_space = [&](const std::string& dir, double dir_cap_gib) -> bool {
         if (dir.empty()) {
             return false;
         }
@@ -1204,14 +1252,25 @@ std::string chartsBasebandTrigger::resolve_dump_root(uint64_t est_bytes,
         }
         const uint64_t reserve =
             static_cast<uint64_t>(_min_free_disk_gb * 1024.0 * 1024.0 * 1024.0);
-        return sp.available > (reserve + est_bytes);
+        if (sp.available <= (reserve + est_bytes)) {
+            return false;
+        }
+        if (dir_cap_gib > 0.0) {
+            const uint64_t cap_bytes =
+                static_cast<uint64_t>(dir_cap_gib * 1024.0 * 1024.0 * 1024.0);
+            const uint64_t used_bytes = directory_bytes_used(dir);
+            if (used_bytes + est_bytes > cap_bytes) {
+                return false;
+            }
+        }
+        return true;
     };
 
-    if (has_space(_dump_directory)) {
+    if (has_space(_dump_directory, _max_dump_dir_gib)) {
         chosen_tier = "primary";
         return _dump_directory;
     }
-    if (has_space(_fallback_dump_directory)) {
+    if (has_space(_fallback_dump_directory, 0.0)) {
         chosen_tier = "held_raw_fallback";
         return _fallback_dump_directory;
     }
@@ -1465,6 +1524,7 @@ json chartsBasebandTrigger::status() const {
         {"dump_directory", _dump_directory},
         {"fallback_dump_directory", _fallback_dump_directory},
         {"min_free_disk_gb", _min_free_disk_gb},
+        {"max_dump_dir_gib", _max_dump_dir_gib},
         {"max_dumps_per_hour", _max_dumps_per_hour},
         {"max_total_dumps", _max_total_dumps},
         {"manual_trigger_cooldown_s", _manual_cooldown_s},
@@ -1607,6 +1667,9 @@ json chartsBasebandTrigger::set_thresholds(const json& req) {
     }
     if (req.contains("min_free_disk_gb")) {
         _min_free_disk_gb = std::max(1.0, req["min_free_disk_gb"].get<double>());
+    }
+    if (req.contains("max_dump_dir_gib")) {
+        _max_dump_dir_gib = std::max(0.0, req["max_dump_dir_gib"].get<double>());
     }
     if (req.value("reset_quota", false)) {
         _total_auto_dumps = 0;

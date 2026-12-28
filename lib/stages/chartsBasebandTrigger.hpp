@@ -236,6 +236,7 @@ private:
     double _pre_margin_s = 0.35;
     double _post_margin_s = 0.35;
     double _min_free_disk_gb = 25.0;
+    double _max_dump_dir_gib = 40.0;
     uint32_t _max_dumps_per_hour = 12;
     uint32_t _max_total_dumps = 200;
     double _manual_cooldown_s = 5.0;

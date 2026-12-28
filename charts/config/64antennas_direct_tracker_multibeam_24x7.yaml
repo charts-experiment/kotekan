@@ -507,7 +507,8 @@ closed_loop_baseband_trigger:
     post_margin_s: 0.35
     max_dumps_per_hour: 12
     max_total_dumps: 200
-    min_free_disk_gb: 25.0
+    min_free_disk_gb: 64.0
+    max_dump_dir_gib: 40.0
     auto_dump_enabled: true
     dump_directory: /dev/shm/charts_campaign/transient_dumps
     fallback_dump_directory: /data/charts_campaign/held_raw/baseband_triggers
