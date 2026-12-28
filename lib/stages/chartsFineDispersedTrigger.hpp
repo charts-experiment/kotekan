@@ -583,10 +583,14 @@ private:
         auto& bs = _beam_states[b];
         bs.spec = spec;
 
-        // Build DM trial list
+        // Build DM trial list (cap explicit REST list to 64 trials to bound memory & RT latency)
+        static constexpr std::size_t kMaxDmTrialsPerBeam = 64U;
         bs.dm_trials.clear();
         if (!spec.dm_trials.empty()) {
             for (double d : spec.dm_trials) {
+                if (bs.dm_trials.size() >= kMaxDmTrialsPerBeam) {
+                    break;
+                }
                 if (std::isfinite(d) && d > 0.0 && d <= 1050.0) {
                     bs.dm_trials.push_back(d);
                 }

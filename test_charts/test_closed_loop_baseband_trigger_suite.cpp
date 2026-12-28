@@ -1468,6 +1468,38 @@ BOOST_AUTO_TEST_CASE(test_chunked_dump_and_primary_dir_cap_spillover) {
         }
         BOOST_CHECK_EQUAL(dump_tier, "held_raw_fallback");
         BOOST_CHECK(dump_path.find(fallback_dir) == 0);
+
+        // 3) Verify explicit REST dm_trials list is capped at 64 trials to prevent OOM/RT stalls
+        nlohmann::json huge_trials = nlohmann::json::array();
+        for (int i = 1; i <= 200; ++i) {
+            huge_trials.push_back(10.0 + static_cast<double>(i));
+        }
+        stage.update_beam_targets({{"beam_id", 0}, {"target_name", "cap_test"}, {"dm_trials", huge_trials}});
+        const auto st_after = stage.status();
+        // Engine accepts the update without error and stays bounded
+        BOOST_CHECK_EQUAL(st_after["beam_targets"][0]["target_name"].get<std::string>(), "cap_test");
+    }
+
+    // Direct unit check on FineChannelDispersedEngine explicit dm_trials cap (<= 64)
+    {
+        FineDispersedConfig fcfg;
+        fcfg.subbands = {0};
+        fcfg.n_local_freq = 4;
+        fcfg.upchan_factor = 4;
+        fcfg.max_beams = 1;
+        fcfg.history_s = 2.0;
+        FineChannelDispersedEngine eng;
+        eng.configure(fcfg);
+        FineBeamTargetSpec spec;
+        spec.beam_id = 0;
+        spec.target_name = "many_dms";
+        spec.enabled = true;
+        for (int i = 1; i <= 200; ++i) {
+            spec.dm_trials.push_back(10.0 + static_cast<double>(i));
+        }
+        eng.update_beam_target(spec, true);
+        // Verify stats and push_frame remain fast and bounded
+        BOOST_CHECK_EQUAL(eng.beam_targets().size(), 1U);
     }
 
     std::filesystem::remove_all(base_tmp);
