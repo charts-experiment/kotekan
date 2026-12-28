@@ -24,12 +24,12 @@ from __future__ import annotations
 
 import argparse
 import ctypes as ct
-import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -44,6 +44,7 @@ from test_charts.sim.pipeline import execute_kotekan  # noqa: E402
 
 COMBINED_CONFIG = REPO / "charts" / "config" / "64antennas_corr_beamform_pirate.yaml"
 CORR_CONFIG = REPO / "charts" / "config" / "64antennas_corr_triggered_baseband.yaml"
+BUILD_WEIGHTS_SCRIPT = REPO / "charts" / "scripts" / "build_beamformer_weights.py"
 KOTEKAN_BIN = REPO / "build" / "kotekan" / "kotekan"
 
 N_ELEM = 64
@@ -70,41 +71,29 @@ ALLOW_GPU = os.environ.get("CHARTS_ALLOW_GPU_TESTS", "0") == "1"
 USE_SYNTHETIC = os.environ.get("CHARTS_REPLAY_SYNTHETIC", "0") == "1"
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
-
-
 def _make_replay_weights(weights_dir: Path, num_beams: int = 256) -> Path:
-    """Create valid deterministic complex64 weights for cudaChartsBeamformerCommand."""
+    """Create valid deterministic weights and descriptors via build_beamformer_weights.py."""
     weights_dir.mkdir(parents=True, exist_ok=True)
-    angles = np.linspace(0.0, 2.0 * np.pi, num_beams, endpoint=False)
-    radii = np.linspace(0.05, 0.45, num_beams)
-    directions = [[round(float(r * np.cos(a)), 6), round(float(r * np.sin(a)), 6)]
-                  for r, a in zip(radii, angles)]
-    dir_path = weights_dir / "directions.json"
-    dir_path.write_text(json.dumps({"directions": directions}, indent=2) + "\n")
-    dir_sha = _sha256_file(dir_path)
-
-    # Shape [num_beams, 10752, 64] complex64; unit real weight on element 0 keeps memory simple.
-    w = np.zeros((num_beams, 10752, N_ELEM), dtype=np.complex64)
-    w[:, :, 0] = 1.0 + 0.0j
-    for shard in (0, 1):
-        npy_path = weights_dir / f"weights_fine_shard{shard}.npy"
-        np.save(npy_path, w)
-        desc = {
-            "format": "charts_beamformer_weights",
-            "mode": "fine",
-            "shard": shard,
-            "shape": [num_beams, 10752, N_ELEM],
-            "beams": {"defined": num_beams},
-            "inputs": {"directions": str(dir_path), "directions_sha256": dir_sha},
-        }
-        (weights_dir / f"weights_fine_shard{shard}.json").write_text(
-            json.dumps(desc, indent=2) + "\n"
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(BUILD_WEIGHTS_SCRIPT),
+            "build",
+            "--num-beams",
+            str(num_beams),
+            "--pad-zero-beams",
+            "--output-dir",
+            str(weights_dir),
+        ],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"build_beamformer_weights.py failed (rc={res.returncode}):\n"
+            f"{res.stdout}\n{res.stderr}"
         )
     return weights_dir
 
