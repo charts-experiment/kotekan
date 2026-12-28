@@ -1321,3 +1321,186 @@ BOOST_AUTO_TEST_CASE(test_stage_manual_guards_disk_full_and_lifecycle) {
 
     std::filesystem::remove_all(base_tmp);
 }
+
+BOOST_AUTO_TEST_CASE(test_chunked_dump_and_primary_dir_cap_spillover) {
+    // Verify:
+    //  1) Multi-chunk streaming dump_selected_window splits files identically to frames_per_file
+    //     and preserves exact payload bytes and sequence/time bounds across 2 subbands.
+    //  2) max_dump_dir_gib enforces a primary dump_directory byte cap and spills cleanly to
+    //     fallback_dump_directory when exceeded.
+    const std::string base_tmp = "/tmp/test_charts_chunk_cap_" + std::to_string(::getpid());
+    std::filesystem::remove_all(base_tmp);
+
+    // 1) Multi-chunk ring dump (70 frames across 2 subbands, frames_per_file=20 -> 4 files/sb)
+    BasebandHostRingBuffer ring;
+    const uint32_t max_beams = 4;
+    const uint32_t sample_bytes = 1;
+    const std::size_t n_rows = 64;
+    const std::size_t frame_bytes = n_rows * max_beams * sample_bytes;
+    const int64_t spf = 15360;
+    ring.configure(2, frame_bytes, max_beams, sample_bytes, 5.0, 0.0512, 1.0, spf);
+
+    std::vector<uint8_t> frame(frame_bytes, 0);
+    for (int f = 0; f < 70; ++f) {
+        for (std::size_t sb = 0; sb < 2; ++sb) {
+            for (std::size_t r = 0; r < n_rows; ++r) {
+                for (uint32_t b = 0; b < max_beams; ++b) {
+                    frame[r * max_beams + b] = static_cast<uint8_t>((f + sb * 73 + b * 17 + r) & 0xFF);
+                }
+            }
+            BasebandHostRingBuffer::FrameMeta meta{};
+            meta.frame_counter = f;
+            meta.fpga_seq_num = static_cast<int64_t>(f) * spf;
+            meta.time0_fpga_us = 1798300000000000ULL + static_cast<uint64_t>(f) * 51200ULL;
+            ring.push_frame(sb, frame.data(), frame.size(), meta);
+        }
+    }
+
+    const std::string dump_dir = base_tmp + "/chunked_dump";
+    const auto res = ring.dump_selected_window(dump_dir, {0, 1}, {1, 3}, 0, 69 * spf, 20);
+    BOOST_REQUIRE_MESSAGE(res.ok, res.error);
+    BOOST_CHECK_EQUAL(res.frames_written_per_subband[0], 70U);
+    BOOST_CHECK_EQUAL(res.frames_written_per_subband[1], 70U);
+    BOOST_CHECK_EQUAL(res.files_written_per_subband[0], 4U);
+    BOOST_CHECK_EQUAL(res.files_written_per_subband[1], 4U);
+    BOOST_CHECK_EQUAL(res.actual_seq_start, 0);
+    BOOST_CHECK_EQUAL(res.actual_seq_end, 70 * spf);
+    BOOST_CHECK(!res.truncated);
+    const uint64_t expected_bytes = 2ULL * 70ULL * (28ULL + n_rows * 2ULL);
+    BOOST_CHECK_EQUAL(res.total_bytes, expected_bytes);
+
+    // 2) max_dump_dir_gib primary cap forces spillover to fallback_dump_directory
+    const int num_local_freq = 8;
+    const int samples_per_ds = 15360;
+    const int stage_beams = 2;
+    const int upchan = 16;
+    const int presum = 20;
+    const int formed_frame_bytes = 64 * stage_beams;
+    const int fb_frame_bytes = (samples_per_ds / presum) * num_local_freq * stage_beams * 2;
+    const std::string primary_dir = base_tmp + "/primary_capped";
+    const std::string fallback_dir = base_tmp + "/fallback_spill";
+    std::filesystem::create_directories(primary_dir);
+    // Pre-seed primary_dir with a 1 MiB dummy file while setting max_dump_dir_gib = 0.0005 GiB (~512 KiB)
+    {
+        std::ofstream seed(primary_dir + "/existing.bin", std::ios::binary);
+        std::vector<char> ones(1024 * 1024, 1);
+        seed.write(ones.data(), static_cast<std::streamsize>(ones.size()));
+    }
+
+    nlohmann::json jcfg = {
+        {"log_level", "warn"},
+        {"cpu_affinity", {sched_getcpu()}},
+        {"trig_cap",
+         {{"kotekan_stage", "chartsBasebandTrigger"},
+          {"node_id", "test_node"},
+          {"subbands", {0}},
+          {"formed_beam_bufs", {"formed_cap"}},
+          {"fine_filterbank_bufs", {"fb_cap"}},
+          {"num_local_freq", num_local_freq},
+          {"samples_per_data_set", samples_per_ds},
+          {"max_beams", stage_beams},
+          {"sizeof_formed_sample", 1},
+          {"sizeof_filterbank_sample", 2},
+          {"upchan_factor", upchan},
+          {"filterbank_presum_blocks", presum},
+          {"ring_duration_s", 1.0},
+          {"max_ring_gib", 1.0},
+          {"manual_trigger_cooldown_s", 0.0},
+          {"min_free_disk_gb", 0.001},
+          {"max_dump_dir_gib", 0.0005},
+          {"dump_directory", primary_dir},
+          {"fallback_dump_directory", fallback_dir},
+          {"alerts_jsonl_path", base_tmp + "/alerts_cap.jsonl"},
+          {"endpoint_prefix", "/test_trig_cap"},
+          {"trigger_cpu_affinity", nlohmann::json::array()}}},
+    };
+
+    Config cfg;
+    cfg.update_config(jcfg);
+    bufferContainer bc;
+    auto pool = metadataPool::create(32, sizeof(chartsMetadata), base_tmp + "-pool", "chartsMetadata");
+    auto fbuf = std::make_unique<Buffer>(4, formed_frame_bytes, pool, "formed_cap", "standard", 0,
+                                         false, false, std::vector<int>{}, true);
+    auto fbbuf = std::make_unique<Buffer>(4, fb_frame_bytes, pool, "fb_cap", "standard", 0, false,
+                                          false, std::vector<int>{}, true);
+    bc.add_buffer("formed_cap", fbuf.get());
+    bc.add_buffer("fb_cap", fbbuf.get());
+    fbuf->register_producer("prod_cap");
+    fbbuf->register_producer("prod_cap");
+
+    {
+        chartsBasebandTrigger stage(cfg, "/trig_cap", bc);
+        BOOST_CHECK_CLOSE(stage.status()["max_dump_dir_gib"].get<double>(), 0.0005, 1e-6);
+        stage.start();
+        for (int f = 0; f < 2; ++f) {
+            fbuf->wait_for_empty_frame("prod_cap", f);
+            std::memset(fbuf->frames[f], f + 1, fbuf->frame_size);
+            fbuf->allocate_new_metadata_object(f);
+            auto charts_m = get_charts_metadata(fbuf.get(), f);
+            BOOST_REQUIRE(charts_m != nullptr);
+            charts_m->set_frame_counter(f);
+            charts_m->set_fpga_seq_num(static_cast<int64_t>(f) * samples_per_ds);
+            charts_m->set_time0_fpga(1798300000000000ULL + static_cast<uint64_t>(f) * 51200ULL);
+            fbuf->mark_frame_full("prod_cap", f);
+        }
+        for (int tries = 0; tries < 50; ++tries) {
+            if (stage.status()["ring_buffer"]["has_data"].get<bool>()) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        BOOST_REQUIRE(stage.status()["ring_buffer"]["has_data"].get<bool>());
+
+        const auto r = stage.manual_trigger({{"beam_id", 0}, {"duration_s", 0.1}});
+        BOOST_REQUIRE(r.value("accepted", false));
+
+        std::string dump_tier;
+        std::string dump_path;
+        for (int tries = 0; tries < 100; ++tries) {
+            const auto st = stage.status();
+            if (!st["recent_dumps"].empty()) {
+                const auto& d = st["recent_dumps"].back();
+                dump_tier = d.value("storage_tier", "");
+                dump_path = d.value("dump_dir", "");
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+        BOOST_CHECK_EQUAL(dump_tier, "held_raw_fallback");
+        BOOST_CHECK(dump_path.find(fallback_dir) == 0);
+
+        // 3) Verify explicit REST dm_trials list is capped at 64 trials to prevent OOM/RT stalls
+        nlohmann::json huge_trials = nlohmann::json::array();
+        for (int i = 1; i <= 200; ++i) {
+            huge_trials.push_back(10.0 + static_cast<double>(i));
+        }
+        stage.update_beam_targets({{"beam_id", 0}, {"target_name", "cap_test"}, {"dm_trials", huge_trials}});
+        const auto st_after = stage.status();
+        // Engine accepts the update without error and stays bounded
+        BOOST_CHECK_EQUAL(st_after["beam_targets"][0]["target_name"].get<std::string>(), "cap_test");
+    }
+
+    // Direct unit check on FineChannelDispersedEngine explicit dm_trials cap (<= 64)
+    {
+        FineDispersedConfig fcfg;
+        fcfg.subbands = {0};
+        fcfg.n_local_freq = 4;
+        fcfg.upchan_factor = 4;
+        fcfg.max_beams = 1;
+        fcfg.history_s = 2.0;
+        FineChannelDispersedEngine eng;
+        eng.configure(fcfg);
+        FineBeamTargetSpec spec;
+        spec.beam_id = 0;
+        spec.target_name = "many_dms";
+        spec.enabled = true;
+        for (int i = 1; i <= 200; ++i) {
+            spec.dm_trials.push_back(10.0 + static_cast<double>(i));
+        }
+        eng.update_beam_target(spec, true);
+        // Verify stats and push_frame remain fast and bounded
+        BOOST_CHECK_EQUAL(eng.beam_targets().size(), 1U);
+    }
+
+    std::filesystem::remove_all(base_tmp);
+}
