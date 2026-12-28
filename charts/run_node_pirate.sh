@@ -19,7 +19,7 @@
 #
 # Run it as your user: only kotekan is started with sudo. Start the pirate receiver first; while
 # it is down its frames are dropped and the correlator goes on. The run stops by itself after
-# 24 h, or with `curl localhost:12048/stop`.
+# 24 h, or with `curl localhost:12048/kill` (/stop ends the run but leaves the process open).
 
 set -euo pipefail
 
@@ -150,5 +150,5 @@ if ! pgrep -x kotekan > /dev/null; then
     exit 1
 fi
 echo "kotekan started, log: $outdir/kotekan.log"
-echo "baseband dump: $python $repo/charts/trigger_baseband.py --duration 10 --wait"
-echo "stop: curl localhost:12048/stop"
+echo "baseband dump: $python $repo/charts/trigger_baseband.py --event-id 1 --duration 10 --wait"
+echo "stop: curl localhost:12048/kill"
