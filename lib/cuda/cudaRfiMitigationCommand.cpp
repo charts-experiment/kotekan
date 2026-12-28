@@ -3,6 +3,7 @@
 #include "chartsConstants.hpp"
 #include "chartsFastSlowBridge.hpp"
 #include "chartsMetadata.hpp"
+#include "chartsPrometheusMetrics.hpp"
 #include "chordMetadata.hpp"
 #include "cudaAntennaMaskCommand.hpp"
 #include "cudaDirectBeamTrackerCommand.hpp"
@@ -201,6 +202,15 @@ cudaRfiMitigationCommand::cudaRfiMitigationCommand(Config& config, const std::st
         _shared_config = init_cfg;
         _config_generation++;
         _instances.push_back(this);
+        {
+            auto& pm = charts_prom::RfiMitigationPromMetrics::instance();
+            const int sb =
+                charts_prom::resolve_subband_index(_freq_start_hz, _num_local_freq, _freq_step_hz);
+            const std::string sb_lbl = std::to_string(sb);
+            pm.enabled.set(init_cfg.enabled ? 1.0 : 0.0);
+            pm.flagged_fraction.labels({sb_lbl}).set(0.0);
+            pm.flagged_channels.labels({sb_lbl}).set(0.0);
+        }
 
         if (!_endpoints_registered) {
             restServer& rest = restServer::instance();
@@ -1272,7 +1282,20 @@ cudaEvent_t cudaRfiMitigationCommand::execute(cudaPipelineState& /*pipestate*/,
 
 void cudaRfiMitigationCommand::finalize_frame() {
     cudaCommand::finalize_frame();
+    auto& pm = charts_prom::RfiMitigationPromMetrics::instance();
+    const int sb =
+        charts_prom::resolve_subband_index(_freq_start_hz, _num_local_freq, _freq_step_hz);
+    const std::string sb_lbl = std::to_string(sb);
+    const std::size_t sb_slot = static_cast<std::size_t>(sb) % pm.last_subband_refresh_ms.size();
+
     if (!_last_frame_enabled || !_h_channel_stats) {
+        if (charts_prom::should_refresh_now(pm.last_enabled_refresh_ms, 1000)) {
+            pm.enabled.set(0.0);
+        }
+        if (charts_prom::should_refresh_now(pm.last_subband_refresh_ms[sb_slot], 1000)) {
+            pm.flagged_fraction.labels({sb_lbl}).set(0.0);
+            pm.flagged_channels.labels({sb_lbl}).set(0.0);
+        }
         return;
     }
 
@@ -1303,6 +1326,15 @@ void cudaRfiMitigationCommand::finalize_frame() {
 
     charts_fast_slow::FastSlowBridge::instance().publish_rfi_summary(_freq_start_hz,
                                                                      _num_local_freq, rfi_snap);
+
+    if (charts_prom::should_refresh_now(pm.last_enabled_refresh_ms, 1000)) {
+        pm.enabled.set(1.0);
+    }
+    if (charts_prom::should_refresh_now(pm.last_subband_refresh_ms[sb_slot], 1000)) {
+        pm.flagged_fraction.labels({sb_lbl})
+            .set(static_cast<double>(rfi_snap->overall_flagged_fraction));
+        pm.flagged_channels.labels({sb_lbl}).set(static_cast<double>(flagged_ch));
+    }
 }
 
 } // namespace kotekan

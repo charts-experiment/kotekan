@@ -519,3 +519,7 @@ run_metadata:
     base_dir: /dev/shm/charts_campaign/multibeam
     num_antennas: num_elements
     signal_antennas: [0, 1, 2, 3, 4, 5, 6, 8, 9, 12, 13]
+
+buffer_status:
+    kotekan_stage: bufferStatus
+    print_status: false

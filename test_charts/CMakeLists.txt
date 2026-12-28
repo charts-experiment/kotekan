@@ -188,4 +188,10 @@ if(CUDAToolkit_FOUND)
                           PRIVATE kotekan_stages kotekan_core kotekan_metadata kotekan_utils
                                   CUDA::cudart Threads::Threads)
     target_include_directories(test_closed_loop_baseband_trigger_suite PRIVATE ${COMMON_INCLUDE_DIRS})
+
+    # 19. CHARTS Prometheus Kernel Metrics Exposition, NaN Semantics & Timestamp Freshness Suite
+    add_executable(test_charts_prometheus_metrics test_charts_prometheus_metrics.cpp)
+    target_link_libraries(test_charts_prometheus_metrics PRIVATE kotekan_core CUDA::cudart
+                                                                 Threads::Threads)
+    target_include_directories(test_charts_prometheus_metrics PRIVATE ${COMMON_INCLUDE_DIRS})
 endif()
