@@ -542,3 +542,13 @@ add_executable(test_chartsFEngineSim test_chartsFEngineSim.cpp
 target_link_libraries(test_chartsFEngineSim PRIVATE kotekan_core kotekan_metadata kotekan_utils
                                                    ${OpenMP_CXX_LIBRARIES})
 target_include_directories(test_chartsFEngineSim PRIVATE ${KOTEKAN_SOURCE_DIR}/lib/stages)
+
+# test_chartsConstants - frozen types and values in lib/core/chartsConstants.hpp
+add_executable(test_chartsConstants test_chartsConstants.cpp)
+target_link_libraries(test_chartsConstants PRIVATE kotekan_core_headers)
+
+# test_chartsMetadataGolden - byte-exact round-trip of a recorded chartsMetadata header
+add_executable(test_chartsMetadataGolden test_chartsMetadataGolden.cpp)
+target_link_libraries(test_chartsMetadataGolden PRIVATE kotekan_metadata kotekan_utils libexternal)
+target_compile_definitions(test_chartsMetadataGolden
+                           PRIVATE TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata")

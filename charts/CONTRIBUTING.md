@@ -73,7 +73,7 @@ from someone who knows that part, and a test on the node before release.
 | Packet capture | `lib/dpdk/dpdkCore.*`, `lib/dpdk/rfsocHandler*.hpp`, `lib/dpdk/zeroSamples.cpp` | Lost packets, misaligned ports or wrong channel order break every product downstream. Cannot be fully tested in simulation. |
 | GPU framework | `lib/cuda/cudaCommand.*`, `cudaProcess.*`, `cudaSync*`, `cudaDeviceInterface.*` | Base class of every CHARTS GPU command. An API change breaks all of them. |
 | Correlator path | `lib/cuda/cudaShuffleAstron.*`, `cudaCorrelatorAstron.*`, `cudaVisibilityCalibrator.*`, `lib/stages/chartsAccumulate.*` | Output must stay bit-exact. Frame layout `[freq][baseline 528][pol][pol][re,im]` int32 is assumed by charts-utils. |
-| Constants | `lib/core/chartsConstants.hpp` | Mirror of `charts-constants`. Change both together; a parity test checks them. |
+| Constants | `lib/core/chartsConstants.hpp` | The instrument values are generated from `charts-constants`. Change them there, then run `charts/scripts/gen_charts_constants.py`; `--check` reports a header that is out of date. |
 | Metadata | `lib/metadata/chartsMetadata.*` | Timestamps and frequency info used by analysis. Format changes break readers in charts-utils. |
 | Baseband | `lib/stages/chartsBasebandReadout*`, `chartsTriggeredBasebandReadout*`, `chartsBaseband*Select*` | Raw file format read by `convert_baseband_raw2h5.py` and `BasebandReader`. |
 | Production configs | `charts/config/64antennas_corr*.yaml`, `64antennas_direct_tracker*.yaml`, `64antennas_record.yaml` | What the node actually runs. |
