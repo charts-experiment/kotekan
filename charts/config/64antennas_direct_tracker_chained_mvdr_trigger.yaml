@@ -7,8 +7,9 @@
 #                   ──> [ cudaAntennaMaskCommand ]
 #                   ──> [ cudaDirectBeamTrackerCommand ]
 #                   ──> [ cudaBiSLCCommand / MVDR ]
-#                   ──> [ cudaTransientTriggerCommand ]
-#                   ──> [ restInspectFrame (12048) / Async Ring Dump ]
+#                   ──> [ restInspectFrame (12048) ]
+# (Legacy in-VRAM cudaTransientTriggerCommand retired in favor of chartsBasebandTrigger;
+#  see 64antennas_direct_tracker_multibeam_24x7.yaml for unified /transient_trigger/*.)
 # ==============================================================================
 
 type: config
@@ -311,26 +312,6 @@ gpu:
           freq_start_hz: 300000000.0
           freq_step_hz: 300000.0
 
-        # Stage 4: In-VRAM Zero-Disk Transient Trigger & Circular Ring Buffer Candidate Dump
-        - name: cudaTransientTriggerCommand
-          gpu_mem_cleaned_beams: cleaned_beams_0
-          num_local_freq: 336
-          samples_per_data_set: 15360
-          max_beams: 4
-          buffer_depth: 3
-          ring_buffer_depth: 16            # Holds 819.2 ms in GPU VRAM
-          pre_trigger_frames: 4
-          post_trigger_frames: 4
-          sk_threshold: 0.08              # Spectral Kurtosis deviation trigger
-          rfi_threshold: 0.30             # Spatial RFI inter-beam veto ceiling
-          min_flagged_channels: 8         # Minimum channels to trigger
-          dump_directory: "/data/tracker/candidates/stream_0"
-          auto_dump_enabled: true         # Only dumps when trigger fires
-          cooldown_frames: 200            # Refractory holdoff: ~10.2 s between dumps
-          min_free_disk_gb: 20            # Abort trigger dump if disk < 20 GB
-          max_auto_dumps: 20              # Session ceiling
-          enabled: true
-
         - name: cudaSyncOutput
         - name: cudaOutputData
           in_buf: host_voltage
@@ -408,25 +389,6 @@ gpu:
           enabled: true
           freq_start_hz: 400800000.0
           freq_step_hz: 300000.0
-
-        - name: cudaTransientTriggerCommand
-          gpu_mem_cleaned_beams: cleaned_beams_1
-          num_local_freq: 336
-          samples_per_data_set: 15360
-          max_beams: 4
-          buffer_depth: 3
-          ring_buffer_depth: 16
-          pre_trigger_frames: 4
-          post_trigger_frames: 4
-          sk_threshold: 0.08
-          rfi_threshold: 0.30
-          min_flagged_channels: 8
-          dump_directory: "/data/tracker/candidates/stream_1"
-          auto_dump_enabled: true
-          cooldown_frames: 200
-          min_free_disk_gb: 20
-          max_auto_dumps: 20
-          enabled: true
 
         - name: cudaSyncOutput
         - name: cudaOutputData

@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <map>
 #include <pthread.h>
 #include <sched.h>
 #include <set>
@@ -145,21 +146,26 @@ uint64_t now_unix_ns() {
 void BasebandHostRingBuffer::configure(std::size_t num_subbands, std::size_t frame_bytes,
                                        uint32_t max_beams, uint32_t sample_bytes,
                                        double ring_duration_s, double frame_period_s,
-                                       double max_ring_gib) {
+                                       double max_ring_gib, int64_t samples_per_data_set,
+                                       double sample_period_s) {
     _frame_bytes = frame_bytes;
     _max_beams = std::max<uint32_t>(1, max_beams);
     _sample_bytes = std::max<uint32_t>(1, sample_bytes);
     _frame_period_s = std::max(1.0e-4, frame_period_s);
+    _samples_per_data_set = std::max<int64_t>(1, samples_per_data_set);
+    _sample_period_s = std::max(1.0e-9, sample_period_s);
 
     const std::size_t n_sb = std::max<std::size_t>(1, num_subbands);
-    const std::size_t desired_frames =
-        std::max<std::size_t>(4, static_cast<std::size_t>(std::ceil(ring_duration_s / _frame_period_s)));
+    _desired_frames = std::max<std::size_t>(
+        4, static_cast<std::size_t>(std::ceil(ring_duration_s / _frame_period_s)));
     const uint64_t max_bytes =
         static_cast<uint64_t>(std::max(0.25, max_ring_gib) * 1024.0 * 1024.0 * 1024.0);
     const uint64_t bytes_per_step = static_cast<uint64_t>(n_sb) * static_cast<uint64_t>(_frame_bytes);
     const std::size_t max_frames =
-        (bytes_per_step > 0) ? static_cast<std::size_t>(max_bytes / bytes_per_step) : desired_frames;
-    _ring_frames = std::max<std::size_t>(4, std::min(desired_frames, std::max<std::size_t>(4, max_frames)));
+        (bytes_per_step > 0) ? static_cast<std::size_t>(max_bytes / bytes_per_step) : _desired_frames;
+    _ring_frames =
+        std::max<std::size_t>(4, std::min(_desired_frames, std::max<std::size_t>(4, max_frames)));
+    _clamped_by_max_gib = (_ring_frames < _desired_frames);
 
     _subbands.clear();
     _subbands.reserve(n_sb);
@@ -170,6 +176,23 @@ void BasebandHostRingBuffer::configure(std::size_t num_subbands, std::size_t fra
         sr->write_count.store(0, std::memory_order_relaxed);
         _subbands.push_back(std::move(sr));
     }
+}
+
+bool BasebandHostRingBuffer::read_slot_meta(const Slot& slot, FrameMeta& out, int max_attempts) {
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        const uint64_t g1 = slot.gen.load(std::memory_order_acquire);
+        if ((g1 & 1ULL) != 0ULL || g1 == 0ULL) {
+            continue;
+        }
+        const FrameMeta m = slot.meta;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t g2 = slot.gen.load(std::memory_order_acquire);
+        if (g1 == g2) {
+            out = m;
+            return true;
+        }
+    }
+    return false;
 }
 
 void BasebandHostRingBuffer::push_frame(std::size_t sb, const uint8_t* data, std::size_t bytes,
@@ -207,21 +230,13 @@ bool BasebandHostRingBuffer::newest_seq(std::size_t sb, int64_t& seq_out,
         return false;
     }
     const std::size_t idx = static_cast<std::size_t>((wc - 1ULL) % _ring_frames);
-    const Slot& slot = sr.slots[idx];
-    for (int attempt = 0; attempt < 4; ++attempt) {
-        const uint64_t g1 = slot.gen.load(std::memory_order_acquire);
-        if ((g1 & 1ULL) != 0ULL || g1 == 0ULL) {
-            continue;
-        }
-        const FrameMeta m = slot.meta;
-        const uint64_t g2 = slot.gen.load(std::memory_order_acquire);
-        if (g1 == g2) {
-            seq_out = m.fpga_seq_num;
-            time_us_out = m.time0_fpga_us;
-            return true;
-        }
+    FrameMeta m{};
+    if (!read_slot_meta(sr.slots[idx], m, 4)) {
+        return false;
     }
-    return false;
+    seq_out = m.fpga_seq_num;
+    time_us_out = m.time0_fpga_us;
+    return true;
 }
 
 bool BasebandHostRingBuffer::available_seq_range(int64_t& seq_oldest, int64_t& seq_newest,
@@ -243,13 +258,8 @@ bool BasebandHostRingBuffer::available_seq_range(int64_t& seq_oldest, int64_t& s
         const Slot& s_old = sr.slots[oldest_idx_abs % _ring_frames];
         const Slot& s_new = sr.slots[newest_idx_abs % _ring_frames];
 
-        const uint64_t go1 = s_old.gen.load(std::memory_order_acquire);
-        const FrameMeta mo = s_old.meta;
-        const uint64_t go2 = s_old.gen.load(std::memory_order_acquire);
-        const uint64_t gn1 = s_new.gen.load(std::memory_order_acquire);
-        const FrameMeta mn = s_new.meta;
-        const uint64_t gn2 = s_new.gen.load(std::memory_order_acquire);
-        if ((go1 & 1ULL) || go1 != go2 || go1 == 0 || (gn1 & 1ULL) || gn1 != gn2 || gn1 == 0) {
+        FrameMeta mo{}, mn{};
+        if (!read_slot_meta(s_old, mo, 4) || !read_slot_meta(s_new, mn, 4)) {
             continue;
         }
         if (!have_any) {
@@ -340,8 +350,9 @@ BasebandHostRingBuffer::dump_selected_window(const std::string& out_dir,
                                              int64_t seq_start, int64_t seq_end,
                                              uint32_t frames_per_file) const {
     DumpSliceResult res;
+    const std::size_t n_sb = _subbands.size();
     if (_subbands.empty() || _ring_frames == 0 || beam_ids.empty()
-        || subband_ids.size() != _subbands.size()) {
+        || subband_ids.size() != n_sb) {
         res.error = "Ring buffer not configured or empty beam_ids";
         return res;
     }
@@ -352,6 +363,125 @@ BasebandHostRingBuffer::dump_selected_window(const std::string& out_dir,
         }
     }
 
+    // Phase 1: Scan candidate slots per subband (seqlock-safe with acquire fence) and intersect
+    // available sequences overlapping [seq_start, seq_end] across ALL subbands.
+    std::vector<std::map<int64_t, std::size_t>> sb_seq_to_slot(n_sb);
+    for (std::size_t sb = 0; sb < n_sb; ++sb) {
+        const auto& sr = *_subbands[sb];
+        const uint64_t wc = sr.write_count.load(std::memory_order_acquire);
+        if (wc == 0) {
+            res.error = fmt::format("Subband {:d} has no ingested frames in ring buffer",
+                                    subband_ids[sb]);
+            return res;
+        }
+        const uint64_t n_avail = std::min<uint64_t>(wc, _ring_frames - 1U);
+        const uint64_t first_abs = wc - n_avail;
+        for (uint64_t k = 0; k < n_avail; ++k) {
+            const std::size_t sidx = static_cast<std::size_t>((first_abs + k) % _ring_frames);
+            FrameMeta meta{};
+            if (!read_slot_meta(sr.slots[sidx], meta, 4)) {
+                continue;
+            }
+            const int64_t seq = meta.fpga_seq_num;
+            if ((seq + _samples_per_data_set > seq_start) && (seq <= seq_end)) {
+                sb_seq_to_slot[sb][seq] = sidx;
+            }
+        }
+    }
+
+    // Build sorted intersection of FPGA sequences present in ALL subbands (oldest-first!)
+    std::vector<int64_t> common_seqs;
+    common_seqs.reserve(sb_seq_to_slot[0].size());
+    for (const auto& kv : sb_seq_to_slot[0]) {
+        const int64_t seq = kv.first;
+        bool in_all = true;
+        for (std::size_t sb = 1; sb < n_sb; ++sb) {
+            if (sb_seq_to_slot[sb].find(seq) == sb_seq_to_slot[sb].end()) {
+                in_all = false;
+                break;
+            }
+        }
+        if (in_all) {
+            common_seqs.push_back(seq);
+        }
+    }
+
+    if (common_seqs.empty()) {
+        res.error = "No ring buffer frames matched requested FPGA sequence window across all subbands";
+        return res;
+    }
+
+    // Phase 2: Extract selected beams into host staging memory INTERLEAVED ACROSS SUBBANDS
+    // OLDEST-FRAME-FIRST before any disk I/O so subband 1 can never be overwritten while
+    // subband 0 writes to disk!
+    struct StagedFrame {
+        FrameMeta meta;
+        std::vector<uint8_t> payload;
+    };
+    std::vector<std::vector<StagedFrame>> staged(n_sb);
+    for (std::size_t sb = 0; sb < n_sb; ++sb) {
+        staged[sb].reserve(common_seqs.size());
+    }
+
+    std::vector<StagedFrame> per_seq_frames(n_sb);
+    for (int64_t seq : common_seqs) {
+        bool all_copied = true;
+        for (std::size_t sb = 0; sb < n_sb; ++sb) {
+            const auto& sr = *_subbands[sb];
+            const std::size_t sidx = sb_seq_to_slot[sb][seq];
+            const Slot& slot = sr.slots[sidx];
+            const uint8_t* src = sr.storage.data() + sidx * _frame_bytes;
+
+            FrameMeta copied_meta{};
+            bool copied_ok = false;
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                const uint64_t g1 = slot.gen.load(std::memory_order_acquire);
+                if ((g1 & 1ULL) != 0ULL || g1 == 0ULL) {
+                    res.torn_retries++;
+                    continue;
+                }
+                copied_meta = slot.meta;
+                extract_beam_columns(src, _frame_bytes, _max_beams, _sample_bytes, beam_ids,
+                                     per_seq_frames[sb].payload);
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const uint64_t g2 = slot.gen.load(std::memory_order_acquire);
+                if (g1 == g2 && copied_meta.fpga_seq_num == seq) {
+                    per_seq_frames[sb].meta = copied_meta;
+                    copied_ok = true;
+                    break;
+                }
+                res.torn_retries++;
+            }
+            if (!copied_ok) {
+                all_copied = false;
+                break;
+            }
+        }
+        if (all_copied) {
+            for (std::size_t sb = 0; sb < n_sb; ++sb) {
+                staged[sb].push_back(std::move(per_seq_frames[sb]));
+            }
+        }
+    }
+
+    if (staged[0].empty()) {
+        res.error = "All candidate ring buffer frames were overwritten during seqlock staging";
+        return res;
+    }
+
+    // Record exact actual sequence/time coverage (end of last frame!) and truncation flag
+    const FrameMeta& first_meta = staged[0].front().meta;
+    const FrameMeta& last_meta = staged[0].back().meta;
+    res.actual_seq_start = first_meta.fpga_seq_num;
+    res.actual_seq_end = last_meta.fpga_seq_num + _samples_per_data_set;
+    res.actual_time_start_us = first_meta.time0_fpga_us;
+    res.actual_time_end_us =
+        last_meta.time0_fpga_us
+        + static_cast<uint64_t>(
+            std::llround(static_cast<double>(_samples_per_data_set) * _sample_period_s * 1.0e6));
+    res.truncated = (res.actual_seq_start > seq_start);
+
+    // Phase 3: Write staged frames to disk with fsync and full cleanup on any I/O error
     std::error_code ec;
     std::filesystem::create_directories(out_dir, ec);
     if (ec) {
@@ -359,7 +489,20 @@ BasebandHostRingBuffer::dump_selected_window(const std::string& out_dir,
         return res;
     }
 
-    // Write beam_selection.json first so readers always know the selected beam order
+    auto cleanup_on_failure = [&](int& open_fd) {
+        if (open_fd >= 0) {
+            ::close(open_fd);
+            open_fd = -1;
+        }
+        std::error_code rm_ec;
+        std::filesystem::remove_all(out_dir, rm_ec);
+        res.ok = false;
+        res.files.clear();
+        res.total_bytes = 0;
+        res.frames_written_per_subband.assign(n_sb, 0);
+        res.files_written_per_subband.assign(n_sb, 0);
+    };
+
     json sel_manifest = {
         {"beam_ids", beam_ids},
         {"num_selected_beams", beam_ids.size()},
@@ -372,100 +515,46 @@ BasebandHostRingBuffer::dump_selected_window(const std::string& out_dir,
         sel_manifest["stream_max_beams"].push_back(_max_beams);
         sel_manifest["stream_sample_bytes"].push_back(_sample_bytes);
     }
+    int dummy_fd = -1;
     if (!write_json_atomic(std::filesystem::path(out_dir) / "beam_selection.json", sel_manifest)) {
         res.error = "Failed to write beam_selection.json";
+        cleanup_on_failure(dummy_fd);
         return res;
     }
 
     const uint32_t fpf = std::max<uint32_t>(1, frames_per_file);
-    res.frames_written_per_subband.assign(_subbands.size(), 0);
-    res.files_written_per_subband.assign(_subbands.size(), 0);
+    res.frames_written_per_subband.assign(n_sb, 0);
+    res.files_written_per_subband.assign(n_sb, 0);
 
-    std::vector<uint8_t> slice_buf;
-    bool have_actual_range = false;
-
-    for (std::size_t sb = 0; sb < _subbands.size(); ++sb) {
-        const auto& sr = *_subbands[sb];
-        const uint64_t wc = sr.write_count.load(std::memory_order_acquire);
-        if (wc == 0) {
-            continue;
-        }
-        // Snapshot candidate slot indices in oldest-to-newest order so the oldest frames (closest
-        // to the overwrite frontier) are copied first!
-        const uint64_t n_avail = std::min<uint64_t>(wc, _ring_frames - 1U);
-        const uint64_t first_abs = wc - n_avail;
-
-        struct CandidateSlot {
-            std::size_t slot_idx;
-            int64_t seq;
-        };
-        std::vector<CandidateSlot> matches;
-        matches.reserve(static_cast<std::size_t>(n_avail));
-        for (uint64_t k = 0; k < n_avail; ++k) {
-            const std::size_t sidx = static_cast<std::size_t>((first_abs + k) % _ring_frames);
-            const Slot& slot = sr.slots[sidx];
-            const uint64_t g1 = slot.gen.load(std::memory_order_acquire);
-            if ((g1 & 1ULL) != 0ULL || g1 == 0ULL) {
-                continue;
-            }
-            const int64_t seq = slot.meta.fpga_seq_num;
-            const uint64_t g2 = slot.gen.load(std::memory_order_acquire);
-            if (g1 != g2) {
-                continue;
-            }
-            if (seq >= seq_start && seq <= seq_end) {
-                matches.push_back({sidx, seq});
-            }
-        }
-        std::sort(matches.begin(), matches.end(),
-                  [](const CandidateSlot& a, const CandidateSlot& b) { return a.seq < b.seq; });
-
+    for (std::size_t sb = 0; sb < n_sb; ++sb) {
         int fd = -1;
         uint32_t file_num = 0;
         uint32_t frames_in_file = 0;
         std::string cur_path;
 
-        auto close_cur = [&]() {
-            if (fd >= 0) {
-                ::close(fd);
-                fd = -1;
+        auto sync_and_close_cur = [&]() -> bool {
+            if (fd < 0) {
+                return true;
             }
+            const int sync_rc = ::fsync(fd);
+            const int saved_errno = errno;
+            ::close(fd);
+            fd = -1;
+            if (sync_rc != 0) {
+                res.error = fmt::format("fsync error on {:s}: {:s}", cur_path, strerror(saved_errno));
+                return false;
+            }
+            return true;
         };
 
-        for (const auto& cand : matches) {
-            const Slot& slot = sr.slots[cand.slot_idx];
-            const uint8_t* src = sr.storage.data() + cand.slot_idx * _frame_bytes;
-
-            // Seqlock-protected extraction of ONLY selected beams (zero torn reads!)
-            FrameMeta copied_meta{};
-            bool copied_ok = false;
-            for (int attempt = 0; attempt < 2; ++attempt) {
-                const uint64_t g1 = slot.gen.load(std::memory_order_acquire);
-                if ((g1 & 1ULL) != 0ULL || g1 == 0ULL) {
-                    res.torn_retries++;
-                    continue;
-                }
-                copied_meta = slot.meta;
-                extract_beam_columns(src, _frame_bytes, _max_beams, _sample_bytes, beam_ids,
-                                     slice_buf);
-                std::atomic_thread_fence(std::memory_order_acquire);
-                const uint64_t g2 = slot.gen.load(std::memory_order_acquire);
-                if (g1 == g2 && copied_meta.fpga_seq_num == cand.seq) {
-                    copied_ok = true;
-                    break;
-                }
-                res.torn_retries++;
-            }
-            if (!copied_ok) {
-                continue;
-            }
-
+        for (const auto& sf : staged[sb]) {
             if (fd < 0) {
                 cur_path = fmt::format("{:s}/formed_beam_chunk{:d}_{:07d}.bin", out_dir,
                                        subband_ids[sb], file_num);
                 fd = ::open(cur_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0664);
                 if (fd < 0) {
                     res.error = fmt::format("Failed to open {:s}: {:s}", cur_path, strerror(errno));
+                    cleanup_on_failure(fd);
                     return res;
                 }
                 frames_in_file = 0;
@@ -473,40 +562,29 @@ BasebandHostRingBuffer::dump_selected_window(const std::string& out_dir,
                 res.files_written_per_subband[sb]++;
             }
 
-            const auto hdr = pack_compact_header(copied_meta);
+            const auto hdr = pack_compact_header(sf.meta);
             if (!write_all_fd(fd, hdr.data(), hdr.size())
-                || !write_all_fd(fd, slice_buf.data(), slice_buf.size())) {
+                || !write_all_fd(fd, sf.payload.data(), sf.payload.size())) {
                 res.error = fmt::format("Write error on {:s}: {:s}", cur_path, strerror(errno));
-                close_cur();
+                cleanup_on_failure(fd);
                 return res;
             }
-            res.total_bytes += hdr.size() + slice_buf.size();
+            res.total_bytes += hdr.size() + sf.payload.size();
             res.frames_written_per_subband[sb]++;
             frames_in_file++;
 
-            if (!have_actual_range) {
-                res.actual_seq_start = copied_meta.fpga_seq_num;
-                res.actual_seq_end = copied_meta.fpga_seq_num;
-                res.actual_time_start_us = copied_meta.time0_fpga_us;
-                res.actual_time_end_us = copied_meta.time0_fpga_us;
-                have_actual_range = true;
-            } else {
-                if (copied_meta.fpga_seq_num < res.actual_seq_start) {
-                    res.actual_seq_start = copied_meta.fpga_seq_num;
-                    res.actual_time_start_us = copied_meta.time0_fpga_us;
-                }
-                if (copied_meta.fpga_seq_num > res.actual_seq_end) {
-                    res.actual_seq_end = copied_meta.fpga_seq_num;
-                    res.actual_time_end_us = copied_meta.time0_fpga_us;
-                }
-            }
-
             if (frames_in_file >= fpf) {
-                close_cur();
+                if (!sync_and_close_cur()) {
+                    cleanup_on_failure(fd);
+                    return res;
+                }
                 file_num++;
             }
         }
-        close_cur();
+        if (!sync_and_close_cur()) {
+            cleanup_on_failure(fd);
+            return res;
+        }
     }
 
     uint32_t total_frames = 0;
@@ -515,7 +593,7 @@ BasebandHostRingBuffer::dump_selected_window(const std::string& out_dir,
     }
     res.ok = (total_frames > 0);
     if (!res.ok && res.error.empty()) {
-        res.error = "No ring buffer frames matched requested FPGA sequence window";
+        res.error = "No ring buffer frames written";
     }
     return res;
 }
@@ -583,6 +661,10 @@ chartsBasebandTrigger::chartsBasebandTrigger(Config& config, const std::string& 
         std::max(1, config.get_default<int>(unique_name, "max_dumps_per_hour", 12)));
     _max_total_dumps = static_cast<uint32_t>(
         std::max(1, config.get_default<int>(unique_name, "max_total_dumps", 200)));
+    _manual_cooldown_s =
+        std::max(0.0, config.get_default<double>(unique_name, "manual_trigger_cooldown_s", 5.0));
+    _max_manual_dumps_per_hour = static_cast<uint32_t>(
+        std::max(1, config.get_default<int>(unique_name, "max_manual_dumps_per_hour", 30)));
     _enabled = config.get_default<bool>(unique_name, "enabled", true);
     _auto_dump_enabled = config.get_default<bool>(unique_name, "auto_dump_enabled", true);
     _trigger_cpu_affinity =
@@ -600,15 +682,8 @@ chartsBasebandTrigger::chartsBasebandTrigger(Config& config, const std::string& 
         _fine_fb_bufs.push_back(b_fb);
     }
 
-    // Configure Host-RAM Tier-1 Baseband Ring Buffer
-    const double ring_duration_s = config.get_default<double>(unique_name, "ring_duration_s", 28.0);
-    const double max_ring_gib = config.get_default<double>(unique_name, "max_ring_gib", 64.0);
-    const double frame_period_s = static_cast<double>(_samples_per_data_set) * _sample_period_s;
-    const std::size_t formed_frame_bytes = _formed_bufs[0]->frame_size;
-    _ring.configure(_formed_bufs.size(), formed_frame_bytes, _max_beams, _sample_bytes,
-                    ring_duration_s, frame_period_s, max_ring_gib);
-
-    // Configure Real-Time Full-Band 18.75 kHz Dispersed Trigger Engine
+    // Configure Real-Time Full-Band 18.75 kHz Dispersed Trigger Engine FIRST so auto-floored
+    // ring_duration_s uses the engine's actual active band edges (_f_low_mhz / _f_high_mhz).
     FineDispersedConfig fcfg;
     fcfg.subbands = _subband_ids;
     fcfg.n_local_freq =
@@ -621,6 +696,8 @@ chartsBasebandTrigger::chartsBasebandTrigger(Config& config, const std::string& 
         config.get_default<bool>(unique_name, "invert_fine_freq_order", true);
     fcfg.freq_start_mhz = config.get_default<double>(unique_name, "freq_start_mhz", 300.0);
     fcfg.coarse_step_mhz = config.get_default<double>(unique_name, "coarse_step_mhz", 0.3);
+    fcfg.ref_freq_mhz = config.get_default<double>(
+        unique_name, "ref_freq_mhz", charts::constants::charts_frequency_end_hz * 1.0e-6);
     const std::size_t presum_blocks = static_cast<std::size_t>(
         std::max(1, config.get_default<int>(unique_name, "filterbank_presum_blocks", 20)));
     fcfg.sample_period_s = _sample_period_s;
@@ -629,7 +706,16 @@ chartsBasebandTrigger::chartsBasebandTrigger(Config& config, const std::string& 
         std::max<std::size_t>(1, (fcfg.samples_per_frame / fcfg.upchan_factor) / presum_blocks);
     fcfg.dt_bin_s = static_cast<double>(fcfg.upchan_factor * presum_blocks) * _sample_period_s;
     fcfg.max_beams = _max_beams;
-    fcfg.history_s = std::max(ring_duration_s, config.get_default<double>(unique_name, "dispersion_history_s", 28.0));
+
+    const double req_ring_duration_s =
+        config.get_default<double>(unique_name, "ring_duration_s", 28.0);
+    const double min_sweep_ring_s =
+        FineChannelDispersedEngine::sweep_seconds_for_config(fcfg, 1050.0) + _pre_margin_s
+        + _post_margin_s + 3.5;
+    const double effective_ring_duration_s = std::max(req_ring_duration_s, min_sweep_ring_s);
+    fcfg.history_s = std::max(effective_ring_duration_s,
+                              config.get_default<double>(unique_name, "dispersion_history_s",
+                                                         effective_ring_duration_s));
     fcfg.snr_threshold = config.get_default<float>(unique_name, "dispersed_snr_threshold", 7.5f);
     fcfg.dm0_ratio_min = config.get_default<float>(unique_name, "dm0_ratio_min", 1.5f);
     fcfg.max_veto_beam_ratio = config.get_default<float>(unique_name, "max_veto_beam_ratio", 0.45f);
@@ -647,6 +733,35 @@ chartsBasebandTrigger::chartsBasebandTrigger(Config& config, const std::string& 
         }
     }
     _engine.configure(fcfg);
+
+    // Configure Host-RAM Tier-1 Baseband Ring Buffer using engine's exact DM=1050 sweep floor
+    const double engine_ring_floor_s =
+        _engine.sweep_seconds_for_dm(1050.0) + _pre_margin_s + _post_margin_s + 3.5;
+    const double final_ring_duration_s = std::max(effective_ring_duration_s, engine_ring_floor_s);
+    if (final_ring_duration_s > req_ring_duration_s + 1.0e-6) {
+        INFO("chartsBasebandTrigger: Auto-floored ring_duration_s from {:.2f} s to {:.2f} s "
+             "(DM=1050 sweep={:.2f} s + margins + 3.5 s safety)",
+             req_ring_duration_s, final_ring_duration_s, _engine.sweep_seconds_for_dm(1050.0));
+    }
+    const double max_ring_gib = config.get_default<double>(unique_name, "max_ring_gib", 64.0);
+    const double frame_period_s = static_cast<double>(_samples_per_data_set) * _sample_period_s;
+    const std::size_t formed_frame_bytes = _formed_bufs[0]->frame_size;
+    _ring.configure(_formed_bufs.size(), formed_frame_bytes, _max_beams, _sample_bytes,
+                    final_ring_duration_s, frame_period_s, max_ring_gib, _samples_per_data_set,
+                    _sample_period_s);
+    if (_ring.was_clamped()) {
+        if (_ring.ring_duration_s() < 10.0) {
+            FATAL_ERROR("chartsBasebandTrigger: max_ring_gib={:.2f} GiB clamped ring_frames from "
+                        "{:d} to {:d} ({:.2f} s < 10.0 s minimum)!",
+                        max_ring_gib, _ring.desired_frames(), _ring.ring_frames(),
+                        _ring.ring_duration_s());
+        } else {
+            WARN("chartsBasebandTrigger: max_ring_gib={:.2f} GiB clamped ring_frames from {:d} to "
+                 "{:d} ({:.2f} s < desired {:.2f} s); high-DM sweeps may be truncated!",
+                 max_ring_gib, _ring.desired_frames(), _ring.ring_frames(), _ring.ring_duration_s(),
+                 final_ring_duration_s);
+        }
+    }
 
     INFO("chartsBasebandTrigger: Armed unified Tier-2->Tier-1 engine (node={:s}, subbands={:d}, "
          "ring={:d} fr / {:.2f} s / {:.2f} GiB host RAM, fine_ch={:d}/{:d} active @ {:.2f} ms, "
@@ -692,14 +807,6 @@ chartsBasebandTrigger::chartsBasebandTrigger(Config& config, const std::string& 
                 conn.send_error(ex.what(), HTTP_RESPONSE::BAD_REQUEST);
             }
         });
-    rest.register_get_callback(_endpoint_prefix + "/manual_trigger",
-                               [this](connectionInstance& conn) {
-                                   try {
-                                       conn.send_json_reply(manual_trigger(json::object()));
-                                   } catch (const std::exception& ex) {
-                                       conn.send_error(ex.what(), HTTP_RESPONSE::BAD_REQUEST);
-                                   }
-                               });
 }
 
 chartsBasebandTrigger::~chartsBasebandTrigger() {
@@ -712,9 +819,18 @@ chartsBasebandTrigger::~chartsBasebandTrigger() {
     rest.remove_json_callback(_endpoint_prefix + "/set_thresholds");
     rest.remove_json_callback(_endpoint_prefix + "/enable");
     rest.remove_json_callback(_endpoint_prefix + "/manual_trigger");
-    rest.remove_get_callback(_endpoint_prefix + "/manual_trigger");
     stop();
     join();
+    for (Buffer* buf : _formed_bufs) {
+        if (buf) {
+            buf->unregister_consumer(unique_name, true);
+        }
+    }
+    for (Buffer* buf : _fine_fb_bufs) {
+        if (buf) {
+            buf->unregister_consumer(unique_name, true);
+        }
+    }
 }
 
 void chartsBasebandTrigger::pin_current_thread_off_dpdk() const {
@@ -971,6 +1087,7 @@ void chartsBasebandTrigger::fine_filterbank_compute_worker() {
                     {"width_ms", ev.width_ms},
                     {"toa_unix_ns", ev.toa_unix_ns},
                     {"toa_utc", unix_ns_to_iso_utc(ev.toa_unix_ns)},
+                    {"ref_freq_mhz", ev.ref_freq_mhz},
                     {"sweep_s", ev.sweep_s},
                     {"subband_snrs", ev.subband_snrs},
                     {"min_loo_snr", ev.min_loo_snr},
@@ -985,8 +1102,12 @@ void chartsBasebandTrigger::fine_filterbank_compute_worker() {
 
                 if (_auto_dump_enabled) {
                     const double now_s = current_time();
-                    if (_total_auto_dumps >= _max_total_dumps
-                        || !check_and_record_hourly_cap_locked(now_s)) {
+                    std::lock_guard<std::mutex> qlk(_dump_queue_mutex);
+                    if (_dump_queue.size() >= 4U) {
+                        alert_rec["dump_enqueued"] = false;
+                        alert_rec["dump_skip_reason"] = "dump_queue_full";
+                    } else if (_total_auto_dumps >= _max_total_dumps
+                               || !check_and_record_hourly_cap_locked(now_s)) {
                         _rejected_rate_cap++;
                         alert_rec["dump_enqueued"] = false;
                         alert_rec["dump_skip_reason"] = "rate_limit_or_total_cap";
@@ -1015,6 +1136,7 @@ void chartsBasebandTrigger::fine_filterbank_compute_worker() {
                         dreq.width_bins = ev.width_bins;
                         dreq.width_ms = ev.width_ms;
                         dreq.toa_unix_ns = ev.toa_unix_ns;
+                        dreq.ref_freq_mhz = ev.ref_freq_mhz;
                         dreq.sweep_s = ev.sweep_s;
                         dreq.pre_margin_s = _pre_margin_s;
                         dreq.post_margin_s = _post_margin_s;
@@ -1026,6 +1148,7 @@ void chartsBasebandTrigger::fine_filterbank_compute_worker() {
                         dreq.seq_end = ev.fpga_seq_flow + post_samp;
                         dreq.subband_snrs = ev.subband_snrs;
                         dreq.min_loo_snr = ev.min_loo_snr;
+                        _dump_queue.push_back(std::move(dreq));
                     }
                 } else {
                     alert_rec["dump_enqueued"] = false;
@@ -1039,12 +1162,6 @@ void chartsBasebandTrigger::fine_filterbank_compute_worker() {
             append_alert_jsonl(alert_rec);
 
             if (enqueue_dump) {
-                {
-                    std::lock_guard<std::mutex> qlk(_dump_queue_mutex);
-                    if (_dump_queue.size() < 4) {
-                        _dump_queue.push_back(std::move(dreq));
-                    }
-                }
                 _dump_queue_cv.notify_one();
             }
         }
@@ -1116,13 +1233,18 @@ void chartsBasebandTrigger::execute_dump_request(const DumpRequest& req) {
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
 
+    const double frame_period_s = static_cast<double>(_samples_per_data_set) * _sample_period_s;
     const double window_s =
-        std::max(0.1, static_cast<double>(std::max<int64_t>(0, req.seq_end - req.seq_start))
-                          * _sample_period_s);
-    const uint64_t est_bytes = static_cast<uint64_t>(
-        window_s * static_cast<double>(_subband_ids.size())
-        * (static_cast<double>(_samples_per_data_set) / (_samples_per_data_set * _sample_period_s))
-        * 336.0 * static_cast<double>(req.beam_ids.size()) * static_cast<double>(_sample_bytes));
+        std::max(frame_period_s,
+                 static_cast<double>(std::max<int64_t>(0, req.seq_end - req.seq_start))
+                     * _sample_period_s);
+    const uint64_t est_frames = static_cast<uint64_t>(std::ceil(window_s / frame_period_s)) + 1ULL;
+    const uint64_t per_frame_payload = static_cast<uint64_t>(_samples_per_data_set)
+                                       * static_cast<uint64_t>(_engine.config().n_local_freq)
+                                       * static_cast<uint64_t>(req.beam_ids.size())
+                                       * static_cast<uint64_t>(_sample_bytes);
+    const uint64_t est_bytes =
+        est_frames * static_cast<uint64_t>(_subband_ids.size()) * (28ULL + per_frame_payload);
 
     std::string tier;
     const std::string root = resolve_dump_root(est_bytes, tier);
@@ -1130,6 +1252,38 @@ void chartsBasebandTrigger::execute_dump_request(const DumpRequest& req) {
         ERROR("chartsBasebandTrigger: DISK SAFETY TRIP! Neither {:s} nor {:s} has enough free "
               "space for event {:s}",
               _dump_directory, _fallback_dump_directory, req.event_id);
+        json disk_full_rec = {
+            {"schema_version", "2.0"},
+            {"event_id", req.event_id},
+            {"trigger_type", req.trigger_type},
+            {"reason", req.reason},
+            {"status", "disk_full"},
+            {"error", "Insufficient free disk space in primary and fallback dump directories"},
+            {"storage_tier", tier},
+            {"node_id", _node_id},
+            {"subbands", _subband_ids},
+            {"beam_id", req.beam_id},
+            {"veto_beam_id", req.veto_beam_id},
+            {"selected_beam_ids", req.beam_ids},
+            {"target", req.target_name},
+            {"dm", req.dm},
+            {"snr", req.snr},
+            {"requested_seq_start", req.seq_start},
+            {"requested_seq_end", req.seq_end},
+            {"estimated_bytes", est_bytes},
+            {"created_utc", unix_ns_to_iso_utc(now_unix_ns())},
+        };
+        std::lock_guard<std::mutex> lk(_mutex);
+        if (req.trigger_type == "dispersed_auto" && _total_auto_dumps > 0) {
+            --_total_auto_dumps;
+            if (!_auto_dump_timestamps_s.empty()) {
+                _auto_dump_timestamps_s.pop_back();
+            }
+        }
+        _recent_dumps.push_back(std::move(disk_full_rec));
+        while (_recent_dumps.size() > 32) {
+            _recent_dumps.pop_front();
+        }
         return;
     }
 
@@ -1147,6 +1301,7 @@ void chartsBasebandTrigger::execute_dump_request(const DumpRequest& req) {
         {"reason", req.reason},
         {"status", slice.ok ? "ok" : "error"},
         {"error", slice.error},
+        {"truncated", slice.truncated},
         {"storage_tier", tier},
         {"node_id", _node_id},
         {"subbands", _subband_ids},
@@ -1168,6 +1323,7 @@ void chartsBasebandTrigger::execute_dump_request(const DumpRequest& req) {
         {"min_loo_snr", req.min_loo_snr},
         {"toa_unix_ns", req.toa_unix_ns},
         {"toa_utc", unix_ns_to_iso_utc(req.toa_unix_ns)},
+        {"ref_freq_mhz", req.ref_freq_mhz},
         {"sweep_s", req.sweep_s},
         {"pre_margin_s", req.pre_margin_s},
         {"post_margin_s", req.post_margin_s},
@@ -1195,11 +1351,18 @@ void chartsBasebandTrigger::execute_dump_request(const DumpRequest& req) {
         {"dump_dir", out_dir},
         {"created_utc", unix_ns_to_iso_utc(now_unix_ns())},
     };
-    write_json_atomic(std::filesystem::path(out_dir) / "trigger_event.json", manifest);
+    if (slice.ok) {
+        if (!write_json_atomic(std::filesystem::path(out_dir) / "trigger_event.json", manifest)) {
+            manifest["status"] = "error";
+            manifest["error"] = "Failed to write trigger_event.json";
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lk(_mutex);
-        _last_dump_path = out_dir;
+        if (slice.ok) {
+            _last_dump_path = out_dir;
+        }
         _recent_dumps.push_back(manifest);
         while (_recent_dumps.size() > 32) {
             _recent_dumps.pop_front();
@@ -1207,10 +1370,18 @@ void chartsBasebandTrigger::execute_dump_request(const DumpRequest& req) {
     }
 
     if (slice.ok) {
+        std::ostringstream beams_oss;
+        for (std::size_t i = 0; i < req.beam_ids.size(); ++i) {
+            if (i > 0) {
+                beams_oss << ",";
+            }
+            beams_oss << req.beam_ids[i];
+        }
         INFO("chartsBasebandTrigger: Dumped Tier-1 baseband event {:s} -> {:s} ({:.2f} MiB, "
-             "beams=[{}], seq=[{:d}..{:d}], {:.2f}s, tier={:s})",
+             "beams=[{:s}], seq=[{:d}..{:d}], truncated={:s}, {:.2f}s, tier={:s})",
              req.event_id, out_dir, static_cast<double>(slice.total_bytes) / (1024.0 * 1024.0),
-             req.beam_ids.size(), slice.actual_seq_start, slice.actual_seq_end, dump_s, tier);
+             beams_oss.str(), slice.actual_seq_start, slice.actual_seq_end,
+             slice.truncated ? "true" : "false", dump_s, tier);
     } else {
         ERROR("chartsBasebandTrigger: Dump failed for event {:s}: {:s}", req.event_id, slice.error);
     }
@@ -1296,6 +1467,8 @@ json chartsBasebandTrigger::status() const {
         {"min_free_disk_gb", _min_free_disk_gb},
         {"max_dumps_per_hour", _max_dumps_per_hour},
         {"max_total_dumps", _max_total_dumps},
+        {"manual_trigger_cooldown_s", _manual_cooldown_s},
+        {"max_manual_dumps_per_hour", _max_manual_dumps_per_hour},
         {"auto_dumps_written", _total_auto_dumps},
         {"manual_dumps_written", _total_manual_dumps},
         {"total_dispersed_alerts", st.alerts_emitted},
@@ -1335,7 +1508,10 @@ json chartsBasebandTrigger::status() const {
              {"dt_ms", cfg.dt_bin_s * 1e3},
              {"f_low_mhz", _engine.f_low_mhz()},
              {"f_high_mhz", _engine.f_high_mhz()},
+             {"ref_freq_mhz", cfg.ref_freq_mhz},
              {"z_ring_mib", static_cast<double>(st.ring_bytes) / (1024.0 * 1024.0)},
+             {"dropped_bins", st.dropped_bins},
+             {"seq_gaps", st.seq_gaps},
              {"rejected_dm0", st.rejected_dm0},
              {"rejected_veto", st.rejected_veto},
              {"rejected_subband", st.rejected_subband},
@@ -1465,6 +1641,28 @@ json chartsBasebandTrigger::manual_trigger(const json& req) {
         if (bid >= _max_beams) {
             throw std::invalid_argument("beam_id out of range");
         }
+
+        const double now_s = current_time();
+        if (_has_last_manual_trigger && _manual_cooldown_s > 0.0
+            && (now_s - _last_manual_trigger_s) < _manual_cooldown_s) {
+            throw std::runtime_error(fmt::format(
+                "manual_trigger cooldown active ({:.2f}s remaining)",
+                _manual_cooldown_s - (now_s - _last_manual_trigger_s)));
+        }
+        while (!_manual_dump_timestamps_s.empty()
+               && (now_s - _manual_dump_timestamps_s.front()) > 3600.0) {
+            _manual_dump_timestamps_s.pop_front();
+        }
+        if (_manual_dump_timestamps_s.size() >= _max_manual_dumps_per_hour) {
+            throw std::runtime_error(fmt::format("manual_trigger hourly cap reached ({:d}/hr)",
+                                                 _max_manual_dumps_per_hour));
+        }
+
+        std::lock_guard<std::mutex> qlk(_dump_queue_mutex);
+        if (_dump_queue.size() >= 4U) {
+            throw std::runtime_error("manual_trigger rejected: dump queue full (max 4)");
+        }
+
         uint32_t vbid = (_max_beams >= 2) ? (_max_beams - 1U) : bid;
         for (const auto& bt : targets) {
             if (bt.role == "veto") {
@@ -1482,6 +1680,10 @@ json chartsBasebandTrigger::manual_trigger(const json& req) {
 
         const uint64_t ev_num = ++_event_counter;
         _total_manual_dumps++;
+        _has_last_manual_trigger = true;
+        _last_manual_trigger_s = now_s;
+        _manual_dump_timestamps_s.push_back(now_s);
+
         const uint64_t toa_ns = t_new * 1000ULL;
         const std::string tname = req.value("target_name", bspec.target_name);
         dreq.event_id = fmt::format("{:s}_manual_{:s}_b{:d}_ev{:04d}",
@@ -1501,6 +1703,7 @@ json chartsBasebandTrigger::manual_trigger(const json& req) {
         dreq.dm = dm;
         dreq.snr = 0.0f;
         dreq.toa_unix_ns = toa_ns;
+        dreq.ref_freq_mhz = _engine.config().ref_freq_mhz;
         dreq.sweep_s = sweep_s;
         dreq.pre_margin_s = pre_s;
         dreq.post_margin_s = post_s;
@@ -1510,10 +1713,6 @@ json chartsBasebandTrigger::manual_trigger(const json& req) {
             static_cast<int64_t>(std::llround(total_span_s / _sample_period_s));
         dreq.seq_end = seq_new;
         dreq.seq_start = std::max(seq_old, seq_new - span_samp);
-    }
-
-    {
-        std::lock_guard<std::mutex> qlk(_dump_queue_mutex);
         _dump_queue.push_back(dreq);
     }
     _dump_queue_cv.notify_one();

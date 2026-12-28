@@ -744,10 +744,12 @@ void chartsTriggeredRawWrite::stream_worker(std::size_t idx) {
         bool frame_has_seq = false;
         int64_t frame_seq = 0;
         if (auto cm = get_charts_metadata(buf, static_cast<int>(frame_id))) {
-            frame_seq = cm->get_fpga_seq_num();
-            frame_has_seq = true;
-            _last_seen_seq[idx].store(frame_seq, std::memory_order_release);
-            _has_seen_seq[idx].store(true, std::memory_order_release);
+            if (cm->has_fpga_seq_num()) {
+                frame_seq = cm->get_fpga_seq_num();
+                frame_has_seq = true;
+                _last_seen_seq[idx].store(frame_seq, std::memory_order_release);
+                _has_seen_seq[idx].store(true, std::memory_order_release);
+            }
         }
 
         if (_active_job_count.load(std::memory_order_acquire) > 0) {
