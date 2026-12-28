@@ -5,6 +5,7 @@
 #include "chartsConstants.hpp"
 #include "chartsMetadata.hpp"
 #include "chartsMvdr.hpp"
+#include "chartsPrometheusMetrics.hpp"
 #include "chordMetadata.hpp"
 #include "cudaDirectBeamTracker.cuh"
 #include "cudaDirectBeamTracker.hpp"
@@ -340,6 +341,11 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
         if (group->gains_file.empty() && !_gains_file.empty()) {
             group->gains_file = _gains_file;
         }
+        if (group->gains_reload_timestamp_s <= 0.0 && !group->gains_file.empty()) {
+            using namespace std::chrono;
+            group->gains_reload_timestamp_s =
+                duration_cast<duration<double>>(system_clock::now().time_since_epoch()).count();
+        }
         if (group->sefd_weights_file.empty() && !_sefd_weights_file.empty()) {
             group->sefd_weights_file = _sefd_weights_file;
         }
@@ -563,6 +569,8 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
                         group->config.targets[beam_id].calibrated = src["calibrated"].get<bool>();
                     }
                     group->config.config_generation++;
+                    charts_prom::DirectTrackerPromMetrics::instance().last_group_refresh_ms.store(
+                        0, std::memory_order_release);
 
                     conn.send_text_reply(fmt::format("Target updated for beam {:d}\n", beam_id));
                 } catch (const std::exception& e) {
@@ -626,6 +634,8 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
                     group->config.targets[beam_id].celestial.is_set = true;
                     group->config.targets[beam_id].grid_index = -1;
                     group->config.config_generation++;
+                    charts_prom::DirectTrackerPromMetrics::instance().last_group_refresh_ms.store(
+                        0, std::memory_order_release);
 
                     conn.send_text_reply(
                         fmt::format("Celestial target set for beam {:d}\n", beam_id));
@@ -692,6 +702,8 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
                         tgt.calibrated = j["calibrated"].get<bool>();
                     }
                     group->config.config_generation++;
+                    charts_prom::DirectTrackerPromMetrics::instance().last_group_refresh_ms.store(
+                        0, std::memory_order_release);
 
                     conn.send_text_reply(fmt::format("TLE target set for beam {:d}\n", beam_id));
                 } catch (const std::exception& e) {
@@ -710,6 +722,8 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
                     std::lock_guard<std::mutex> lk(group->group_mutex);
                     group->config.num_active_beams = std::min(count, group->config.max_beams);
                     group->config.config_generation++;
+                    charts_prom::DirectTrackerPromMetrics::instance().last_group_refresh_ms.store(
+                        0, std::memory_order_release);
                     conn.send_text_reply(
                         fmt::format("Active beams set to {:d}\n", group->config.num_active_beams));
                 } catch (const std::exception& e) {
@@ -760,6 +774,8 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
                     group->config.recompute_normalized_taper();
                     group->config.mask_generation++;
                     group->config.config_generation++;
+                    charts_prom::DirectTrackerPromMetrics::instance().last_group_refresh_ms.store(
+                        0, std::memory_order_release);
 
                     conn.send_text_reply(fmt::format("Mask updated: {:d}/{:d} active elements\n",
                                                      group->config.num_active_antennas, n_elem));
@@ -1267,7 +1283,13 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
                         group->min_gain_amp = target_min_amp;
                         group->gain_params_initialized = true;
                         group->gains_generation++;
+                        group->gains_reload_timestamp_s =
+                            std::chrono::duration_cast<std::chrono::duration<double>>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count();
                         group->gains_reloaded_via_rest = true;
+                        charts_prom::DirectTrackerPromMetrics::instance()
+                            .last_group_refresh_ms.store(0, std::memory_order_release);
                         new_gen = group->gains_generation;
                         n_inst = group->instances.size();
                         for (auto* inst : group->instances) {
@@ -1318,6 +1340,13 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
             }
 
             group->endpoints_registered = true;
+        }
+        if (group->rest_prefix == "/direct_tracker") {
+            using namespace std::chrono;
+            const double now_s =
+                duration_cast<duration<double>>(system_clock::now().time_since_epoch()).count();
+            charts_prom::publish_direct_tracker_group_metrics(
+                group->config, now_s, group->gains_generation, group->gains_reload_timestamp_s);
         }
     }
 
@@ -2682,14 +2711,60 @@ void cudaDirectBeamTrackerCommand::finalize_frame() {
         _last_beam_power.assign(_h_beam_power, _h_beam_power + n_floats);
     }
     const double exec_s = get_last_gpu_execution_time();
+    const double frame_s = static_cast<double>(_samples_per_data_set) * _sample_period_s;
     if (_tracker_kernel_time && exec_s > 0.0) {
         _tracker_kernel_time->add_sample(exec_s * 1e3);
     }
     if (_tracker_realtime_budget && exec_s > 0.0) {
-        const double frame_ms =
-            static_cast<double>(_samples_per_data_set) * _sample_period_s * 1e3;
+        const double frame_ms = frame_s * 1e3;
         if (frame_ms > 0.0) {
             _tracker_realtime_budget->add_sample((exec_s * 1e3 / frame_ms) * 100.0);
+        }
+    }
+
+    if (_rest_prefix == "/direct_tracker") {
+        auto& pm = charts_prom::DirectTrackerPromMetrics::instance();
+        const int sb =
+            charts_prom::resolve_subband_index(_freq_start_hz, _num_local_freq, _freq_step_hz);
+        const std::string sb_lbl = std::to_string(sb);
+        pm.frames_processed_total.labels({sb_lbl}).inc();
+
+        const std::size_t sb_slot = static_cast<std::size_t>(sb) % pm.last_subband_refresh_ms.size();
+        if (charts_prom::should_refresh_now(pm.last_subband_refresh_ms[sb_slot], 1000)) {
+            pm.kernel_exec_seconds.labels({sb_lbl}).set(exec_s);
+            pm.realtime_budget_ratio.labels({sb_lbl})
+                .set((frame_s > 0.0) ? (exec_s / frame_s) : 0.0);
+        }
+
+        if (charts_prom::should_refresh_now(pm.last_group_refresh_ms, 1000)) {
+            std::shared_ptr<TrackerGroup> group;
+            {
+                std::lock_guard<std::mutex> reg_lock(_registry_mutex);
+                auto it = _tracker_groups.find(_rest_prefix);
+                if (it != _tracker_groups.end()) {
+                    group = it->second;
+                }
+            }
+            if (group) {
+                DirectBeamTrackerConfig snap_cfg;
+                std::uint64_t snap_gains_gen = 1;
+                double snap_gains_ts = 0.0;
+                {
+                    std::lock_guard<std::mutex> glock(group->group_mutex);
+                    snap_cfg = group->config;
+                    snap_gains_gen = group->gains_generation;
+                    snap_gains_ts = group->gains_reload_timestamp_s;
+                }
+                double ts_utc = _last_timestamp_utc.load(std::memory_order_relaxed);
+                if (ts_utc <= 0.0) {
+                    using namespace std::chrono;
+                    ts_utc =
+                        duration_cast<duration<double>>(system_clock::now().time_since_epoch())
+                            .count();
+                }
+                charts_prom::publish_direct_tracker_group_metrics(snap_cfg, ts_utc, snap_gains_gen,
+                                                                  snap_gains_ts);
+            }
         }
     }
 }

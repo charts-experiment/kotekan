@@ -1,5 +1,6 @@
 #include "chartsConstants.hpp"
 #include "chartsFastSlowBridge.hpp"
+#include "chartsPrometheusMetrics.hpp"
 #include "cudaAntennaMaskCommand.hpp"
 
 #include "chartsMetadata.hpp"
@@ -232,6 +233,11 @@ cudaAntennaMaskCommand::cudaAntennaMaskCommand(Config& config, const std::string
         kotekan::charts_fast_slow::FastSlowBridge::instance().publish_antenna_mask(
             "/direct_tracker",
             std::vector<std::uint8_t>(_shared_mask.begin(), _shared_mask.end()));
+        charts_prom::publish_antenna_mask_group_metrics(_shared_mask, _shared_metrics,
+                                                        static_cast<std::size_t>(_num_elements));
+        charts_prom::AntennaMaskPromMetrics::instance()
+            .clip_fraction_mean.labels({std::to_string(_subband_id)})
+            .set(0.0);
 
         if (!_endpoints_registered) {
             auto& rest = restServer::instance();
@@ -1066,12 +1072,24 @@ void cudaAntennaMaskCommand::finalize_frame() {
 
     if (!_last_frame_inspected || _last_inspected_spectra == 0 || !_h_raw_stats) {
         std::lock_guard<std::mutex> lk(_global_mutex);
-        std::lock_guard<std::mutex> mlk(_metric_mutex);
-        _last_power_rms.assign(_num_elements, 0.0f);
-        _last_clip_fraction.assign(_num_elements, 0.0f);
-        _last_active_mask.resize(_num_elements);
-        for (int a = 0; a < _num_elements; ++a) {
-            _last_active_mask[a] = _shared_mask[a];
+        {
+            std::lock_guard<std::mutex> mlk(_metric_mutex);
+            _last_power_rms.assign(_num_elements, 0.0f);
+            _last_clip_fraction.assign(_num_elements, 0.0f);
+            _last_active_mask.resize(_num_elements);
+            for (int a = 0; a < _num_elements; ++a) {
+                _last_active_mask[a] = _shared_mask[a];
+            }
+        }
+        auto& pm = charts_prom::AntennaMaskPromMetrics::instance();
+        if (charts_prom::should_refresh_now(pm.last_group_refresh_ms, 1000)) {
+            charts_prom::publish_antenna_mask_group_metrics(
+                _shared_mask, _shared_metrics, static_cast<std::size_t>(_num_elements));
+        }
+        const std::size_t sb_slot =
+            static_cast<std::size_t>(std::max(0, _subband_id)) % pm.last_subband_refresh_ms.size();
+        if (charts_prom::should_refresh_now(pm.last_subband_refresh_ms[sb_slot], 1000)) {
+            pm.clip_fraction_mean.labels({std::to_string(_subband_id)}).set(0.0);
         }
         return;
     }
@@ -1359,6 +1377,29 @@ void cudaAntennaMaskCommand::finalize_frame() {
             _last_chan_power.assign(_h_chan_power, _h_chan_power + chan_elems);
         } else {
             _last_chan_power.clear();
+        }
+    }
+
+    {
+        auto& pm = charts_prom::AntennaMaskPromMetrics::instance();
+        if (mask_changed || charts_prom::should_refresh_now(pm.last_group_refresh_ms, 1000)) {
+            charts_prom::publish_antenna_mask_group_metrics(
+                _shared_mask, _shared_metrics, static_cast<std::size_t>(_num_elements));
+        }
+        const std::size_t sb_slot =
+            static_cast<std::size_t>(std::max(0, _subband_id)) % pm.last_subband_refresh_ms.size();
+        if (charts_prom::should_refresh_now(pm.last_subband_refresh_ms[sb_slot], 1000)) {
+            double clip_sum = 0.0;
+            int active_cnt = 0;
+            for (int a = 0; a < _num_elements; ++a) {
+                if (_shared_mask[a] != 0U) {
+                    clip_sum += static_cast<double>(elem_clip_frac[a]);
+                    active_cnt++;
+                }
+            }
+            const double clip_mean =
+                (active_cnt > 0) ? (clip_sum / static_cast<double>(active_cnt)) : 0.0;
+            pm.clip_fraction_mean.labels({std::to_string(_subband_id)}).set(clip_mean);
         }
     }
 }

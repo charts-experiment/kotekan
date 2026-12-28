@@ -3,14 +3,16 @@
 #include "NDArray.hpp"        // for GenericNDArray
 #include "StageFactory.hpp"   // for REGISTER_KOTEKAN_STAGE
 #include "chartsMetadata.hpp" // for get_charts_metadata
-#include "kotekanLogging.hpp" // for INFO, WARN, ERROR, FATAL_ERROR
-#include "metadata.hpp"       // for metadataObject
-#include "restServer.hpp"     // for restServer
-#include "visUtil.hpp"        // for current_time, double_to_ts
+#include "kotekanLogging.hpp"    // for INFO, WARN, ERROR, FATAL_ERROR
+#include "metadata.hpp"          // for metadataObject
+#include "prometheusMetrics.hpp" // for Counter, Gauge, MetricFamily, Metrics
+#include "restServer.hpp"        // for restServer
+#include "visUtil.hpp"           // for current_time, double_to_ts
 
 #include "fmt.hpp" // for format
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <errno.h>
 #include <fcntl.h>
@@ -32,6 +34,29 @@ using nlohmann::json;
 REGISTER_KOTEKAN_STAGE(chartsTriggeredRawWrite);
 
 namespace {
+
+struct TriggeredWriterPromMetrics {
+    kotekan::prometheus::MetricFamily<kotekan::prometheus::Counter>& frames_written_total;
+    kotekan::prometheus::MetricFamily<kotekan::prometheus::Counter>& frames_dropped_total;
+    kotekan::prometheus::MetricFamily<kotekan::prometheus::Counter>& bytes_written_total;
+    kotekan::prometheus::MetricFamily<kotekan::prometheus::Gauge>& active_jobs;
+
+    static TriggeredWriterPromMetrics& instance() {
+        static TriggeredWriterPromMetrics inst;
+        return inst;
+    }
+
+private:
+    TriggeredWriterPromMetrics() :
+        frames_written_total(kotekan::prometheus::Metrics::instance().add_counter(
+            "kotekan_triggered_writer_frames_written_total", "/triggered_writer", {"stream"})),
+        frames_dropped_total(kotekan::prometheus::Metrics::instance().add_counter(
+            "kotekan_triggered_writer_frames_dropped_total", "/triggered_writer", {"stream"})),
+        bytes_written_total(kotekan::prometheus::Metrics::instance().add_counter(
+            "kotekan_triggered_writer_bytes_written_total", "/triggered_writer", {"stream"})),
+        active_jobs(kotekan::prometheus::Metrics::instance().add_gauge(
+            "kotekan_triggered_writer_active_jobs", "/triggered_writer", {"endpoint"})) {}
+};
 
 bool write_all(int fd, const void* data, std::size_t size) {
     const auto* ptr = static_cast<const uint8_t*>(data);
@@ -258,7 +283,12 @@ chartsTriggeredRawWrite::chartsTriggeredRawWrite(Config& config, const std::stri
     }
     for (auto& stream : _streams) {
         stream.buf->register_consumer(unique_name);
+        auto& pm = TriggeredWriterPromMetrics::instance();
+        pm.frames_written_total.labels({stream.file_name}).inc(0);
+        pm.frames_dropped_total.labels({stream.file_name}).inc(0);
+        pm.bytes_written_total.labels({stream.file_name}).inc(0);
     }
+    TriggeredWriterPromMetrics::instance().active_jobs.labels({_endpoint}).set(0.0);
 
     auto& server = kotekan::restServer::instance();
     server.register_get_callback(_endpoint, [this](kotekan::connectionInstance& conn) {
@@ -576,6 +606,8 @@ json chartsTriggeredRawWrite::trigger(const json& request) {
         _active_jobs.push_back(new_job);
         _active_job_count.store(static_cast<uint32_t>(_active_jobs.size()),
                                 std::memory_order_release);
+        TriggeredWriterPromMetrics::instance().active_jobs.labels({_endpoint}).set(
+            static_cast<double>(_active_jobs.size()));
         INFO("{:s}: Started job {:d} ('{:s}') -> {:s} ({:d} files/stream, {:d} frames/file, "
              "beam_ids={:s})",
              unique_name, new_job->job_id, new_job->job_name, new_job->out_dir,
@@ -613,6 +645,8 @@ void chartsTriggeredRawWrite::finish_job_stream_locked(const std::shared_ptr<Rec
                        _active_jobs.end());
     _active_job_count.store(static_cast<uint32_t>(_active_jobs.size()),
                             std::memory_order_release);
+    TriggeredWriterPromMetrics::instance().active_jobs.labels({_endpoint}).set(
+        static_cast<double>(_active_jobs.size()));
 
     INFO("{:s}: Completed job {:d} ('{:s}') in {:.2f} s ({:s})", unique_name, job->job_id,
          job->job_name, summary.value("elapsed_s", 0.0), job->out_dir);
@@ -642,6 +676,24 @@ void chartsTriggeredRawWrite::stream_worker(std::size_t idx) {
     std::map<uint64_t, LocalFileState> open_files;
     std::vector<uint8_t> slice_scratch;
     uint32_t frame_id = 0;
+    auto& prom = TriggeredWriterPromMetrics::instance();
+    auto& stream_written_ctr = prom.frames_written_total.labels({file_name});
+    auto& stream_dropped_ctr = prom.frames_dropped_total.labels({file_name});
+    auto& stream_bytes_ctr = prom.bytes_written_total.labels({file_name});
+    auto& endpoint_active_jobs = prom.active_jobs.labels({_endpoint});
+    auto last_active_jobs_refresh = std::chrono::steady_clock::now() - std::chrono::seconds(2);
+    auto maybe_refresh_active_jobs = [&]() {
+        if (idx != 0)
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_active_jobs_refresh)
+                .count()
+            >= 1000) {
+            endpoint_active_jobs.set(
+                static_cast<double>(_active_job_count.load(std::memory_order_relaxed)));
+            last_active_jobs_refresh = now;
+        }
+    };
 
     auto close_local = [&](LocalFileState& st) {
         if (st.is_open) {
@@ -657,6 +709,7 @@ void chartsTriggeredRawWrite::stream_worker(std::size_t idx) {
     };
 
     while (!stop_thread) {
+        maybe_refresh_active_jobs();
         const timespec timeout = double_to_ts(current_time() + 0.1);
         const int wait_rc =
             buf->wait_for_full_frame_timeout(unique_name, static_cast<int>(frame_id), timeout);
@@ -771,6 +824,7 @@ void chartsTriggeredRawWrite::stream_worker(std::size_t idx) {
                             fmt::format(fmt("Cannot open {:s}: {:s}"), fstate.open_path,
                                         strerror(errno));
                         ERROR("{:s}: {:s}", unique_name, err);
+                        stream_dropped_ctr.inc();
                         std::lock_guard<std::mutex> lock(_mutex);
                         job->error = err;
                         job->stop_requested = true;
@@ -813,6 +867,7 @@ void chartsTriggeredRawWrite::stream_worker(std::size_t idx) {
                     const std::string err = fmt::format(fmt("Write failed for {:s}: {:s}"),
                                                         fstate.open_path, strerror(write_errno));
                     ERROR("{:s}: {:s}", unique_name, err);
+                    stream_dropped_ctr.inc();
                     const std::string failed_path = fstate.open_path;
                     const uint32_t written_frames = fstate.frame_ctr;
                     const off_t valid_bytes = fstate.last_complete_offset;
@@ -855,6 +910,8 @@ void chartsTriggeredRawWrite::stream_worker(std::size_t idx) {
                     std::lock_guard<std::mutex> lock(_mutex);
                     job->frames_written[idx]++;
                     job->bytes_written[idx] += bytes_this_frame;
+                    stream_written_ctr.inc();
+                    stream_bytes_ctr.inc(bytes_this_frame);
                     if (completed_file) {
                         job->files_written[idx] = fstate.local_file_num;
                     }
