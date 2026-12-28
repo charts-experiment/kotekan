@@ -185,7 +185,8 @@ if(CUDAToolkit_FOUND)
         test_closed_loop_baseband_trigger_suite.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../lib/cuda/cudaBeamUpchannelize.cu)
     target_link_libraries(test_closed_loop_baseband_trigger_suite
-                          PRIVATE kotekan_stages kotekan_core kotekan_metadata kotekan_utils
-                                  CUDA::cudart Threads::Threads)
+                          PRIVATE kotekan_stages kotekan_core -Wl,--whole-archive kotekan_metadata
+                                  -Wl,--no-whole-archive kotekan_utils CUDA::cudart
+                                  Threads::Threads)
     target_include_directories(test_closed_loop_baseband_trigger_suite PRIVATE ${COMMON_INCLUDE_DIRS})
 endif()

@@ -52,6 +52,7 @@ public:
         uint64_t actual_time_start_us = 0;
         uint64_t actual_time_end_us = 0;
         uint32_t torn_retries = 0;
+        bool truncated = false;
     };
 
     BasebandHostRingBuffer() = default;
@@ -59,7 +60,8 @@ public:
     /// Allocate ring memory for num_subbands x ring_frames x frame_bytes (bounded by max_ring_gib).
     void configure(std::size_t num_subbands, std::size_t frame_bytes, uint32_t max_beams,
                    uint32_t sample_bytes, double ring_duration_s, double frame_period_s,
-                   double max_ring_gib);
+                   double max_ring_gib, int64_t samples_per_data_set = 15360,
+                   double sample_period_s = charts::constants::fpga_time_resolution_s);
 
     /// Lock-free write of one Tier-1 formed-beam frame into subband sb.
     void push_frame(std::size_t sb, const uint8_t* data, std::size_t bytes, const FrameMeta& meta);
@@ -87,6 +89,12 @@ public:
 
     std::size_t ring_frames() const {
         return _ring_frames;
+    }
+    std::size_t desired_frames() const {
+        return _desired_frames;
+    }
+    bool was_clamped() const {
+        return _clamped_by_max_gib;
     }
     std::size_t num_subbands() const {
         return _subbands.size();
@@ -117,11 +125,17 @@ private:
         std::atomic<uint64_t> write_count{0};
     };
 
+    static bool read_slot_meta(const Slot& slot, FrameMeta& out, int max_attempts = 4);
+
     std::size_t _frame_bytes = 0;
     std::size_t _ring_frames = 0;
+    std::size_t _desired_frames = 0;
+    bool _clamped_by_max_gib = false;
     uint32_t _max_beams = 1;
     uint32_t _sample_bytes = 1;
     double _frame_period_s = 0.0512;
+    int64_t _samples_per_data_set = 15360;
+    double _sample_period_s = charts::constants::fpga_time_resolution_s;
     std::vector<std::unique_ptr<SubbandRing>> _subbands;
 };
 
@@ -174,6 +188,7 @@ private:
         uint32_t width_bins = 1;
         double width_ms = 0.0;
         uint64_t toa_unix_ns = 0;
+        double ref_freq_mhz = charts::constants::charts_frequency_end_hz * 1.0e-6;
         double sweep_s = 0.0;
         double pre_margin_s = 0.3;
         double post_margin_s = 0.3;
@@ -223,6 +238,8 @@ private:
     double _min_free_disk_gb = 25.0;
     uint32_t _max_dumps_per_hour = 12;
     uint32_t _max_total_dumps = 200;
+    double _manual_cooldown_s = 5.0;
+    uint32_t _max_manual_dumps_per_hour = 30;
     std::vector<int> _trigger_cpu_affinity;
 
     BasebandHostRingBuffer _ring;
@@ -235,7 +252,10 @@ private:
     uint64_t _total_auto_dumps = 0;
     uint64_t _total_manual_dumps = 0;
     uint64_t _rejected_rate_cap = 0;
+    bool _has_last_manual_trigger = false;
+    double _last_manual_trigger_s = 0.0;
     std::deque<double> _auto_dump_timestamps_s;
+    std::deque<double> _manual_dump_timestamps_s;
     std::deque<nlohmann::json> _recent_alerts;
     std::deque<nlohmann::json> _recent_dumps;
     nlohmann::json _last_dispersed_event;

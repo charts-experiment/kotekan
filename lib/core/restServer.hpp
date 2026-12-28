@@ -192,10 +192,10 @@ public:
     /**
      * @brief Start the rest server, should only be called once by the framework
      *
-     * @param bind_address The address to bind too.  Default: 0.0.0.0
+     * @param bind_address The address to bind too.  Default: 127.0.0.1
      * @param port The port to bind.  Default: PORT_REST_SERVER
      */
-    void start(const std::string& bind_address = "0.0.0.0", u_short port = PORT_REST_SERVER);
+    void start(const std::string& bind_address = "127.0.0.1", u_short port = PORT_REST_SERVER);
 
     /**
      * @brief Start the server on several addresses at once, all on @p port.

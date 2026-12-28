@@ -216,7 +216,7 @@ void print_help() {
     printf("Options:\n");
     printf("    --config (-c) [file]           The local JSON config file to use.\n");
     printf("    --bind-address (-b) [ip[,ip...]:port]  The IPv4 address(es) and port to bind"
-           " (default 0.0.0.0:12048)\n");
+           " (default 127.0.0.1:12048)\n");
     printf("    --syslog (-s)                  Send a copy of the output to syslog.\n");
     printf("    --no-stderr (-n)               Disables output to std error if syslog (-s) is "
            "enabled.\n");
@@ -675,7 +675,8 @@ int main(int argc, char** argv) {
     bool dump_yaml = false;
     bool check_config = false;
     bool dry_run = false;
-    std::string bind_address = "0.0.0.0:12048";
+    std::string bind_address = "127.0.0.1:12048";
+    bool bind_address_from_cli = false;
     std::string jinja_variables = "";
     // We disable syslog to start.
     // If only --config is provided, then we only send messages to stderr
@@ -718,6 +719,7 @@ int main(int argc, char** argv) {
                 break;
             case 'b':
                 bind_address = string(optarg);
+                bind_address_from_cli = true;
                 break;
             case 's':
                 __enable_syslog = 1;
@@ -783,39 +785,10 @@ int main(int argc, char** argv) {
     INFO_NON_OO("Kotekan version {:s} starting...", get_kotekan_version());
 
     Config config;
-
-    restServer& rest_server = restServer::instance();
-    // ipv4[,ipv4...]:port, e.g. 127.0.0.1,10.1.2.3:12048 to serve localhost and one interface
-    const std::size_t colon = bind_address.rfind(':');
-    if (colon == std::string::npos || colon == 0 || colon + 1 == bind_address.size()) {
-        ERROR_NON_OO("The bind address {:s} is not valid, it should be in the form "
-                     "ipv4[,ipv4...]:port",
-                     bind_address.c_str());
-        exit(-1);
-    }
-    const std::vector<std::string> bind_addresses = regex_split(bind_address.substr(0, colon), ",");
-    // The port must be a whole number in 0..65535: stoi would accept "12048x" and wrap 70000.
-    const std::string port_str = bind_address.substr(colon + 1);
-    std::size_t parsed = 0;
-    unsigned long port = 0;
-    try {
-        port = std::stoul(port_str, &parsed);
-    } catch (const std::exception&) {
-        parsed = 0;
-    }
-    if (parsed != port_str.size() || port > 65535) {
-        ERROR_NON_OO("The bind port {:s} is not valid, it should be a number from 0 to 65535",
-                     port_str.c_str());
-        exit(-1);
-    }
-    const int bind_port = int(port);
-    // The validation modes must never bind the REST port: the whole point is to
-    // be runnable on a node that already has a kotekan instance on it.
+    const bool has_config_file = (string(config_file_name) != "none");
     const bool validate_only = check_config || dry_run;
-    if (!validate_only)
-        rest_server.start(bind_addresses, bind_port);
 
-    if (string(config_file_name) != "none") {
+    if (has_config_file) {
         std::lock_guard<std::mutex> lock(kotekan_state_lock);
         INFO_NON_OO("Opening config file {:s}", config_file_name);
 
@@ -849,6 +822,8 @@ int main(int argc, char** argv) {
         }
         config.update_config(config_json);
 
+        // The validation modes must never bind the REST port: the whole point is to
+        // be runnable on a node that already has a kotekan instance on it.
         if (validate_only) {
             if (dump_config)
                 config.dump_config();
@@ -884,6 +859,48 @@ int main(int argc, char** argv) {
             return problems == 0 ? 0 : 1;
         }
 
+        // Apply config-driven REST listen address/port when not overridden on CLI.
+        if (!bind_address_from_cli) {
+            const std::string listen_addr =
+                config.get_default<std::string>("/", "rest_server_listen_addr", "127.0.0.1");
+            const int listen_port = config.get_default<int>("/", "rest_server_port", PORT_REST_SERVER);
+            if (listen_addr.find(':') != std::string::npos) {
+                bind_address = listen_addr;
+            } else {
+                bind_address = fmt::format(fmt("{:s}:{:d}"), listen_addr, listen_port);
+            }
+        }
+    }
+
+    restServer& rest_server = restServer::instance();
+    // ipv4[,ipv4...]:port, e.g. 127.0.0.1,10.1.2.3:12048 to serve localhost and one interface
+    const std::size_t colon = bind_address.rfind(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 == bind_address.size()) {
+        ERROR_NON_OO("The bind address {:s} is not valid, it should be in the form "
+                     "ipv4[,ipv4...]:port",
+                     bind_address.c_str());
+        exit(-1);
+    }
+    const std::vector<std::string> bind_addresses = regex_split(bind_address.substr(0, colon), ",");
+    // The port must be a whole number in 0..65535: stoi would accept "12048x" and wrap 70000.
+    const std::string port_str = bind_address.substr(colon + 1);
+    std::size_t parsed = 0;
+    unsigned long port = 0;
+    try {
+        port = std::stoul(port_str, &parsed);
+    } catch (const std::exception&) {
+        parsed = 0;
+    }
+    if (parsed != port_str.size() || port > 65535) {
+        ERROR_NON_OO("The bind port {:s} is not valid, it should be a number from 0 to 65535",
+                     port_str.c_str());
+        exit(-1);
+    }
+    const int bind_port = int(port);
+    rest_server.start(bind_addresses, bind_port);
+
+    if (has_config_file) {
+        std::lock_guard<std::mutex> lock(kotekan_state_lock);
         try {
             start_new_kotekan_mode(config, dump_config);
         } catch (const std::exception& ex) {

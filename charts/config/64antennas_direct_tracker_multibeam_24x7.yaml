@@ -18,6 +18,7 @@
 type: config
 log_level: info
 cpu_affinity: [6, 7, 8, 9]
+rest_server_listen_addr: "127.0.0.1"
 rest_server_port: 12048
 
 # Array Dimensions & Sampling Parameters
@@ -491,9 +492,10 @@ closed_loop_baseband_trigger:
     upchan_factor: 16
     filterbank_presum_blocks: 20
     invert_fine_freq_order: true
-    ring_duration_s: 28.0
-    max_ring_gib: 56.0
-    dispersion_history_s: 28.0
+    ring_duration_s: 34.5
+    max_ring_gib: 64.0
+    dispersion_history_s: 34.5
+    ref_freq_mhz: 501.3
     veto_beam_ids: [7]
     dispersed_snr_threshold: 7.5
     dm0_ratio_min: 1.5

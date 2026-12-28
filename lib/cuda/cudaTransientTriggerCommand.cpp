@@ -522,7 +522,9 @@ cudaTransientTriggerCommand::cudaTransientTriggerCommand(Config& config,
 
                 conn.send_json_reply(reply);
             };
-            rest.register_get_callback("/transient_trigger/status", status_cb);
+            const std::string legacy_prefix = config.get_default<std::string>(
+                unique_name, "endpoint_prefix", "/legacy_gpu_transient_trigger");
+            rest.register_get_callback(legacy_prefix + "/status", status_cb);
 
             auto set_thresholds_cb = [](connectionInstance& conn, nlohmann::json& j) {
                 try {
@@ -578,7 +580,7 @@ cudaTransientTriggerCommand::cudaTransientTriggerCommand(Config& config,
                     conn.send_error(e.what(), HTTP_RESPONSE::BAD_REQUEST);
                 }
             };
-            rest.register_post_callback("/transient_trigger/set_thresholds", set_thresholds_cb);
+            rest.register_post_callback(legacy_prefix + "/set_thresholds", set_thresholds_cb);
 
             auto manual_trig_cb = [](connectionInstance& conn, nlohmann::json&) {
                 _manual_trigger_count++;
@@ -586,12 +588,7 @@ cudaTransientTriggerCommand::cudaTransientTriggerCommand(Config& config,
                             _manual_trigger_count.load());
                 conn.send_text_reply("Manual candidate dump trigger queued\n");
             };
-            rest.register_post_callback("/transient_trigger/manual_trigger", manual_trig_cb);
-            auto manual_trig_get_cb = [](connectionInstance& conn) {
-                _manual_trigger_count++;
-                conn.send_text_reply("Manual candidate dump trigger queued\n");
-            };
-            rest.register_get_callback("/transient_trigger/manual_trigger", manual_trig_get_cb);
+            rest.register_post_callback(legacy_prefix + "/manual_trigger", manual_trig_cb);
 
             auto enable_cb = [](connectionInstance& conn, nlohmann::json& j) {
                 try {
@@ -605,7 +602,7 @@ cudaTransientTriggerCommand::cudaTransientTriggerCommand(Config& config,
                     conn.send_error(e.what(), HTTP_RESPONSE::BAD_REQUEST);
                 }
             };
-            rest.register_post_callback("/transient_trigger/enable", enable_cb);
+            rest.register_post_callback(legacy_prefix + "/enable", enable_cb);
 
             _endpoints_registered = true;
         }
