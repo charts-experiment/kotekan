@@ -1,0 +1,489 @@
+##########################################################################################
+# CHARTS 64-antenna correlator + beamformer -> pirate, in one kotekan:
+#   DPDK -> rfsocHandlerShuffle -> zeroSamples -> GPU, one upload per frame, then
+#     cudaChartsBeamformerCommand -> int4 pirate ring -> pirateNetworkSend (FRB search)
+#     cudaShuffleAstron -> cudaCorrelatorAstron -> chartsAccumulate -> corr_freq_{0,1}, 10.24 s
+#   the raw frames also feed the triggered baseband readout (up to 10 s, POST /charts/baseband).
+#
+# 64antennas_beamform_pirate.yaml with the correlator and baseband stages of
+# 64antennas_corr_triggered_baseband.yaml: keep the three in step. The visibility files are the
+# same as those of the correlator-only config.
+#
+# Not runnable as is: the FILL fields, the antennas and num_saved_antennas depend on the run and
+# are written by `charts/scripts/pirate_live.py live --config`. charts/run_node_pirate.sh does
+# every step: probe, config, check, start.
+#
+# Host RAM: 158.5 GB raw frames + 5.8 GB pirate + 2.1 GB of baseband staging per saved antenna
+# (187 GB for 11 antennas, 211 GB for 22). A 10 s capture is 2.0 GB per antenna on disk.
+##########################################################################################
+type: config
+log_level: info
+# DPDK lcores 3-5 excluded (lcore_cpu_map, main_lcore_cpu below)
+# and 10-11 (baseband_capture)
+cpu_affinity: [0, 1, 2, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17, 18,
+               22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+
+num_elements: 64
+element_order: charts_logical
+n_channels_per_packet: 168
+local_subbands_per_packet: 2
+num_local_freq: 336
+num_beams: 256 # B: 128 or 256 (all beams go to pirate); the weight files must have the same B
+
+spectra_per_second: 300000.0
+samples_per_data_set: 15360          # T_raw: 51.2 ms per frame
+frame_arrival_period: samples_per_data_set / spectra_per_second
+bytes_per_dataset: n_channels_per_packet * local_subbands_per_packet * samples_per_data_set
+
+buffer_depth: 240                    # raw frames, 12.3 s: baseband history + 1.5 s of margin
+product_buffer_depth: 10             # host rings of the GPU products (>= gpu_buffer_depth)
+gpu_buffer_depth: 3
+capture_n_frames: 0                  # handler runs until Kotekan exits
+
+exposure_frame_bytes: 48 * num_local_freq
+pirate_frame_bytes: 132 * num_beams * 10752   # one minichunk: fp16 (scale, offset) + int4
+pirate_buffer_frames: 8              # 8 minichunks = 2.2 s per shard before pirate_send drops
+
+# Correlator (cudaCorrelatorAstron)
+num_data_sets: 1
+block_size: 2
+num_blocks: 528                      # (num_elements / block_size) * (num_elements / block_size + 1) / 2
+sizeof_int: 4
+data_format: "cuda_wmma"
+integration_frames: 200              # 10.24 s per file
+correlation_output_frames: 8438      # 24 h + 5.12 s, then kotekan exits
+correlation_frame_bytes: num_local_freq * num_blocks * (block_size*block_size) * 2 * num_data_sets * sizeof_int
+
+# Triggered baseband. A 10 s capture spans up to 197 raw frames and fills 196 staging frames.
+max_capture_seconds: 10.0
+baseband_history_frames: buffer_depth - 30
+baseband_spectra_per_frame: 15360
+baseband_staging_frames: 200
+num_saved_antennas: 1                # pirate_live.py: length of selected_antennas
+
+output_dir: &output_dir FILL         # pirate_live.py: run directory (exposure, descriptors)
+
+telescope:
+  name: ICETelescope
+  log_level: warn
+  sampling_rate: 2457.6
+  fft_length: 8192
+# gps_time: {frame0_nano: FILL}     # pirate_live.py live: from the probe
+
+run_metadata:
+  kotekan_stage: runMetadataWriter
+  base_dir: *output_dir
+  num_antennas: num_elements
+  signal_antennas: FILL              # pirate_live.py --signal-antennas (charts_logical)
+
+main_pool:
+  kotekan_metadata_pool: chartsMetadata
+  num_metadata_objects: 4 * buffer_depth + 6 * product_buffer_depth + 2 * pirate_buffer_frames + 64
+
+##########################################################################################
+# Buffers
+##########################################################################################
+network_capture_buf_0:
+  kotekan_buffer: standard
+  num_frames: buffer_depth
+  frame_size: bytes_per_dataset * num_elements
+  numa_node: 0
+  metadata_pool: main_pool
+  zero_new_frames: true
+
+mask_buffer_zeros_0:
+  kotekan_buffer: standard
+  num_frames: buffer_depth
+  frame_size: samples_per_data_set
+  numa_node: 0
+  metadata_pool: main_pool
+
+network_capture_buf_1:
+  kotekan_buffer: standard
+  num_frames: buffer_depth
+  frame_size: bytes_per_dataset * num_elements
+  numa_node: 0
+  metadata_pool: main_pool
+  zero_new_frames: true
+
+mask_buffer_zeros_1:
+  kotekan_buffer: standard
+  num_frames: buffer_depth
+  frame_size: samples_per_data_set
+  numa_node: 0
+  metadata_pool: main_pool
+
+exposure_buf_0:
+  kotekan_buffer: standard
+  num_frames: product_buffer_depth
+  frame_size: exposure_frame_bytes
+  numa_node: 0
+  metadata_pool: main_pool
+
+exposure_buf_1:
+  kotekan_buffer: standard
+  num_frames: product_buffer_depth
+  frame_size: exposure_frame_bytes
+  numa_node: 0
+  metadata_pool: main_pool
+
+pirate_buf_0:
+  kotekan_buffer: standard
+  num_frames: pirate_buffer_frames
+  frame_size: pirate_frame_bytes
+  numa_node: 0
+  metadata_pool: main_pool
+
+pirate_buf_1:
+  kotekan_buffer: standard
+  num_frames: pirate_buffer_frames
+  frame_size: pirate_frame_bytes
+  numa_node: 0
+  metadata_pool: main_pool
+
+host_correlation_buffer_0:
+  kotekan_buffer: standard
+  num_frames: product_buffer_depth
+  frame_size: correlation_frame_bytes
+  numa_node: 0
+  metadata_pool: main_pool
+
+host_correlation_buffer_1:
+  kotekan_buffer: standard
+  num_frames: product_buffer_depth
+  frame_size: correlation_frame_bytes
+  numa_node: 0
+  metadata_pool: main_pool
+
+integrated_correlation_buffer_0:
+  kotekan_buffer: standard
+  num_frames: product_buffer_depth
+  frame_size: correlation_frame_bytes
+  numa_node: 0
+  metadata_pool: main_pool
+
+integrated_correlation_buffer_1:
+  kotekan_buffer: standard
+  num_frames: product_buffer_depth
+  frame_size: correlation_frame_bytes
+  numa_node: 0
+  metadata_pool: main_pool
+
+# Selected antenna staging; each per-stream buffer holds a full capture.
+baseband_pool:
+  kotekan_metadata_pool: BasebandMetadata
+  num_metadata_objects: baseband_staging_frames * 4 + 32
+
+baseband_output_buffer_0:
+  kotekan_buffer: standard
+  num_frames: baseband_staging_frames
+  frame_size: baseband_spectra_per_frame * num_local_freq * num_saved_antennas
+  metadata_pool: baseband_pool
+
+baseband_output_buffer_1:
+  kotekan_buffer: standard
+  num_frames: baseband_staging_frames
+  frame_size: baseband_spectra_per_frame * num_local_freq * num_saved_antennas
+  metadata_pool: baseband_pool
+
+baseband_output_buffer_merged:
+  kotekan_buffer: standard
+  num_frames: 8
+  frame_size: baseband_spectra_per_frame * num_local_freq * num_saved_antennas
+  metadata_pool: baseband_pool
+
+##########################################################################################
+# Ingest
+##########################################################################################
+dpdk:
+  kotekan_stage: dpdkCore
+  lcore_cpu_map: [3, 5]              # lcore 3 -> port 0, lcore 5 -> port 1
+  main_lcore_cpu: 4
+  lcore_port_map:
+    - [0]
+    - [1]
+  max_rx_pkt_len: 9000
+  rx_ring_size: 4096
+  num_mbufs: 65536
+  mbuf_data_size: 9216
+
+  handlers:
+    - dpdk_handler: rfsocHandlerShuffle
+      out_buffer: network_capture_buf_0
+      alignment: samples_per_data_set
+      mask_buf: mask_buffer_zeros_0
+      first_subband: 0
+      coarse_freq_start: 0
+      num_local_freq: 336
+
+    - dpdk_handler: rfsocHandlerShuffle
+      out_buffer: network_capture_buf_1
+      alignment: samples_per_data_set
+      mask_buf: mask_buffer_zeros_1
+      first_subband: 2
+      coarse_freq_start: 336
+      num_local_freq: 336
+
+zero_samples:
+  kotekan_stage: zeroSamples
+  out_buf: network_capture_buf_0
+  lost_samples_buf: mask_buffer_zeros_0
+  zero_value: 0                      # signed int4 zero (the default 0x88 is (-8,-8))
+  sample_size: num_local_freq * num_elements
+
+zero_samples_1:
+  kotekan_stage: zeroSamples
+  out_buf: network_capture_buf_1
+  lost_samples_buf: mask_buffer_zeros_1
+  zero_value: 0
+  sample_size: num_local_freq * num_elements
+
+##########################################################################################
+# GPU beamformer and correlator, one cudaProcess per shard on the same GPU (distinct gpu_mem names), at
+# /gpu/gpu_<shard> like the correlator (charts/CONTRIBUTING.md), so the monitoring host scrapes
+# REST /gpu_profile/gpu/gpu_<N>. Streams: H2D 0, CHARTS command 2, all D2H copies 1.
+# cudaChartsMinichunkOutput (all beams by default) runs before the beamformer: it copies the
+# minichunk the previous frame completed out of the GPU ring.
+# The correlator reads the same uploaded voltages, after the beamformer on the same stream.
+# The pirate senders read the top-level num_beams.
+# int4_center clipped_mean: pirate has no detrender, and the median centre leaves a +15 sigma
+# pedestal summed over 21504 channels.
+##########################################################################################
+gpu:
+  kernel_path: "lib/cuda/kernels"   # relative: run kotekan from the repository root
+  profiling: true   # REST /gpu_profile/gpu/gpu_<N>, scraped into Prometheus (kotekan_gpu_profile_*)
+  gpu_0:
+    kotekan_stage: cudaProcess
+    gpu_id: 0
+    buffer_depth: 3   # gpu_buffer_depth; cudaShuffleAstron takes a number, not an expression
+    in_buffers:
+      raw: network_capture_buf_0
+      missing: mask_buffer_zeros_0
+    out_buffers:
+      exposure: exposure_buf_0
+      pirate: pirate_buf_0
+      correlation: host_correlation_buffer_0
+    commands:
+      - name: cudaInputData
+        in_buf: raw
+        gpu_mem: charts.voltage.shard0
+        cuda_stream: 0
+      - name: cudaInputData
+        in_buf: missing
+        gpu_mem: charts.missing.shard0
+        cuda_stream: 0
+      - name: cudaSyncInput
+      - name: cudaChartsMinichunkOutput
+        in_buf: raw
+        out_buf: pirate
+        gpu_mem_pirate_ring: charts.pirate_ring.shard0
+        cuda_stream: 1
+      - name: cudaChartsBeamformerCommand
+        output_format: none
+        in_buf: raw
+        shard_id: 0
+        gpu_mem_voltage: charts.voltage.shard0
+        in_buf_missing: missing
+        mask_shard_id: 0
+        gpu_mem_missing: charts.missing.shard0
+        out_buf_exposure: exposure
+        gpu_mem_exposure: charts.exposure.shard0
+        int4_center: clipped_mean
+        pirate_ring_minichunks: 2
+        gpu_mem_pirate_ring: charts.pirate_ring.shard0
+        weights_file: FILL           # pirate_live.py: <weights-dir>/weights_fine_shard0.npy
+        weights_descriptor: FILL     # pirate_live.py: <weights-dir>/weights_fine_shard0.json
+        product_descriptor_file: FILL  # pirate_live.py: <output_dir>/product.shard0.json
+        cuda_stream: 2
+      - name: cudaShuffleAstron
+        gpu_mem_voltage: charts.voltage.shard0
+        gpu_mem_ordered_voltage: charts.ordered_voltage.shard0
+        cuda_stream: 2
+      - name: cudaCorrelatorAstron
+        gpu_mem_voltage: charts.ordered_voltage.shard0
+        gpu_mem_correlation_matrix: charts.correlation.shard0
+        cuda_stream: 2
+      - name: cudaSyncOutput
+      - name: cudaOutputData
+        in_buf: raw
+        gpu_mem: charts.exposure.shard0
+        out_buf: exposure
+        cuda_stream: 1
+      - name: cudaOutputData
+        in_buf: raw
+        gpu_mem: charts.correlation.shard0
+        out_buf: correlation
+        cuda_stream: 1
+
+  gpu_1:
+    kotekan_stage: cudaProcess
+    gpu_id: 0
+    buffer_depth: 3   # gpu_buffer_depth; cudaShuffleAstron takes a number, not an expression
+    in_buffers:
+      raw: network_capture_buf_1
+      missing: mask_buffer_zeros_1
+    out_buffers:
+      exposure: exposure_buf_1
+      pirate: pirate_buf_1
+      correlation: host_correlation_buffer_1
+    commands:
+      - name: cudaInputData
+        in_buf: raw
+        gpu_mem: charts.voltage.shard1
+        cuda_stream: 0
+      - name: cudaInputData
+        in_buf: missing
+        gpu_mem: charts.missing.shard1
+        cuda_stream: 0
+      - name: cudaSyncInput
+      - name: cudaChartsMinichunkOutput
+        in_buf: raw
+        out_buf: pirate
+        gpu_mem_pirate_ring: charts.pirate_ring.shard1
+        cuda_stream: 1
+      - name: cudaChartsBeamformerCommand
+        output_format: none
+        in_buf: raw
+        shard_id: 1
+        gpu_mem_voltage: charts.voltage.shard1
+        in_buf_missing: missing
+        mask_shard_id: 1
+        gpu_mem_missing: charts.missing.shard1
+        out_buf_exposure: exposure
+        gpu_mem_exposure: charts.exposure.shard1
+        int4_center: clipped_mean
+        pirate_ring_minichunks: 2
+        gpu_mem_pirate_ring: charts.pirate_ring.shard1
+        weights_file: FILL           # pirate_live.py: <weights-dir>/weights_fine_shard1.npy
+        weights_descriptor: FILL     # pirate_live.py: <weights-dir>/weights_fine_shard1.json
+        product_descriptor_file: FILL  # pirate_live.py: <output_dir>/product.shard1.json
+        cuda_stream: 2
+      - name: cudaShuffleAstron
+        gpu_mem_voltage: charts.voltage.shard1
+        gpu_mem_ordered_voltage: charts.ordered_voltage.shard1
+        cuda_stream: 2
+      - name: cudaCorrelatorAstron
+        gpu_mem_voltage: charts.ordered_voltage.shard1
+        gpu_mem_correlation_matrix: charts.correlation.shard1
+        cuda_stream: 2
+      - name: cudaSyncOutput
+      - name: cudaOutputData
+        in_buf: raw
+        gpu_mem: charts.exposure.shard1
+        out_buf: exposure
+        cuda_stream: 1
+      - name: cudaOutputData
+        in_buf: raw
+        gpu_mem: charts.correlation.shard1
+        out_buf: correlation
+        cuda_stream: 1
+
+##########################################################################################
+# Outputs
+##########################################################################################
+charts_accumulate_0:
+  kotekan_stage: chartsAccumulate
+  in_buf: host_correlation_buffer_0
+  out_buf: integrated_correlation_buffer_0
+  num_frames_to_accumulate: integration_frames
+
+inspect_frame_0:
+  kotekan_stage: restInspectFrame
+  in_buf: host_correlation_buffer_0
+
+raw_file_write_0:
+  kotekan_stage: rawFileWrite
+  in_buf: integrated_correlation_buffer_0
+  file_name: corr_freq_0
+  base_dir: *output_dir
+  file_ext: bin
+  num_frames_per_file: 1
+  exit_after_n_files: correlation_output_frames
+
+charts_accumulate_1:
+  kotekan_stage: chartsAccumulate
+  in_buf: host_correlation_buffer_1
+  out_buf: integrated_correlation_buffer_1
+  num_frames_to_accumulate: integration_frames
+
+inspect_frame_1:
+  kotekan_stage: restInspectFrame
+  in_buf: host_correlation_buffer_1
+
+raw_file_write_1:
+  kotekan_stage: rawFileWrite
+  in_buf: integrated_correlation_buffer_1
+  file_name: corr_freq_1
+  base_dir: *output_dir
+  file_ext: bin
+  num_frames_per_file: 1
+  exit_after_n_files: correlation_output_frames
+
+# No startup capture: POST /charts/baseband to request an interval.
+baseband_capture:
+  kotekan_stage: chartsTriggeredBasebandReadout
+  cpu_affinity: [10, 11] # One copy thread per stream, off the cores shared by the other stages.
+  in_bufs: [network_capture_buf_0, network_capture_buf_1]
+  out_bufs: [baseband_output_buffer_0, baseband_output_buffer_1]
+  freq_ids: [0, 336]
+  selected_antennas: FILL            # pirate_live.py --signal-antennas
+  num_frames_buffer: baseband_history_frames
+  output_spectra_per_frame: baseband_spectra_per_frame
+  max_dump_samples: max_capture_seconds * spectra_per_second
+  capture_timeout: 30
+  endpoint: /charts/baseband
+  readout_status: charts_triggered_capture
+
+baseband_merge:
+  kotekan_stage: bufferMerge
+  timeout: 0.1
+  in_bufs: [baseband_output_buffer_0, baseband_output_buffer_1]
+  out_buf: baseband_output_buffer_merged
+
+baseband_save:
+  kotekan_stage: BasebandWriter
+  in_buf: baseband_output_buffer_merged
+  num_elements: num_saved_antennas
+  selected_antennas: FILL            # pirate_live.py --signal-antennas
+  antenna_index_convention: charts_logical
+  root_path: *output_dir
+  spectra_per_frame: baseband_spectra_per_frame
+  readout_status: charts_triggered_capture
+  dump_timeout: 60
+
+# The exposure records are only needed by the probe; every visibility file carries its lost
+# samples, and 24 h of records would be 1.7 million files.
+drop_exposure_0:
+  kotekan_stage: dropAllFrames
+  in_buf: exposure_buf_0
+
+drop_exposure_1:
+  kotekan_stage: dropAllFrames
+  in_buf: exposure_buf_1
+
+# pirate senders: both shards to the same receiver, disjoint channel ranges. Frames are dropped
+# (not blocked) while the receiver is down or > 60 % of pirate_buffer_frames behind, so a stalled
+# receiver never stops the beamformer for more than send_timeout.
+pirate_send_0:
+  kotekan_stage: pirateNetworkSend
+  in_buf: pirate_buf_0
+  server_ip: FILL                    # pirate_live.py --server-ip (pirate node, 100 GbE link)
+  server_port: FILL                  # pirate_live.py --port
+  local_ip: FILL                     # pirate_live.py --local-ip (selects the 100 GbE link)
+  freq_channel_range: [0, 10752]
+  ack: false
+  drop_frames: true
+  send_timeout: 5
+  xengine_metadata: FILL             # pirate_live.py: beams, site and unix_ns_at_seq_0
+
+pirate_send_1:
+  kotekan_stage: pirateNetworkSend
+  in_buf: pirate_buf_1
+  server_ip: FILL
+  server_port: FILL
+  local_ip: FILL
+  freq_channel_range: [10752, 21504]
+  ack: false
+  drop_frames: true
+  send_timeout: 5
+  xengine_metadata: FILL
