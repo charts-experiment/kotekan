@@ -815,6 +815,87 @@ class TestSelfTuneTrackerClosedLoop(unittest.TestCase):
             self.assertEqual(rows[0]["hdev_tau_1s"], 0.0004)
             self.assertTrue(rows[0]["watchdog_triggered"])
 
+    def test_step_samples_env_snap_before_solar_burst_guard(self) -> None:
+        """env_snap must be sampled before Loop C so sun_el_deg reaches classify_solar_radio_burst."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tlog = os.path.join(tmp, "telemetry.jsonl")
+            env = stt.EnvironmentTelemetryCollector(include_local_hwmon=False)
+            daemon = stt.ClosedLoopDaemon(
+                base_url="http://127.0.0.1:12048",
+                run_dir=tmp,
+                telemetry_jsonl=tlog,
+                env_collector=env,
+            )
+
+            recent_wf = np.ones((6, 2, 16), dtype=np.float64)
+            recent_freqs = np.linspace(350.0, 380.0, 16)
+            recent_times = np.arange(6, dtype=np.float64)
+            fake_qa = {
+                "total_frames": 100,
+                "window_frames": 100,
+                "seq_gaps": 0,
+                "last_frame_age_s": 1.0,
+                "_recent_clean_waterfall": recent_wf,
+                "_recent_freqs_mhz": recent_freqs,
+                "_recent_times": recent_times,
+            }
+
+            def fake_get(_base: str, path: str, timeout: float = 5.0):
+                if path == "/rfi_mitigation/status":
+                    return {"enabled": True, "flagged_channels": 0, "total_channels": 672, "static_notch_bands_mhz": []}
+                if path == "/direct_tracker/status":
+                    return {"gains_generation": 1, "apply_calibration_gains": True}
+                if path == "/antenna_mask/status":
+                    return {"active_physical_antennas": [0, 4, 32, 36], "dead_antennas": 0, "saturated_antennas": 0, "antennas": []}
+                if path == "/rfi_mitigation/channels":
+                    return {"channels": []}
+                if path == "/endpoints":
+                    return {"GET": []}
+                raise AssertionError(path)
+
+            posted = []
+            seen_sun_el = []
+
+            def fake_post(_base: str, path: str, payload: dict, timeout: float = 5.0):
+                posted.append((path, payload))
+                return {"ok": True}
+
+            def fake_classify(_sun, _off, _freqs, _times, sun_el_deg: float = 0.0):
+                seen_sun_el.append(sun_el_deg)
+                return {
+                    "is_solar_burst": True,
+                    "burst_type": "Type III",
+                    "drift_rate_mhz_s": -25.0,
+                    "protected_ranges_mhz": [[355.0, 370.0]],
+                }
+
+            fake_env_snap = {
+                "timestamp_unix": 1700000000.0,
+                "timestamp_utc": "2026-12-28T16:00:00Z",
+                "metrics": {"sun_el_deg": 45.0},
+                "sources": {},
+            }
+
+            import solar_burst_guard
+
+            with (
+                mock.patch.object(stt, "http_get_json", side_effect=fake_get),
+                mock.patch.object(stt, "http_post_json", side_effect=fake_post),
+                mock.patch.object(stt, "push_rfi_gains", return_value=(False, None, {"source": "none"})),
+                mock.patch.object(daemon.tailer, "poll", return_value=0),
+                mock.patch.object(daemon.tailer, "compute_qa", return_value=dict(fake_qa)),
+                mock.patch.object(env, "sample", return_value=fake_env_snap),
+                mock.patch.object(solar_burst_guard, "classify_solar_radio_burst", side_effect=fake_classify),
+            ):
+                daemon.step()
+
+            self.assertEqual(seen_sun_el, [45.0])
+            self.assertEqual(daemon.solar_protected_ranges_mhz, [[355.0, 370.0]])
+            self.assertIn(
+                ("/rfi_mitigation/solar_burst_exempt", {"ranges_mhz": [[355.0, 370.0]]}),
+                posted,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

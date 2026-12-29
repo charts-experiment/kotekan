@@ -3081,13 +3081,26 @@ class ClosedLoopDaemon:
                     if err.code != 404:
                         raise
 
+        # Sample environmental/ephemeris telemetry before Loop C so sun_el_deg is available to the solar burst guard
+        try:
+            env_snap = self.env_collector.sample()
+        except Exception as exc:
+            env_snap = {
+                "timestamp_unix": round(now, 3),
+                "timestamp_utc": datetime.datetime.fromtimestamp(
+                    now, datetime.timezone.utc
+                ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "metrics": {},
+                "sources": {"collector": f"error: {exc}"},
+            }
+
         # 4. Loop C: Cluster/shoulder-aware persistent-RFI static-notch hysteresis (protected from Solar Radio Bursts)
         notch_info: Dict[str, Any] = {"managed_count": len(self.managed_notch_freqs)}
         if recent_wf is not None and recent_freqs is not None and recent_times is not None and recent_wf.shape[0] >= 4:
             try:
                 from solar_burst_guard import classify_solar_radio_burst
 
-                sun_el = float(env_snap.get("metrics", {}).get("sun_el_deg", qa.get("sun_el_deg", 0.0)) or 0.0) if "env_snap" in locals() else 0.0
+                sun_el = float(env_snap.get("metrics", {}).get("sun_el_deg", qa.get("sun_el_deg", 0.0)) or 0.0)
                 if sun_el > 10.0 and recent_wf.ndim == 3 and recent_wf.shape[1] >= 1:
                     sun_spec = recent_wf[:, 0, :]
                     off_spec = recent_wf[:, -1, :] if recent_wf.shape[1] >= 2 else None
@@ -3137,19 +3150,7 @@ class ClosedLoopDaemon:
         if cal_info.get("event") in ("reloaded", "rejected", "error"):
             cycle_actions.append(f"cal:{cal_info['event']}")
 
-        # 6. Loop E: Hardware/pipeline & outdoor environmental/LNA telemetry snapshot
-        try:
-            env_snap = self.env_collector.sample()
-        except Exception as exc:
-            env_snap = {
-                "timestamp_unix": round(now, 3),
-                "timestamp_utc": datetime.datetime.fromtimestamp(
-                    now, datetime.timezone.utc
-                ).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "metrics": {},
-                "sources": {"collector": f"error: {exc}"},
-            }
-
+        # 6. Loop E: Hardware/pipeline & outdoor environmental/LNA telemetry logging (env_snap sampled before Loop C)
         overall_flagged_pct = round(
             100.0 * float(rfi.get("overall_flagged_chunk_fraction", 0.0)), 2
         )
