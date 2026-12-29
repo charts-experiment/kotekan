@@ -195,4 +195,14 @@ if(CUDAToolkit_FOUND)
     target_link_libraries(test_charts_prometheus_metrics PRIVATE kotekan_core CUDA::cudart
                                                                  Threads::Threads)
     target_include_directories(test_charts_prometheus_metrics PRIVATE ${COMMON_INCLUDE_DIRS})
+
+    # 20. Fused RTX 5090 GPU 2-Tier Rolling Ring + 2-Stage Sub-Band FDMT Trigger Suite & Benchmark
+    add_executable(
+        test_gpu_fdmt_trigger_suite
+        test_gpu_fdmt_trigger_suite.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/cuda/cudaFineFdmtTrigger.cu
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/core/kotekanLogging.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/core/errors.c)
+    target_link_libraries(test_gpu_fdmt_trigger_suite PRIVATE CUDA::cudart Threads::Threads)
+    target_include_directories(test_gpu_fdmt_trigger_suite PRIVATE ${COMMON_INCLUDE_DIRS})
 endif()

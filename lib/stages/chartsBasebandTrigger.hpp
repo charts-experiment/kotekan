@@ -204,6 +204,7 @@ private:
         std::vector<std::vector<uint8_t>> subbands;
     };
 
+    void handle_dispersed_event(const FineDispersedEvent& ev, double elapsed_ms);
     void formed_beam_ingest_worker(std::size_t sb_idx);
     void fine_filterbank_ingest_worker();
     void fine_filterbank_compute_worker();
@@ -247,6 +248,7 @@ private:
     FineChannelDispersedEngine _engine;
 
     mutable std::mutex _mutex;
+    bool _gpu_fdmt_trigger = false;
     bool _enabled = true;
     bool _auto_dump_enabled = true;
     uint64_t _event_counter = 0;
