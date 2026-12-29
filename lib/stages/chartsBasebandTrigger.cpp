@@ -1,6 +1,7 @@
 #include "chartsBasebandTrigger.hpp"
 
 #include "StageFactory.hpp"
+#include "chartsGpuFdmtBridge.hpp"
 #include "chartsMetadata.hpp"
 #include "kotekanLogging.hpp"
 #include "restServer.hpp"
@@ -655,11 +656,16 @@ chartsBasebandTrigger::chartsBasebandTrigger(Config& config, const std::string& 
           std::bind(&chartsBasebandTrigger::main_thread, this)) {
 
     const auto formed_names = config.get<std::vector<std::string>>(unique_name, "formed_beam_bufs");
-    const auto fb_names = config.get<std::vector<std::string>>(unique_name, "fine_filterbank_bufs");
-    if (formed_names.empty() || formed_names.size() != fb_names.size()) {
+    _gpu_fdmt_trigger = config.get_default<bool>(unique_name, "gpu_fdmt_trigger", false);
+    const auto fb_names = config.get_default<std::vector<std::string>>(
+        unique_name, "fine_filterbank_bufs", std::vector<std::string>{});
+    if (formed_names.empty()) {
+        throw std::invalid_argument("chartsBasebandTrigger: formed_beam_bufs must be non-empty");
+    }
+    if (!_gpu_fdmt_trigger && fb_names.size() != formed_names.size()) {
         throw std::invalid_argument(
-            "chartsBasebandTrigger: formed_beam_bufs and fine_filterbank_bufs must be non-empty "
-            "and equal length");
+            "chartsBasebandTrigger: fine_filterbank_bufs must match formed_beam_bufs when "
+            "gpu_fdmt_trigger is false");
     }
 
     _subband_ids = config.get_default<std::vector<int>>(unique_name, "subbands", {});
@@ -720,14 +726,18 @@ chartsBasebandTrigger::chartsBasebandTrigger(Config& config, const std::string& 
 
     // Register buffer consumers
     _formed_bufs.reserve(formed_names.size());
-    _fine_fb_bufs.reserve(fb_names.size());
     for (std::size_t i = 0; i < formed_names.size(); ++i) {
         Buffer* b_form = buffer_container.get_buffer(formed_names[i]);
-        Buffer* b_fb = buffer_container.get_buffer(fb_names[i]);
         b_form->register_consumer(unique_name);
-        b_fb->register_consumer(unique_name);
         _formed_bufs.push_back(b_form);
-        _fine_fb_bufs.push_back(b_fb);
+    }
+    if (!_gpu_fdmt_trigger) {
+        _fine_fb_bufs.reserve(fb_names.size());
+        for (std::size_t i = 0; i < fb_names.size(); ++i) {
+            Buffer* b_fb = buffer_container.get_buffer(fb_names[i]);
+            b_fb->register_consumer(unique_name);
+            _fine_fb_bufs.push_back(b_fb);
+        }
     }
 
     // Configure Real-Time Full-Band 18.75 kHz Dispersed Trigger Engine FIRST so auto-floored
@@ -780,7 +790,19 @@ chartsBasebandTrigger::chartsBasebandTrigger(Config& config, const std::string& 
             fcfg.veto_beam_ids.push_back(static_cast<uint32_t>(vb));
         }
     }
+    // When GPU FDMT is active, keep host _engine lightweight (metadata/sweep math only; zero host
+    // z-ring allocation!) while GPU 0 owns the 2-tier rolling int8 ring + 2-stage FDMT search.
+    if (_gpu_fdmt_trigger) {
+        fcfg.history_s = 1.0;
+    }
     _engine.configure(fcfg);
+
+    if (_gpu_fdmt_trigger) {
+        ChartsGpuFdmtBridge::instance().register_sink(
+            _endpoint_prefix, [this](const FineDispersedEvent& ev, double latency_ms) {
+                handle_dispersed_event(ev, latency_ms);
+            });
+    }
 
     // Configure Host-RAM Tier-1 Baseband Ring Buffer using engine's exact DM=1050 sweep floor
     const double engine_ring_floor_s =
@@ -858,6 +880,9 @@ chartsBasebandTrigger::chartsBasebandTrigger(Config& config, const std::string& 
 }
 
 chartsBasebandTrigger::~chartsBasebandTrigger() {
+    if (_gpu_fdmt_trigger) {
+        ChartsGpuFdmtBridge::instance().unregister_sink(_endpoint_prefix);
+    }
     _stopping.store(true, std::memory_order_release);
     _fb_queue_cv.notify_all();
     _dump_queue_cv.notify_all();
@@ -906,11 +931,25 @@ void chartsBasebandTrigger::main_thread() {
         ingest_threads.emplace_back(&chartsBasebandTrigger::formed_beam_ingest_worker, this, sb);
     }
 
-    std::thread fb_compute_thread(&chartsBasebandTrigger::fine_filterbank_compute_worker, this);
     std::thread dump_thread(&chartsBasebandTrigger::dump_worker_loop, this);
 
-    // Fast zero-backpressure fine-filterbank buffer drain on main_thread
-    fine_filterbank_ingest_worker();
+    if (_gpu_fdmt_trigger) {
+        // GPU 0 (cudaFineFdmtTriggerCommand) performs Tier-2 FDMT entirely on-device and invokes
+        // handle_dispersed_event() asynchronously via ChartsGpuFdmtBridge. Zero CPU filterbank scan!
+        while (!stop_thread) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    } else {
+        std::thread fb_compute_thread(&chartsBasebandTrigger::fine_filterbank_compute_worker, this);
+        // Fast zero-backpressure fine-filterbank buffer drain on main_thread
+        fine_filterbank_ingest_worker();
+
+        _stopping.store(true, std::memory_order_release);
+        _fb_queue_cv.notify_all();
+        if (fb_compute_thread.joinable()) {
+            fb_compute_thread.join();
+        }
+    }
 
     _stopping.store(true, std::memory_order_release);
     _fb_queue_cv.notify_all();
@@ -920,9 +959,6 @@ void chartsBasebandTrigger::main_thread() {
         if (t.joinable()) {
             t.join();
         }
-    }
-    if (fb_compute_thread.joinable()) {
-        fb_compute_thread.join();
     }
     if (dump_thread.joinable()) {
         dump_thread.join();
@@ -1103,116 +1139,127 @@ void chartsBasebandTrigger::fine_filterbank_compute_worker() {
         }
 
         for (const auto& ev : events) {
-            DumpRequest dreq;
-            bool enqueue_dump = false;
-            json alert_rec;
-            {
-                std::lock_guard<std::mutex> lk(_mutex);
-                const uint64_t ev_num = ++_event_counter;
-                const std::string tag = sanitize_tag(ev.target_name);
-                const std::string ev_id = fmt::format("{:s}_{:s}_b{:d}_ev{:04d}",
-                                                      unix_s_to_compact_stamp(ev.toa_unix_ns), tag,
-                                                      ev.beam_id, ev_num);
-                alert_rec = {
-                    {"schema_version", "2.0"},
-                    {"event_id", ev_id},
-                    {"trigger_type", "dispersed_auto"},
-                    {"stage", unique_name},
-                    {"node_id", _node_id},
-                    {"subbands", _subband_ids},
-                    {"beam_id", ev.beam_id},
-                    {"veto_beam_id", ev.veto_beam_id},
-                    {"target", ev.target_name},
-                    {"ra_deg", ev.ra_deg},
-                    {"dec_deg", ev.dec_deg},
-                    {"dm", ev.dm},
-                    {"snr", ev.snr},
-                    {"snr_dm0", ev.snr_dm0},
-                    {"dm0_ratio", ev.dm0_ratio},
-                    {"veto_snr", ev.veto_snr},
-                    {"veto_ratio", ev.veto_ratio},
-                    {"width_bins", ev.width_bins},
-                    {"width_ms", ev.width_ms},
-                    {"toa_unix_ns", ev.toa_unix_ns},
-                    {"toa_utc", unix_ns_to_iso_utc(ev.toa_unix_ns)},
-                    {"ref_freq_mhz", ev.ref_freq_mhz},
-                    {"sweep_s", ev.sweep_s},
-                    {"subband_snrs", ev.subband_snrs},
-                    {"min_loo_snr", ev.min_loo_snr},
-                    {"max_subband_frac", ev.max_subband_frac},
-                    {"latency_ms", elapsed_ms},
-                };
-                _last_dispersed_event = alert_rec;
-                _recent_alerts.push_back(alert_rec);
-                while (_recent_alerts.size() > 64) {
-                    _recent_alerts.pop_front();
-                }
-
-                if (_auto_dump_enabled) {
-                    const double now_s = current_time();
-                    std::lock_guard<std::mutex> qlk(_dump_queue_mutex);
-                    if (_dump_queue.size() >= 4U) {
-                        alert_rec["dump_enqueued"] = false;
-                        alert_rec["dump_skip_reason"] = "dump_queue_full";
-                    } else if (_total_auto_dumps >= _max_total_dumps
-                               || !check_and_record_hourly_cap_locked(now_s)) {
-                        _rejected_rate_cap++;
-                        alert_rec["dump_enqueued"] = false;
-                        alert_rec["dump_skip_reason"] = "rate_limit_or_total_cap";
-                    } else {
-                        _total_auto_dumps++;
-                        enqueue_dump = true;
-                        alert_rec["dump_enqueued"] = true;
-                        dreq.event_id = ev_id;
-                        dreq.trigger_type = "dispersed_auto";
-                        dreq.reason = "fine_channel_dispersed_trigger";
-                        dreq.beam_id = ev.beam_id;
-                        dreq.veto_beam_id = ev.veto_beam_id;
-                        dreq.beam_ids = {ev.beam_id};
-                        if (ev.veto_beam_id != ev.beam_id && ev.veto_beam_id < _max_beams) {
-                            dreq.beam_ids.push_back(ev.veto_beam_id);
-                        }
-                        dreq.target_name = ev.target_name;
-                        dreq.ra_deg = ev.ra_deg;
-                        dreq.dec_deg = ev.dec_deg;
-                        dreq.dm = ev.dm;
-                        dreq.snr = ev.snr;
-                        dreq.snr_dm0 = ev.snr_dm0;
-                        dreq.dm0_ratio = ev.dm0_ratio;
-                        dreq.veto_snr = ev.veto_snr;
-                        dreq.veto_ratio = ev.veto_ratio;
-                        dreq.width_bins = ev.width_bins;
-                        dreq.width_ms = ev.width_ms;
-                        dreq.toa_unix_ns = ev.toa_unix_ns;
-                        dreq.ref_freq_mhz = ev.ref_freq_mhz;
-                        dreq.sweep_s = ev.sweep_s;
-                        dreq.pre_margin_s = _pre_margin_s;
-                        dreq.post_margin_s = _post_margin_s;
-                        const int64_t pre_samp =
-                            static_cast<int64_t>(std::llround(_pre_margin_s / _sample_period_s));
-                        const int64_t post_samp =
-                            static_cast<int64_t>(std::llround(_post_margin_s / _sample_period_s));
-                        dreq.seq_start = std::max<int64_t>(0, ev.fpga_seq_fhigh - pre_samp);
-                        dreq.seq_end = ev.fpga_seq_flow + post_samp;
-                        dreq.subband_snrs = ev.subband_snrs;
-                        dreq.min_loo_snr = ev.min_loo_snr;
-                        _dump_queue.push_back(std::move(dreq));
-                    }
-                } else {
-                    alert_rec["dump_enqueued"] = false;
-                }
-            }
-
-            INFO("DISPERSED FINE-CHANNEL TRIGGER! [node={:s} beam={:d} target={:s}] DM={:.2f} "
-                 "S/N={:.2f} dm0_ratio={:.2f} veto_snr={:.2f} w={:.2f}ms sweep={:.2f}s dump={:s}",
-                 _node_id, ev.beam_id, ev.target_name, ev.dm, ev.snr, ev.dm0_ratio, ev.veto_snr,
-                 ev.width_ms, ev.sweep_s, enqueue_dump ? "ENQUEUED" : "SKIPPED");
-            append_alert_jsonl(alert_rec);
-
-            if (enqueue_dump) {
-                _dump_queue_cv.notify_one();
-            }
+            handle_dispersed_event(ev, elapsed_ms);
         }
+    }
+}
+
+void chartsBasebandTrigger::handle_dispersed_event(const FineDispersedEvent& ev,
+                                                   double elapsed_ms) {
+    DumpRequest dreq;
+    bool enqueue_dump = false;
+    json alert_rec;
+    {
+        std::lock_guard<std::mutex> lk(_mutex);
+        if (!_enabled) {
+            return;
+        }
+        const uint64_t ev_num = ++_event_counter;
+        const std::string tag = sanitize_tag(ev.target_name);
+        const std::string ev_id = fmt::format("{:s}_{:s}_b{:d}_ev{:04d}",
+                                              unix_s_to_compact_stamp(ev.toa_unix_ns), tag,
+                                              ev.beam_id, ev_num);
+        alert_rec = {
+            {"schema_version", "2.0"},
+            {"event_id", ev_id},
+            {"trigger_type", "dispersed_auto"},
+            {"trigger_backend", _gpu_fdmt_trigger ? "gpu_fdmt" : "cpu_fine"},
+            {"stage", unique_name},
+            {"node_id", _node_id},
+            {"subbands", _subband_ids},
+            {"beam_id", ev.beam_id},
+            {"veto_beam_id", ev.veto_beam_id},
+            {"target", ev.target_name},
+            {"ra_deg", ev.ra_deg},
+            {"dec_deg", ev.dec_deg},
+            {"dm", ev.dm},
+            {"snr", ev.snr},
+            {"snr_dm0", ev.snr_dm0},
+            {"dm0_ratio", ev.dm0_ratio},
+            {"veto_snr", ev.veto_snr},
+            {"veto_ratio", ev.veto_ratio},
+            {"width_bins", ev.width_bins},
+            {"width_ms", ev.width_ms},
+            {"toa_unix_ns", ev.toa_unix_ns},
+            {"toa_utc", unix_ns_to_iso_utc(ev.toa_unix_ns)},
+            {"ref_freq_mhz", ev.ref_freq_mhz},
+            {"sweep_s", ev.sweep_s},
+            {"subband_snrs", ev.subband_snrs},
+            {"min_loo_snr", ev.min_loo_snr},
+            {"max_subband_frac", ev.max_subband_frac},
+            {"latency_ms", elapsed_ms},
+        };
+        _last_dispersed_event = alert_rec;
+        _recent_alerts.push_back(alert_rec);
+        while (_recent_alerts.size() > 64) {
+            _recent_alerts.pop_front();
+        }
+
+        if (_auto_dump_enabled) {
+            const double now_s = current_time();
+            std::lock_guard<std::mutex> qlk(_dump_queue_mutex);
+            if (_dump_queue.size() >= 4U) {
+                alert_rec["dump_enqueued"] = false;
+                alert_rec["dump_skip_reason"] = "dump_queue_full";
+            } else if (_total_auto_dumps >= _max_total_dumps
+                       || !check_and_record_hourly_cap_locked(now_s)) {
+                _rejected_rate_cap++;
+                alert_rec["dump_enqueued"] = false;
+                alert_rec["dump_skip_reason"] = "rate_limit_or_total_cap";
+            } else {
+                _total_auto_dumps++;
+                enqueue_dump = true;
+                alert_rec["dump_enqueued"] = true;
+                dreq.event_id = ev_id;
+                dreq.trigger_type = "dispersed_auto";
+                dreq.reason = _gpu_fdmt_trigger ? "gpu_fdmt_dispersed_trigger"
+                                                : "fine_channel_dispersed_trigger";
+                dreq.beam_id = ev.beam_id;
+                dreq.veto_beam_id = ev.veto_beam_id;
+                dreq.beam_ids = {ev.beam_id};
+                if (ev.veto_beam_id != ev.beam_id && ev.veto_beam_id < _max_beams) {
+                    dreq.beam_ids.push_back(ev.veto_beam_id);
+                }
+                dreq.target_name = ev.target_name;
+                dreq.ra_deg = ev.ra_deg;
+                dreq.dec_deg = ev.dec_deg;
+                dreq.dm = ev.dm;
+                dreq.snr = ev.snr;
+                dreq.snr_dm0 = ev.snr_dm0;
+                dreq.dm0_ratio = ev.dm0_ratio;
+                dreq.veto_snr = ev.veto_snr;
+                dreq.veto_ratio = ev.veto_ratio;
+                dreq.width_bins = ev.width_bins;
+                dreq.width_ms = ev.width_ms;
+                dreq.toa_unix_ns = ev.toa_unix_ns;
+                dreq.ref_freq_mhz = ev.ref_freq_mhz;
+                dreq.sweep_s = ev.sweep_s;
+                dreq.pre_margin_s = _pre_margin_s;
+                dreq.post_margin_s = _post_margin_s;
+                const int64_t pre_samp =
+                    static_cast<int64_t>(std::llround(_pre_margin_s / _sample_period_s));
+                const int64_t post_samp =
+                    static_cast<int64_t>(std::llround(_post_margin_s / _sample_period_s));
+                dreq.seq_start = std::max<int64_t>(0, ev.fpga_seq_fhigh - pre_samp);
+                dreq.seq_end = ev.fpga_seq_flow + post_samp;
+                dreq.subband_snrs = ev.subband_snrs;
+                dreq.min_loo_snr = ev.min_loo_snr;
+                _dump_queue.push_back(std::move(dreq));
+            }
+        } else {
+            alert_rec["dump_enqueued"] = false;
+        }
+    }
+
+    INFO("DISPERSED {:s} TRIGGER! [node={:s} beam={:d} target={:s}] DM={:.2f} "
+         "S/N={:.2f} dm0_ratio={:.2f} veto_snr={:.2f} w={:.2f}ms sweep={:.2f}s dump={:s}",
+         _gpu_fdmt_trigger ? "GPU-FDMT" : "FINE-CHANNEL", _node_id, ev.beam_id, ev.target_name,
+         ev.dm, ev.snr, ev.dm0_ratio, ev.veto_snr, ev.width_ms, ev.sweep_s,
+         enqueue_dump ? "ENQUEUED" : "SKIPPED");
+    append_alert_jsonl(alert_rec);
+
+    if (enqueue_dump) {
+        _dump_queue_cv.notify_one();
     }
 }
 
@@ -1513,8 +1560,59 @@ json chartsBasebandTrigger::status() const {
         ingested.push_back(_ring.frames_ingested(sb));
     }
 
+    json gpu_engine_status;
+    if (_gpu_fdmt_trigger) {
+        gpu_engine_status = ChartsGpuFdmtBridge::instance().query_engine_status(_endpoint_prefix);
+    }
+
+    const uint64_t total_alerts_emitted =
+        (_gpu_fdmt_trigger && gpu_engine_status.is_object()
+         && gpu_engine_status.contains("alerts_emitted"))
+            ? gpu_engine_status["alerts_emitted"].get<uint64_t>()
+            : st.alerts_emitted;
+
+    json engine_json;
+    if (_gpu_fdmt_trigger && gpu_engine_status.is_object() && !gpu_engine_status.empty()) {
+        engine_json = gpu_engine_status;
+        engine_json["rejected_rate_cap"] = _rejected_rate_cap;
+        engine_json.erase("beam_targets");
+        if (gpu_engine_status.contains("beam_targets")
+            && gpu_engine_status["beam_targets"].is_array()) {
+            beams_arr = gpu_engine_status["beam_targets"];
+        }
+    } else {
+        engine_json = {
+            {"backend", _gpu_fdmt_trigger ? "gpu_fdmt" : "cpu_fine"},
+            {"frames_processed", st.frames_processed},
+            {"total_bins", st.total_bins},
+            {"active_channels", st.active_channels},
+            {"total_channels", st.total_channels},
+            {"dt_ms", cfg.dt_bin_s * 1e3},
+            {"f_low_mhz", _engine.f_low_mhz()},
+            {"f_high_mhz", _engine.f_high_mhz()},
+            {"ref_freq_mhz", cfg.ref_freq_mhz},
+            {"z_ring_mib", static_cast<double>(st.ring_bytes) / (1024.0 * 1024.0)},
+            {"dropped_bins", st.dropped_bins},
+            {"seq_gaps", st.seq_gaps},
+            {"rejected_dm0", st.rejected_dm0},
+            {"rejected_veto", st.rejected_veto},
+            {"rejected_subband", st.rejected_subband},
+            {"rejected_cross_beam", st.rejected_cross_beam},
+            {"rejected_cooldown", st.rejected_cooldown},
+            {"rejected_rate_cap", _rejected_rate_cap},
+            {"ema_reseeds", st.ema_reseeds},
+            {"dynamic_rfi_channels_last", st.dynamic_rfi_channels_last},
+            {"last_frame_ms", st.last_frame_ms},
+            {"ema_frame_ms", st.ema_frame_ms},
+            {"trigger_frames_dropped", _fb_frames_dropped.load(std::memory_order_relaxed)},
+        };
+    }
+
     return {
-        {"version", "chartsBasebandTrigger v2.0 (Unified 18.75kHz Tier-2->Tier-1 Host-RAM Ring)"},
+        {"version", _gpu_fdmt_trigger
+                        ? "chartsBasebandTrigger v2.1 (GPU 2-Tier FDMT -> Host-RAM Ring)"
+                        : "chartsBasebandTrigger v2.0 (Unified 18.75kHz Tier-2->Tier-1 Host-RAM Ring)"},
+        {"gpu_fdmt_trigger", _gpu_fdmt_trigger},
         {"node_id", _node_id},
         {"subbands", _subband_ids},
         {"enabled", _enabled},
@@ -1531,8 +1629,8 @@ json chartsBasebandTrigger::status() const {
         {"max_manual_dumps_per_hour", _max_manual_dumps_per_hour},
         {"auto_dumps_written", _total_auto_dumps},
         {"manual_dumps_written", _total_manual_dumps},
-        {"total_dispersed_alerts", st.alerts_emitted},
-        {"total_triggers_fired", st.alerts_emitted},
+        {"total_dispersed_alerts", total_alerts_emitted},
+        {"total_triggers_fired", total_alerts_emitted},
         {"dump_in_flight", _dump_in_flight.load()},
         {"last_dump_path", _last_dump_path},
         {"last_dispersed_event", _last_dispersed_event},
@@ -1559,31 +1657,7 @@ json chartsBasebandTrigger::status() const {
              {"time_oldest_utc", has_range ? unix_ns_to_iso_utc(t_old * 1000ULL) : ""},
              {"time_newest_utc", has_range ? unix_ns_to_iso_utc(t_new * 1000ULL) : ""},
          }},
-        {"engine",
-         {
-             {"frames_processed", st.frames_processed},
-             {"total_bins", st.total_bins},
-             {"active_channels", st.active_channels},
-             {"total_channels", st.total_channels},
-             {"dt_ms", cfg.dt_bin_s * 1e3},
-             {"f_low_mhz", _engine.f_low_mhz()},
-             {"f_high_mhz", _engine.f_high_mhz()},
-             {"ref_freq_mhz", cfg.ref_freq_mhz},
-             {"z_ring_mib", static_cast<double>(st.ring_bytes) / (1024.0 * 1024.0)},
-             {"dropped_bins", st.dropped_bins},
-             {"seq_gaps", st.seq_gaps},
-             {"rejected_dm0", st.rejected_dm0},
-             {"rejected_veto", st.rejected_veto},
-             {"rejected_subband", st.rejected_subband},
-             {"rejected_cross_beam", st.rejected_cross_beam},
-             {"rejected_cooldown", st.rejected_cooldown},
-             {"rejected_rate_cap", _rejected_rate_cap},
-             {"ema_reseeds", st.ema_reseeds},
-             {"dynamic_rfi_channels_last", st.dynamic_rfi_channels_last},
-             {"last_frame_ms", st.last_frame_ms},
-             {"ema_frame_ms", st.ema_frame_ms},
-             {"trigger_frames_dropped", _fb_frames_dropped.load(std::memory_order_relaxed)},
-         }},
+        {"engine", engine_json},
         {"beam_targets", beams_arr},
         {"recent_alerts", recent_alerts_arr},
         {"recent_dumps", recent_dumps_arr},
@@ -1605,36 +1679,45 @@ json chartsBasebandTrigger::update_beam_targets(const json& req) {
         throw std::invalid_argument("Expected 'beams' array or single 'beam_id' object");
     }
 
-    std::lock_guard<std::mutex> lk(_mutex);
-    uint32_t updated = 0;
-    for (const auto& item : items) {
-        if (!item.is_object() || !item.contains("beam_id")) {
-            continue;
-        }
-        const int bid = item.at("beam_id").get<int>();
-        if (bid < 0 || static_cast<uint32_t>(bid) >= _max_beams) {
-            throw std::invalid_argument(fmt::format("beam_id {:d} out of range", bid));
-        }
-        FineBeamTargetSpec spec;
-        spec.beam_id = static_cast<uint32_t>(bid);
-        spec.target_name = item.value("target_name", item.value("target", "beam_" + std::to_string(bid)));
-        spec.role = item.value("role", "science");
-        spec.ra_deg = item.value("ra_deg", 0.0);
-        spec.dec_deg = item.value("dec_deg", 0.0);
-        spec.enabled = item.value("enabled", spec.role != "veto");
-        spec.target_dm = item.value("target_dm", item.value("dm", 0.0));
-        spec.dm_half_width = item.value("dm_half_width", 4.0);
-        spec.dm_step = item.value("dm_step", 0.5);
-        if (item.contains("dm_trials") && item["dm_trials"].is_array()) {
-            for (const auto& d : item["dm_trials"]) {
-                spec.dm_trials.push_back(d.get<double>());
+    std::vector<FineBeamTargetSpec> updated_specs;
+    bool any_reset_ema = false;
+    {
+        std::lock_guard<std::mutex> lk(_mutex);
+        for (const auto& item : items) {
+            if (!item.is_object() || !item.contains("beam_id")) {
+                continue;
             }
+            const int bid = item.at("beam_id").get<int>();
+            if (bid < 0 || static_cast<uint32_t>(bid) >= _max_beams) {
+                throw std::invalid_argument(fmt::format("beam_id {:d} out of range", bid));
+            }
+            FineBeamTargetSpec spec;
+            spec.beam_id = static_cast<uint32_t>(bid);
+            spec.target_name =
+                item.value("target_name", item.value("target", "beam_" + std::to_string(bid)));
+            spec.role = item.value("role", "science");
+            spec.ra_deg = item.value("ra_deg", 0.0);
+            spec.dec_deg = item.value("dec_deg", 0.0);
+            spec.enabled = item.value("enabled", spec.role != "veto");
+            spec.target_dm = item.value("target_dm", item.value("dm", 0.0));
+            spec.dm_half_width = item.value("dm_half_width", 4.0);
+            spec.dm_step = item.value("dm_step", 0.5);
+            if (item.contains("dm_trials") && item["dm_trials"].is_array()) {
+                for (const auto& d : item["dm_trials"]) {
+                    spec.dm_trials.push_back(d.get<double>());
+                }
+            }
+            const bool reset_ema = item.value("reset_ema", true);
+            any_reset_ema = any_reset_ema || reset_ema;
+            _engine.update_beam_target(spec, reset_ema);
+            updated_specs.push_back(std::move(spec));
         }
-        const bool reset_ema = item.value("reset_ema", true);
-        _engine.update_beam_target(spec, reset_ema);
-        updated++;
     }
-    return {{"updated", updated}, {"status", "ok"}};
+    if (_gpu_fdmt_trigger && !updated_specs.empty()) {
+        ChartsGpuFdmtBridge::instance().push_beam_targets(_endpoint_prefix, updated_specs,
+                                                          any_reset_ema);
+    }
+    return {{"updated", static_cast<uint32_t>(updated_specs.size())}, {"status", "ok"}};
 }
 
 json chartsBasebandTrigger::set_thresholds(const json& req) {
@@ -1649,6 +1732,10 @@ json chartsBasebandTrigger::set_thresholds(const json& req) {
     const float veto_max = req.value("veto_snr_max", cfg.veto_snr_max);
     const double cd_s = req.value("cooldown_s", cfg.cooldown_s);
     _engine.update_thresholds(snr_th, dm0_min, max_vr, veto_max, cd_s);
+    if (_gpu_fdmt_trigger) {
+        ChartsGpuFdmtBridge::instance().push_thresholds(_endpoint_prefix, snr_th, dm0_min, max_vr,
+                                                        veto_max, cd_s);
+    }
 
     if (req.contains("auto_dump_enabled")) {
         _auto_dump_enabled = req["auto_dump_enabled"].get<bool>();
@@ -1682,6 +1769,9 @@ json chartsBasebandTrigger::set_enabled(const json& req) {
     std::lock_guard<std::mutex> lk(_mutex);
     if (req.contains("enabled")) {
         _enabled = req["enabled"].get<bool>();
+        if (_gpu_fdmt_trigger) {
+            ChartsGpuFdmtBridge::instance().push_enabled(_endpoint_prefix, _enabled);
+        }
     }
     if (req.contains("auto_dump_enabled")) {
         _auto_dump_enabled = req["auto_dump_enabled"].get<bool>();
