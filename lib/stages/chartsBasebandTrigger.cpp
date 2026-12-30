@@ -980,10 +980,13 @@ void chartsBasebandTrigger::formed_beam_ingest_worker(std::size_t sb_idx) {
         uint8_t* frame = buf->frames[frame_id];
         BasebandHostRingBuffer::FrameMeta meta{};
         if (auto cm = get_charts_metadata(buf, frame_id)) {
+            constexpr uint64_t kMinValidUnixUs = 1577836800000000ULL;
             meta.frame_counter = cm->has_frame_counter() ? cm->get_frame_counter() : -1;
             meta.fpga_seq_num = cm->has_fpga_seq_num() ? cm->get_fpga_seq_num() : -1;
-            meta.time0_fpga_us =
+            const uint64_t raw_t0 =
                 cm->has_time0_fpga() ? static_cast<uint64_t>(cm->get_time0_fpga()) : 0ULL;
+            meta.time0_fpga_us =
+                (raw_t0 >= kMinValidUnixUs) ? raw_t0 : (now_unix_ns() / 1000ULL);
         }
         _ring.push_frame(sb_idx, frame, buf->frame_size, meta);
         buf->mark_frame_empty(unique_name, frame_id);
@@ -1026,10 +1029,11 @@ void chartsBasebandTrigger::fine_filterbank_ingest_worker() {
                 }
                 ptrs[i] = _fine_fb_bufs[i]->frames[frame_ids[i]];
                 if (auto cm = get_charts_metadata(_fine_fb_bufs[i], frame_ids[i])) {
+                    constexpr uint64_t kMinValidUnixUs = 1577836800000000ULL;
                     seqs[i] = cm->has_fpga_seq_num() ? cm->get_fpga_seq_num() : 0;
-                    times_us[i] = cm->has_time0_fpga()
-                                      ? static_cast<uint64_t>(cm->get_time0_fpga())
-                                      : (now_unix_ns() / 1000ULL);
+                    const uint64_t raw_t0 =
+                        cm->has_time0_fpga() ? static_cast<uint64_t>(cm->get_time0_fpga()) : 0ULL;
+                    times_us[i] = (raw_t0 >= kMinValidUnixUs) ? raw_t0 : (now_unix_ns() / 1000ULL);
                 } else {
                     seqs[i] = 0;
                     times_us[i] = now_unix_ns() / 1000ULL;
@@ -1154,10 +1158,13 @@ void chartsBasebandTrigger::handle_dispersed_event(const FineDispersedEvent& ev,
         if (!_enabled) {
             return;
         }
+        constexpr uint64_t kMinValidUnixNs = 1577836800000000000ULL;
+        const uint64_t safe_toa_ns =
+            (ev.toa_unix_ns >= kMinValidUnixNs) ? ev.toa_unix_ns : now_unix_ns();
         const uint64_t ev_num = ++_event_counter;
         const std::string tag = sanitize_tag(ev.target_name);
         const std::string ev_id = fmt::format("{:s}_{:s}_b{:d}_ev{:04d}",
-                                              unix_s_to_compact_stamp(ev.toa_unix_ns), tag,
+                                              unix_s_to_compact_stamp(safe_toa_ns), tag,
                                               ev.beam_id, ev_num);
         alert_rec = {
             {"schema_version", "2.0"},
@@ -1180,8 +1187,8 @@ void chartsBasebandTrigger::handle_dispersed_event(const FineDispersedEvent& ev,
             {"veto_ratio", ev.veto_ratio},
             {"width_bins", ev.width_bins},
             {"width_ms", ev.width_ms},
-            {"toa_unix_ns", ev.toa_unix_ns},
-            {"toa_utc", unix_ns_to_iso_utc(ev.toa_unix_ns)},
+            {"toa_unix_ns", safe_toa_ns},
+            {"toa_utc", unix_ns_to_iso_utc(safe_toa_ns)},
             {"ref_freq_mhz", ev.ref_freq_mhz},
             {"sweep_s", ev.sweep_s},
             {"subband_snrs", ev.subband_snrs},
@@ -1198,7 +1205,10 @@ void chartsBasebandTrigger::handle_dispersed_event(const FineDispersedEvent& ev,
         if (_auto_dump_enabled) {
             const double now_s = current_time();
             std::lock_guard<std::mutex> qlk(_dump_queue_mutex);
-            if (_dump_queue.size() >= 4U) {
+            if (ev.sweep_s > (_ring.ring_duration_s() - 0.5)) {
+                alert_rec["dump_enqueued"] = false;
+                alert_rec["dump_skip_reason"] = "sweep_exceeds_ring";
+            } else if (_dump_queue.size() >= 4U) {
                 alert_rec["dump_enqueued"] = false;
                 alert_rec["dump_skip_reason"] = "dump_queue_full";
             } else if (_total_auto_dumps >= _max_total_dumps
@@ -1231,7 +1241,7 @@ void chartsBasebandTrigger::handle_dispersed_event(const FineDispersedEvent& ev,
                 dreq.veto_ratio = ev.veto_ratio;
                 dreq.width_bins = ev.width_bins;
                 dreq.width_ms = ev.width_ms;
-                dreq.toa_unix_ns = ev.toa_unix_ns;
+                dreq.toa_unix_ns = safe_toa_ns;
                 dreq.ref_freq_mhz = ev.ref_freq_mhz;
                 dreq.sweep_s = ev.sweep_s;
                 dreq.pre_margin_s = _pre_margin_s;

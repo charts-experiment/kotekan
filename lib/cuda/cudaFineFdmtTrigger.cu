@@ -1918,7 +1918,7 @@ bool GpuFineFdmtEngine::verify_candidate_spectral_breadth_locked(const GpuFdmtBe
             ev_out.min_loo_snr = static_cast<float>(min_loo);
             ev_out.max_subband_frac = static_cast<float>(max_frac);
         }
-        return (n_pos >= std::min(3, std::max(1, n_act))) && (max_frac <= 0.55)
+        return (n_pos >= std::min(3, std::max(1, n_act))) && (max_frac <= 0.50)
                && (min_loo >= loo_thresh || n_act < 2);
     };
     const std::size_t half_sh = n_ch / 8U;
@@ -1929,8 +1929,16 @@ bool GpuFineFdmtEngine::verify_candidate_spectral_breadth_locked(const GpuFdmtBe
     }
 
     // 3c) Band-limited astrophysical FRB scintle (>= 25 MHz / >= 500 fine channels along nu^-2)
-    // and scattered low-band Vela pulse check: verify signal spans >= 2 contiguous 12.5 MHz blocks
-    // on BOTH unshifted and half-shifted frequency grids!
+    // and scattered low-band Vela pulse check: restrict bypass to narrow bursts (<= 12 ms on
+    // fine tier) or high-S/N bursts (>= snr_threshold + 2.5) so wide slow RFI bumps in one
+    // subband cannot bypass Gate 3b.
+    const double dt_tier_s = is_coarse ? _dt_coarse_s : _dt_fine_s;
+    const double cand_width_ms = static_cast<double>(cand.width_bins) * dt_tier_s * 1.0e3;
+    const bool allow_band_limited =
+        (!is_coarse && cand_width_ms <= 12.0) || (cand.snr >= _cfg.snr_threshold + 2.5f);
+    if (!allow_band_limited) {
+        return false;
+    }
     const double band_bw_mhz = std::max(1.0, _f_high_mhz - _f_low_mhz);
     const double block_bw_mhz = (band_bw_mhz >= 37.5) ? 12.5 : (band_bw_mhz / 3.0);
     auto check_freq_grid = [&](double offset_mhz) -> bool {
@@ -1962,7 +1970,7 @@ bool GpuFineFdmtEngine::verify_candidate_spectral_breadth_locked(const GpuFdmtBe
                 pos_tot += b_snr;
                 max_b = std::max(max_b, b_snr);
             }
-            if (b_snr >= 1.5) {
+            if (b_snr >= 2.0) {
                 ++n_pos_sig;
                 fine_ch_illuminated += b_cnt[bi] * ch_equiv;
             }
@@ -1977,8 +1985,8 @@ bool GpuFineFdmtEngine::verify_candidate_spectral_breadth_locked(const GpuFdmtBe
         }
         const double max_b_frac = (pos_tot > 0.0) ? (max_b / pos_tot) : 1.0;
         return (n_act_b >= 2) && (n_pos_sig >= 2) && (fine_ch_illuminated >= 500U)
-               && (max_b_frac <= 0.72)
-               && (min_loo_b >= 0.35 * static_cast<double>(_cfg.snr_threshold));
+               && (max_b_frac <= 0.65)
+               && (min_loo_b >= 0.45 * static_cast<double>(_cfg.snr_threshold));
     };
     return check_freq_grid(0.0) && check_freq_grid(0.5 * block_bw_mhz);
 }
@@ -2047,6 +2055,13 @@ std::vector<FineDispersedEvent> GpuFineFdmtEngine::collect_candidates(cudaStream
 
         const double dt_tier = is_coarse ? _dt_coarse_s : _dt_fine_s;
         const double width_ms = static_cast<double>(best->width_bins) * dt_tier * 1.0e3;
+        // Require +1.5 sigma margin on wide boxcars (>= 16 bins: >= 17 ms fine / >= 68 ms coarse)
+        // where slow RFI / baseline fluctuations dominate, keeping full sensitivity for <= 12 ms bursts.
+        const float eff_snr_thresh =
+            (best->width_bins >= 16U || is_coarse) ? (_cfg.snr_threshold + 1.5f) : _cfg.snr_threshold;
+        if (best->snr < eff_snr_thresh) {
+            continue;
+        }
         const double sweep_s = sweep_seconds_for_dm(static_cast<double>(best->dm_value));
         const float dm0_ratio = best->snr / std::max(best->dm0_snr, 1.0f);
 
