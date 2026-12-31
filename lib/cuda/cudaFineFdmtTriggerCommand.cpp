@@ -399,12 +399,14 @@ cudaEvent_t cudaFineFdmtTriggerCommand::execute(cudaPipelineState&,
 
     int64_t seq = 0;
     uint64_t time_unix_ns = current_unix_ns();
+    // Guard against unsynced RFSoC FPGA Unix epochs (e.g. 1970-01-01 < 2020-01-01T00:00:00Z).
+    constexpr int64_t kMinValidUnixUs = 1577836800000000LL;
     if (auto meta = device.get_gpu_memory_array_metadata(_gpu_mem_fine_filterbank, gpu_frame_id)) {
         if (auto* cm = dynamic_cast<chartsMetadata*>(meta.get())) {
             if (cm->has_fpga_seq_num()) {
                 seq = cm->get_fpga_seq_num();
             }
-            if (cm->has_time0_fpga() && cm->get_time0_fpga() > 0) {
+            if (cm->has_time0_fpga() && cm->get_time0_fpga() >= kMinValidUnixUs) {
                 time_unix_ns = static_cast<uint64_t>(cm->get_time0_fpga()) * 1000ULL;
             }
         }

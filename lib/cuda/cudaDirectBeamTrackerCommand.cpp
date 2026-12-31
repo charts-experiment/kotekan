@@ -958,12 +958,20 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
                     std::min(group->config.total_elements(), MAX_DIRECT_ANTENNAS);
                 nlohmann::json active_raw = nlohmann::json::array();
                 nlohmann::json active_phys = nlohmann::json::array();
+                nlohmann::json active_pos = nlohmann::json::array();
                 nlohmann::json bad_elems = nlohmann::json::array();
 
                 for (std::size_t a = 0; a < n_elem; ++a) {
                     if (group->config.antenna_mask[a] != 0) {
+                        const std::size_t phys = group->config.raw_elem_to_physical_ant(a);
+                        const float3& p = group->config.antenna_positions[a];
                         active_raw.push_back(a);
-                        active_phys.push_back(group->config.raw_elem_to_physical_ant(a));
+                        active_phys.push_back(phys);
+                        active_pos.push_back({{"physical_antenna", phys},
+                                              {"raw_element", a},
+                                              {"x_m", p.x},
+                                              {"y_m", p.y},
+                                              {"z_m", p.z}});
                     } else {
                         bad_elems.push_back(a);
                     }
@@ -971,6 +979,7 @@ cudaDirectBeamTrackerCommand::cudaDirectBeamTrackerCommand(Config& config,
                 reply["masked_antennas"] = n_elem - group->config.num_active_antennas;
                 reply["active_raw_elements"] = active_raw;
                 reply["active_physical_antennas"] = active_phys;
+                reply["active_antenna_positions"] = active_pos;
                 reply["bad_elements"] = bad_elems;
 
                 reply["beams"] = nlohmann::json::array();
